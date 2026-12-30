@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/snap-core", "crates/snap-win", "crates/snaplauncher"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 
 [workspace.dependencies]
@@ -21,22 +21,11 @@ windows-numerics = "0.3"
 [profile.dev]
 debug = 0
 
+# Built for speed: it covers zgx, which lays out and draws every frame. The
+# setup is larger and the release build slower than with "s" or "z".
 [profile.dist]
 inherits = "release"
-opt-level = "z"
-lto = "thin"
-codegen-units = 8
+lto = "fat"
+codegen-units = 1
 panic = "abort"
 strip = true
-
-# Keep vectorization and speed optimization for search and ranking.
-[profile.dist.package.snap-core]
-opt-level = 2
-
-# The byte search under it: at "z" a clipboard scan takes several times as long.
-[profile.dist.package.memchr]
-opt-level = 3
-
-# Reduce duplication in the UI crate without serializing all code generation.
-[profile.dist.package.snaplauncher]
-codegen-units = 2
