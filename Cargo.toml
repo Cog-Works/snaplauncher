@@ -33,6 +33,10 @@ strip = true
 [profile.dist.package.snap-core]
 opt-level = 2
 
+# The byte search under it: at "z" a clipboard scan takes several times as long.
+[profile.dist.package.memchr]
+opt-level = 3
+
 # Reduce duplication in the UI crate without serializing all code generation.
 [profile.dist.package.snaplauncher]
 codegen-units = 2
