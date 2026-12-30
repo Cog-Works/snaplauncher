@@ -1,0 +1,10 @@
+[package]
+name = "snaplauncher"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+snap-core.workspace = true
+snap-win.workspace = true
+zgx.workspace = true
+zgx-desktop.workspace = true
