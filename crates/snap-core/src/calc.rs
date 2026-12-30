@@ -1,5 +1,6 @@
 //! Inline calculator and unit conversion.
 
+use std::borrow::Cow;
 use std::f64::consts::{E, PI};
 
 /// A complete, finite calculation or unit conversion.
@@ -208,7 +209,6 @@ fn number(input: &str, start: usize) -> Option<(f64, bool, usize)> {
     }
 
     let mut i = start;
-    let mut clean = String::new();
     let mut had_digit = false;
     let mut dot_allowed = true;
     let mut comma_allowed = true;
@@ -218,14 +218,12 @@ fn number(input: &str, start: usize) -> Option<(f64, bool, usize)> {
         if !bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
             return None;
         }
-        clean.push_str("0.");
         i += 1;
         dot_allowed = false;
         comma_allowed = false;
     }
     while let Some(&b) = bytes.get(i) {
         if b.is_ascii_digit() {
-            clean.push(b as char);
             had_digit = true;
             if dot_allowed {
                 integer_digits += 1;
@@ -241,15 +239,11 @@ fn number(input: &str, start: usize) -> Option<(f64, bool, usize)> {
                 return None;
             }
             seen_comma = true;
-            clean.push(bytes[i + 1] as char);
-            clean.push(bytes[i + 2] as char);
-            clean.push(bytes[i + 3] as char);
             i += 4;
         } else if b == b'.' && dot_allowed {
             if !bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
                 return None;
             }
-            clean.push('.');
             dot_allowed = false;
             comma_allowed = false;
             i += 1;
@@ -260,7 +254,12 @@ fn number(input: &str, start: usize) -> Option<(f64, bool, usize)> {
     if !had_digit {
         return None;
     }
-    let value = clean.parse::<f64>().ok()?;
+    let literal = &input[start..i];
+    let value = if seen_comma {
+        literal.replace(',', "").parse::<f64>().ok()?
+    } else {
+        literal.parse::<f64>().ok()?
+    };
     value.is_finite().then_some((value, false, i))
 }
 
@@ -648,6 +647,10 @@ fn conversion(input: &str, tokens: &[Token<'_>]) -> Conversion {
             continue;
         };
         for (split, unit) in tokens[..idx].iter().enumerate().skip(1) {
+            // A valid unit begins with a name, not a number or operator.
+            if !matches!(unit.kind, TokenKind::Ident(_)) {
+                continue;
+            }
             let Some(source) = parse_unit(&input[unit.start..token.start]) else {
                 continue;
             };
@@ -733,8 +736,8 @@ fn parse_unit(raw: &str) -> Option<Unit> {
     if let Some(unit) = parse_data_unit(raw) {
         return Some(unit);
     }
-    let s = normalize_unit(raw);
-    let unit = match s.as_str() {
+    let s = normalize_unit(raw.trim());
+    let unit = match s.as_ref() {
         "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => {
             Unit::Linear(Dimension::Length, 0.001)
         }
@@ -829,11 +832,28 @@ fn parse_unit(raw: &str) -> Option<Unit> {
     Some(unit)
 }
 
-fn normalize_unit(raw: &str) -> String {
-    let mut mapped = String::new();
-    for ch in raw.trim().chars() {
+fn normalize_unit(raw: &str) -> Cow<'_, str> {
+    if raw
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'/')
+    {
+        return Cow::Borrowed(raw);
+    }
+    let mut mapped = String::with_capacity(raw.len());
+    let mut space = false;
+    for ch in raw.chars() {
+        if ch == '°' {
+            continue;
+        }
+        if ch.is_whitespace() {
+            space = true;
+            continue;
+        }
+        if space && !mapped.is_empty() && !mapped.ends_with('/') && ch != '/' {
+            mapped.push(' ');
+        }
+        space = false;
         match ch {
-            '°' => {}
             'µ' | 'μ' => mapped.push('u'),
             '²' => mapped.push('2'),
             '³' => mapped.push('3'),
@@ -842,15 +862,10 @@ fn normalize_unit(raw: &str) -> String {
             _ => mapped.extend(ch.to_lowercase()),
         }
     }
-    let mut collapsed = String::new();
-    for part in mapped.split_whitespace() {
-        if !collapsed.is_empty() {
-            collapsed.push(' ');
-        }
-        collapsed.push_str(part);
+    if mapped.contains('^') {
+        mapped.retain(|c| c != '^');
     }
-    let compact = collapsed.replace(" /", "/").replace("/ ", "/");
-    compact.replace('^', "")
+    Cow::Owned(mapped)
 }
 
 fn parse_data_unit(raw: &str) -> Option<Unit> {
@@ -858,32 +873,28 @@ fn parse_data_unit(raw: &str) -> Option<Unit> {
     if s.is_empty() {
         return None;
     }
-    let lower = s.to_ascii_lowercase();
-    if lower == "bit" || lower == "bits" {
-        return Some(Unit::Linear(Dimension::Data, 1.0 / 8.0));
-    }
-    if lower == "byte" || lower == "bytes" {
-        return Some(Unit::Linear(Dimension::Data, 1.0));
-    }
-    if let Some(unit) = parse_data_word(&lower) {
-        return Some(unit);
-    }
-    if s.chars().any(|c| c.is_whitespace()) {
+    // The longest accepted spelling is a four-letter prefix plus "bytes".
+    let mut buf = [0; 9];
+    if s.len() > buf.len() || !s.is_ascii() {
         return None;
     }
-    let last = s.chars().last()?;
-    if last != 'b' && last != 'B' {
-        return None;
-    }
-    let prefix = &s[..s.len() - last.len_utf8()];
-    let factor = if prefix.is_empty() {
+    let lower = &mut buf[..s.len()];
+    lower.copy_from_slice(s.as_bytes());
+    lower.make_ascii_lowercase();
+    let lower = std::str::from_utf8(lower).ok()?;
+    let Some(abbreviation) = lower.strip_suffix('b') else {
+        return parse_data_word(lower);
+    };
+    let last = s.as_bytes().last().copied()?;
+    let prefix = &s[..abbreviation.len()];
+    let factor = if abbreviation.is_empty() {
         1.0
     } else {
-        data_prefix(prefix)?
+        data_prefix(abbreviation)?
     };
     // Treat lowercase abbreviations like "kb" as bytes, but "b" and "Kb" as bits.
     let bits =
-        last == 'b' && (prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_lowercase()));
+        last == b'b' && (prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_lowercase()));
     let scale = if bits { factor / 8.0 } else { factor };
     Some(Unit::Linear(Dimension::Data, scale))
 }
@@ -919,8 +930,7 @@ fn parse_data_word(lower: &str) -> Option<Unit> {
 }
 
 fn data_prefix(prefix: &str) -> Option<f64> {
-    let lower = prefix.to_ascii_lowercase();
-    let factor = match lower.as_str() {
+    let factor = match prefix {
         "k" => 1e3,
         "m" => 1e6,
         "g" => 1e9,
@@ -1061,6 +1071,15 @@ mod tests {
         assert_eq!(copy("1 km in m"), "1000");
         assert_eq!(copy("1000 m as km"), "1");
         assert_eq!(copy("1 KM TO M"), "1000");
+    }
+
+    #[test]
+    fn grouped_and_fractional_literals_support_compound_and_mixed_case_units() {
+        assert_eq!(copy(".5 + 1,000,000.25"), "1000000.75");
+        assert_eq!(copy("(3.5 + 0.1) KM / H to m/s"), "1");
+        assert_eq!(copy("1 KibiBytes to bits"), "8192");
+        assert_eq!(copy("1 MiB to Kib"), "8192");
+        assert_eq!(copy("1 m³ to l"), "1000");
     }
 
     #[test]

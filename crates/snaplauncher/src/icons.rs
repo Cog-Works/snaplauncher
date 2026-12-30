@@ -1,13 +1,11 @@
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
-    rc::Rc,
-    sync::mpsc,
+    collections::{HashMap, VecDeque},
+    sync::{Arc, mpsc},
 };
 
 use snap_core::model::{Effect, Glyph, SystemCommand};
 use snap_win::icon::Rgba;
-use std::sync::Arc;
 use zgx::{
     image::ImageData,
     reactive::{Runtime, Signal},
@@ -18,80 +16,77 @@ use crate::theme::Tone;
 
 const ICON_SIZE: u32 = 32;
 
+// 2 MiB of 32 x 32 RGBA pixels, plus images still held by mounted rows.
+const MAX_CACHED: usize = 512;
+type IconSignal = Signal<Option<Arc<ImageData>>>;
+
 /// The one icon-loading worker and the UI-side result cache.
-#[derive(Clone)]
 pub struct IconCache {
-    inner: Rc<RefCell<CacheInner>>,
-    revision: Signal<u64>,
-    tx: mpsc::Sender<String>,
+    runtime: Runtime,
+    inner: RefCell<CacheInner>,
+    tx: mpsc::Sender<Arc<str>>,
 }
 
 #[derive(Default)]
 struct CacheInner {
-    loaded: HashMap<String, Option<Arc<ImageData>>>,
-    requested: HashSet<String>,
+    signals: HashMap<Arc<str>, IconSignal>,
+    completed: VecDeque<Arc<str>>,
 }
 
 impl IconCache {
-    /// Start the shell-icon worker. `send` receives each finished load on the
-    /// worker thread; the caller wakes the UI.
-    pub fn new(runtime: &Runtime, send: impl Fn(String, Option<Rgba>) + Send + 'static) -> Self {
-        let (tx, rx) = mpsc::channel::<String>();
+    /// Start the shell-icon worker. The callback wakes the UI on completion.
+    pub fn new(runtime: &Runtime, send: impl Fn(Arc<str>, Option<Rgba>) + Send + 'static) -> Self {
+        let (tx, rx) = mpsc::channel::<Arc<str>>();
         std::thread::spawn(move || {
+            let loader = snap_win::icon::Loader::default();
             while let Ok(name) = rx.recv() {
-                let rgba = snap_win::icon::load(&name, ICON_SIZE);
+                let rgba = loader.load(&name, ICON_SIZE);
                 send(name, rgba);
             }
         });
         Self {
-            inner: Rc::new(RefCell::new(CacheInner::default())),
-            revision: runtime.signal(0_u64),
+            runtime: runtime.clone(),
+            inner: RefCell::default(),
             tx,
         }
     }
 
-    /// Ask for `name` once; loaded and in-flight names are skipped.
-    pub fn request(&self, name: &str) -> Result<(), String> {
-        let fresh = {
+    /// Duplicate requests share the same signal, including while loading.
+    pub fn request(&self, name: Arc<str>) -> Result<IconSignal, &'static str> {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(signal) = inner.signals.get(&name) {
+            return Ok(signal.clone());
+        }
+        self.tx
+            .send(name.clone())
+            .map_err(|_| "icon worker stopped")?;
+        let signal = self.runtime.signal(None);
+        inner.signals.insert(name, signal.clone());
+        Ok(signal)
+    }
+
+    pub fn store(&self, name: Arc<str>, rgba: Option<Rgba>) {
+        let signal = {
             let mut inner = self.inner.borrow_mut();
-            if inner.loaded.contains_key(name) || inner.requested.contains(name) {
-                false
-            } else {
-                inner.requested.insert(name.to_owned());
-                true
+            if inner.completed.len() == MAX_CACHED
+                && let Some(old) = inner.completed.pop_front()
+            {
+                inner.signals.remove(&old);
             }
+            let signal = inner.signals[&name].clone();
+            inner.completed.push_back(name);
+            signal
         };
-        if !fresh {
-            return Ok(());
-        }
-        if self.tx.send(name.to_owned()).is_err() {
-            self.inner.borrow_mut().requested.remove(name);
-            return Err("icon worker stopped".into());
-        }
-        Ok(())
-    }
-
-    /// Store a worker result, including a missing icon, and repaint readers.
-    pub fn store(&self, name: String, rgba: Option<Rgba>) {
-        let image = rgba.filter(usable).and_then(|rgba| {
-            ImageData::new(rgba.size, rgba.size, rgba.pixels)
-                .ok()
-                .map(Arc::new)
-        });
+        // Release the cache borrow before notifying subscribers. Misses
+        // already show the fallback and need no second paint.
+        if let Some(rgba) = rgba.filter(usable)
+            && let Ok(image) = ImageData::new(rgba.size, rgba.size, rgba.pixels)
         {
-            let mut inner = self.inner.borrow_mut();
-            inner.requested.remove(&name);
-            inner.loaded.insert(name, image);
+            signal.mutate(|value| {
+                *value = Some(Arc::new(image));
+                true
+            });
         }
-        let next = self.revision.with_untracked(|v| v.wrapping_add(1));
-        self.revision.set(next);
-    }
-
-    /// The loaded image, if one has arrived; reads the cache revision so
-    /// reactive views repaint when it changes.
-    pub fn get(&self, name: &str) -> Option<Arc<ImageData>> {
-        let _ = self.revision.get();
-        self.inner.borrow().loaded.get(name).cloned().flatten()
     }
 }
 
@@ -112,6 +107,36 @@ fn usable(rgba: &Rgba) -> bool {
         return false;
     };
     rest.iter().any(|pixel| pixel != first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_requests_coalesce_and_a_mounted_icon_survives_eviction() {
+        let (tx, rx) = mpsc::channel();
+        let cache = IconCache {
+            runtime: Runtime::new(),
+            inner: RefCell::default(),
+            tx,
+        };
+        let visible = cache.request("icon".into()).unwrap();
+        let duplicate = cache.request("icon".into()).unwrap();
+        let key = rx.try_recv().unwrap();
+        assert!(rx.try_recv().is_err());
+        let mut pixels = vec![0; 16];
+        pixels[3] = 255;
+        cache.store(key, Some(Rgba { size: 2, pixels }));
+        assert!(duplicate.get().is_some());
+        for i in 0..MAX_CACHED {
+            let _ = cache.request(i.to_string().into()).unwrap();
+            cache.store(rx.try_recv().unwrap(), None);
+        }
+        assert!(visible.get().is_some());
+        let _ = cache.request("icon".into()).unwrap();
+        assert_eq!(&*rx.try_recv().unwrap(), "icon");
+    }
 }
 
 /// A glyph tile's colours.

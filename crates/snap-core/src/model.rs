@@ -24,7 +24,7 @@ pub struct Item {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     /// The shell's icon for a path or a `shell:AppsFolder\…` name.
-    Shell(String),
+    Shell(Arc<str>),
     /// Symbol rendered without a Windows shell lookup.
     Glyph(Glyph),
 }
@@ -74,7 +74,7 @@ pub enum Glyph {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Action {
     /// Searchable label in the actions menu.
-    pub title: String,
+    pub title: &'static str,
     /// Operation to dispatch when chosen.
     pub effect: Effect,
 }
@@ -83,9 +83,9 @@ pub struct Action {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     /// Path, `shell:AppsFolder\…`, with the shell's default verb.
-    Open(String),
+    Open(Arc<str>),
     /// Request elevation for an executable or shortcut.
-    OpenAsAdmin(String),
+    OpenAsAdmin(Arc<str>),
     /// Select the path in Explorer.
     Reveal(PathBuf),
     /// Open a URL with its registered handler.
@@ -201,8 +201,8 @@ pub enum Placement {
 pub struct Section {
     /// Heading shown above this group.
     pub title: String,
-    /// Results in display order.
-    pub items: Vec<Item>,
+    /// Immutable results in display order. Indexed rows can outlive a rebuild.
+    pub items: Vec<Arc<Item>>,
 }
 
 /// An installed app, as the platform crate finds it.

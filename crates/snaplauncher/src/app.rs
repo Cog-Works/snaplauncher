@@ -11,10 +11,9 @@ use std::{
 };
 
 use snap_core::{
-    clipboard::{Clip, History},
+    clipboard::Clip,
     config::{Appearance, Config, expand_snippet},
     engine::Engine,
-    frecency::Frecency,
     fuzzy,
     model::{Action, App as AppEntry, Effect, Item, Section, View},
     script, storage,
@@ -33,7 +32,11 @@ use zgx::{
 };
 use zgx_desktop::{DisplayInfo, RemoteWake, TaskSpawner, WindowFactory, WindowHandle};
 
-use crate::{file_search::Searches, icons::IconCache, snapshot::SnapshotSaver};
+use crate::{
+    file_search::Searches,
+    icons::IconCache,
+    snapshot::{Snapshot, SnapshotSaver},
+};
 
 pub const WIDTH: f32 = 750.;
 pub const HEIGHT: f32 = 480.;
@@ -72,7 +75,7 @@ pub enum Incoming {
         sections: Vec<Section>,
     },
     Icon {
-        name: String,
+        name: Arc<str>,
         rgba: Option<Rgba>,
     },
     Paste(Result<(), String>),
@@ -132,7 +135,7 @@ pub struct App {
     pub displays: Signal<Vec<DisplayInfo>>,
     pub query: Signal<String>,
     pub view: Signal<View>,
-    pub items: Signal<Vec<Item>>,
+    pub items: Signal<Vec<Arc<Item>>>,
     pub rows: Signal<Vec<Row>>,
     pub selection: Signal<usize>,
     pub panel_open: Signal<bool>,
@@ -175,8 +178,7 @@ pub struct App {
     last_query: RefCell<String>,
     last_panel_query: RefCell<String>,
     effects: RefCell<Vec<ReactiveEffect>>,
-    history_saver: SnapshotSaver<History>,
-    frecency_saver: SnapshotSaver<Frecency>,
+    saver: SnapshotSaver,
 }
 
 impl App {
@@ -208,14 +210,11 @@ impl App {
                 wake.wake();
             }
         };
-        let history_saver = SnapshotSaver::spawn(
-            "clipboard",
-            move |value| storage::save_snapshot(&clipboard, value),
-            report_save_error.clone(),
-        );
-        let frecency_saver = SnapshotSaver::spawn(
-            "frecency",
-            move |value| storage::save_snapshot(&frecency, value),
+        let saver = SnapshotSaver::spawn(
+            move |snapshot| match snapshot {
+                Snapshot::Clipboard(value) => storage::save_snapshot(&clipboard, value),
+                Snapshot::Frecency(value) => storage::save_snapshot(&frecency, value),
+            },
             report_save_error,
         );
         let searches = {
@@ -284,20 +283,19 @@ impl App {
             last_query: RefCell::new(String::new()),
             last_panel_query: RefCell::new(String::new()),
             effects: RefCell::new(Vec::new()),
-            history_saver,
-            frecency_saver,
+            saver,
         });
         app.refresh(true);
         app.install_query_effect();
         if create_clipboard {
             let history = app.engine.borrow().sources.history.clone();
-            if let Err(e) = app.history_saver.save(history) {
+            if let Err(e) = app.saver.save(Snapshot::Clipboard(history)) {
                 app.add_startup_error(format!("Save clipboard: {e}"));
             }
         }
         if create_frecency {
             let frecency = app.engine.borrow().sources.frecency.clone();
-            if let Err(e) = app.frecency_saver.save(frecency) {
+            if let Err(e) = app.saver.save(Snapshot::Frecency(frecency)) {
                 app.add_startup_error(format!("Save frecency: {e}"));
             }
         }
@@ -641,7 +639,7 @@ impl App {
             .iter()
             .map(|section| section.items.len())
             .sum::<usize>();
-        let mut items = Vec::with_capacity(len);
+        let mut items = Vec::new();
         let mut rows = Vec::with_capacity(len + sections.len());
         for section in sections {
             if section.items.is_empty() {
@@ -651,16 +649,21 @@ impl App {
                 kind: RowKind::Header(section.title),
                 item_index: None,
             });
-            for item in section.items {
+            for (i, item) in section.items.iter().enumerate() {
                 rows.push(Row {
                     kind: if item.kind == "Calculator" {
                         RowKind::Answer
                     } else {
                         RowKind::Item
                     },
-                    item_index: Some(items.len()),
+                    item_index: Some(items.len() + i),
                 });
-                items.push(item);
+            }
+            if section.items.len() == len {
+                items = section.items;
+            } else {
+                items.reserve(len - items.len());
+                items.extend(section.items);
             }
         }
         let heights: Vec<f32> = rows.iter().map(Row::height).collect();
@@ -708,13 +711,14 @@ impl App {
     fn with_selected_untracked<R>(&self, read: impl FnOnce(&Item) -> R) -> Option<R> {
         let index = self.selection.with_untracked(|s| *s);
         self.items
-            .with_untracked(|items| items.get(index).map(read))
+            .with_untracked(|items| items.get(index).map(Arc::as_ref).map(read))
     }
 
     /// `read` of the selected item, following it.
     pub fn with_selected<R>(&self, read: impl FnOnce(&Item) -> R) -> Option<R> {
         let index = self.selection.get();
-        self.items.with(|items| items.get(index).map(read))
+        self.items
+            .with(|items| items.get(index).map(Arc::as_ref).map(read))
     }
 
     pub fn preview_text(&self) -> String {
@@ -739,14 +743,14 @@ impl App {
     }
 
     /// What Enter runs now: the open menu's action, else the item's first.
-    pub fn enter_title(&self) -> Option<String> {
+    pub fn enter_title(&self) -> Option<&'static str> {
         if self.panel_open.get() {
             let index = self.panel_selection.get();
             return self
                 .panel_actions
-                .with(|actions| actions.get(index).map(|action| action.title.clone()));
+                .with(|actions| actions.get(index).map(|action| action.title));
         }
-        self.with_selected(|item| item.actions.first().map(|action| action.title.clone()))?
+        self.with_selected(|item| item.actions.first().map(|action| action.title))?
     }
 
     /// Runs what Enter does.
@@ -1171,9 +1175,10 @@ impl App {
                 self.refresh(false);
             }
             Effect::ClearClips => {
-                self.engine.borrow_mut().sources.history.clear();
-                self.save_history();
-                self.refresh(false);
+                if self.engine.borrow_mut().sources.history.clear() {
+                    self.save_history();
+                    self.refresh(false);
+                }
             }
             Effect::OpenSettings => self.open_settings(),
             Effect::EditConfig => {
@@ -1186,10 +1191,8 @@ impl App {
                 self.host.borrow_mut().take();
                 self.files_generation.fetch_add(1, Ordering::Relaxed);
                 self.searches.cancel();
-                for result in [self.history_saver.close(), self.frecency_saver.close()] {
-                    if let Err(message) = result {
-                        shell::error_box(&message);
-                    }
+                if let Err(message) = self.saver.close() {
+                    shell::error_box(&message);
                 }
                 self.windows.quit();
             }
@@ -1210,14 +1213,14 @@ impl App {
             engine.sources.frecency.prune(now);
             engine.sources.frecency.clone()
         };
-        if let Err(e) = self.frecency_saver.save(snapshot) {
+        if let Err(e) = self.saver.save(Snapshot::Frecency(snapshot)) {
             self.report_error(format!("Save frecency: {e}"));
         }
     }
 
     fn save_history(&self) {
         let snapshot = self.engine.borrow().sources.history.clone();
-        if let Err(e) = self.history_saver.save(snapshot) {
+        if let Err(e) = self.saver.save(Snapshot::Clipboard(snapshot)) {
             self.report_error(format!("Save clipboard: {e}"));
         }
     }
@@ -1297,6 +1300,16 @@ impl App {
         let old_hotkey = config.hotkey.clone();
         let old_login = config.launch_at_login;
         change(&mut config);
+        self.apply_config(config, old_hotkey, old_login)
+    }
+
+    // Keep registration, rollback and persistence out of the per-control closure.
+    fn apply_config(
+        &self,
+        config: Config,
+        old_hotkey: String,
+        old_login: bool,
+    ) -> Result<(), String> {
         let hotkey_changed = config.hotkey != old_hotkey;
         let login_changed = config.launch_at_login != old_login;
         if hotkey_changed {
@@ -1308,7 +1321,24 @@ impl App {
             }
             return Err(format!("Windows refused to change its startup apps: {e}"));
         }
+        let was_capturing = self.engine.borrow().sources.config.clipboard.enabled;
+        let capture_changed = config.clipboard.enabled != was_capturing;
+        if capture_changed
+            && let Some(host) = self.host.borrow().as_ref()
+            && let Err(e) = host.set_clipboard_enabled(config.clipboard.enabled)
+        {
+            if hotkey_changed {
+                let _ = self.use_hotkey(&old_hotkey);
+            }
+            if login_changed {
+                let _ = shell::set_launch_at_login(old_login);
+            }
+            return Err(format!("Couldn't change clipboard history: {e}"));
+        }
         if let Err(e) = storage::save(&self.paths.config, &config) {
+            if capture_changed && let Some(host) = self.host.borrow().as_ref() {
+                let _ = host.set_clipboard_enabled(was_capturing);
+            }
             if hotkey_changed {
                 let _ = self.use_hotkey(&old_hotkey);
             }
@@ -1412,6 +1442,9 @@ impl App {
         }
         let scripts = script::discover(&self.paths.scripts);
         if let Some(host) = self.host.borrow().as_ref() {
+            if let Err(e) = host.set_clipboard_enabled(config.clipboard.enabled) {
+                errors.push(format!("Clipboard history: {e}"));
+            }
             if let Err(e) = host.set_hotkey(&config.hotkey) {
                 errors.push(format!("Hotkey {:?}: {e}", config.hotkey));
             }
@@ -1424,9 +1457,13 @@ impl App {
         let appearance = config.appearance;
         {
             let mut engine = self.engine.borrow_mut();
+            let rebuild = engine.sources.config.quicklinks != config.quicklinks
+                || engine.sources.scripts != scripts;
             engine.sources.config = config;
             engine.sources.scripts = scripts;
-            engine.rebuild();
+            if rebuild {
+                engine.rebuild();
+            }
         }
         self.appearance.set(appearance);
         if matches!(self.current_view(), View::Root | View::Snippets) {
@@ -1485,7 +1522,7 @@ fn filtered_actions(actions: &[Action], query: &str) -> Rc<[Action]> {
     }
     let mut matches: Vec<_> = actions
         .iter()
-        .filter_map(|action| fuzzy::score(query, &action.title).map(|score| (score, action)))
+        .filter_map(|action| fuzzy::score(query, action.title).map(|score| (score, action)))
         .collect();
     matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     matches
@@ -1535,15 +1572,15 @@ mod tests {
     fn filtering_tied_actions_preserves_their_targets_and_order() {
         let actions = [
             Action {
-                title: "Open".into(),
+                title: "Open",
                 effect: Effect::Open("first".into()),
             },
             Action {
-                title: "Delete".into(),
+                title: "Delete",
                 effect: Effect::DeleteClip(42),
             },
             Action {
-                title: "Open".into(),
+                title: "Open",
                 effect: Effect::Open("second".into()),
             },
         ];

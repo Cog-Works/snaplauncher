@@ -13,7 +13,6 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
@@ -22,6 +21,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow};
 use windows::core::w;
 
+// WinUser.h's predefined clipboard format. No OLE APIs are needed.
+const CF_UNICODETEXT: u32 = 13;
 const OPEN_RETRIES: usize = 50;
 const OPEN_RETRY_DELAY: Duration = Duration::from_millis(5);
 const FOREGROUND_TIMEOUT: Duration = Duration::from_millis(500);
@@ -59,39 +60,40 @@ fn open_clipboard() -> io::Result<ClipboardGuard> {
     Err(error)
 }
 
-fn crlf(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 8);
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\r' => {
-                out.push_str("\r\n");
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-            }
-            '\n' => out.push_str("\r\n"),
-            _ => out.push(ch),
+fn windows_text(text: &str) -> Vec<u16> {
+    // Convert directly into the terminated UTF-16 buffer, without a second
+    // full-size UTF-8 copy of the normalized text.
+    let mut wide = Vec::with_capacity(text.len() + 1);
+    let mut after_cr = false;
+    for unit in text.encode_utf16() {
+        match unit {
+            13 => wide.extend_from_slice(&[13, 10]),
+            10 if after_cr => {}
+            10 => wide.extend_from_slice(&[13, 10]),
+            _ => wide.push(unit),
         }
+        after_cr = unit == 13;
     }
-    out
+    wide.push(0);
+    wide
 }
 
-fn lf(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
+fn decode_text(units: &[u16], max_bytes: usize) -> Option<String> {
+    let mut text = String::with_capacity(units.len().min(max_bytes));
+    let mut after_cr = false;
+    for ch in char::decode_utf16(units.iter().copied()) {
+        let ch = ch.unwrap_or(char::REPLACEMENT_CHARACTER);
         match ch {
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                out.push('\n');
-            }
-            _ => out.push(ch),
+            '\r' => text.push('\n'),
+            '\n' if after_cr => {}
+            _ => text.push(ch),
         }
+        if text.len() > max_bytes {
+            return None;
+        }
+        after_cr = ch == '\r';
     }
-    out
+    Some(text)
 }
 
 fn free_global(global: HGLOBAL) {
@@ -108,9 +110,9 @@ fn unlock_global(global: HGLOBAL) {
     }
 }
 
-fn read_unicode_text() -> Option<String> {
+fn read_unicode_text(max_bytes: usize) -> Option<String> {
     // SAFETY: CF_UNICODETEXT is a built-in format; the returned handle stays owned by the clipboard.
-    let data = unsafe { GetClipboardData(u32::from(CF_UNICODETEXT.0)) }.ok()?;
+    let data = unsafe { GetClipboardData(CF_UNICODETEXT) }.ok()?;
     let global = HGLOBAL(data.0);
     // SAFETY: global is a valid clipboard HGLOBAL owned by the clipboard for this call.
     let ptr = unsafe { GlobalLock(global) } as *const u16;
@@ -119,20 +121,28 @@ fn read_unicode_text() -> Option<String> {
     }
     // SAFETY: GlobalSize reports the byte length of the locked clipboard block.
     let bytes = unsafe { GlobalSize(global) };
-    let max_units = bytes / size_of::<u16>();
+    // CRLF is the greatest possible contraction: two units per UTF-8 byte.
+    // Check the terminator too; GlobalSize may include allocator padding.
+    let limit = max_bytes.saturating_mul(2);
+    let max_units = (bytes / size_of::<u16>()).min(limit.saturating_add(1));
     let mut len = 0usize;
-    // SAFETY: len stays below max_units and the clipboard text is NUL-terminated within the block.
+    // SAFETY: only read within the locked block, stopping at its first NUL.
     while len < max_units && unsafe { *ptr.add(len) } != 0 {
         len += 1;
     }
-    // SAFETY: ptr points to len initialized UTF-16 units in the locked block.
-    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let text = String::from_utf16_lossy(slice);
+    let text = if len > limit {
+        None
+    } else {
+        // SAFETY: the preceding scan established len initialized UTF-16 units.
+        decode_text(unsafe { std::slice::from_raw_parts(ptr, len) }, max_bytes)
+    };
     unlock_global(global);
-    Some(lf(&text))
+    text
 }
 
 pub(crate) fn clipboard_text_for_history() -> Option<String> {
+    // SAFETY: querying available formats does not require opening the clipboard.
+    unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.ok()?;
     let _guard = open_clipboard().ok()?;
     // SAFETY: RegisterClipboardFormatW only registers/returns a format id.
     let exclude =
@@ -164,14 +174,12 @@ pub(crate) fn clipboard_text_for_history() -> Option<String> {
             return None;
         }
     }
-    read_unicode_text()
+    read_unicode_text(snap_core::clipboard::MAX_TEXT_BYTES)
 }
 
 /// Replace the clipboard with Unicode text, normalizing newlines for Windows.
 pub fn set_clipboard_text(text: &str) -> io::Result<()> {
-    let normalized = crlf(text);
-    let mut wide: Vec<u16> = normalized.encode_utf16().collect();
-    wide.push(0);
+    let wide = windows_text(text);
     let bytes = wide.len() * size_of::<u16>();
     let _guard = open_clipboard()?;
     // SAFETY: GlobalAlloc allocates movable global memory; failure returns Err.
@@ -193,7 +201,7 @@ pub fn set_clipboard_text(text: &str) -> io::Result<()> {
         return Err(error.into());
     }
     // SAFETY: ownership of global transfers to the clipboard on success; on failure we free it.
-    match unsafe { SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(global.0))) } {
+    match unsafe { SetClipboardData(CF_UNICODETEXT, Some(HANDLE(global.0))) } {
         Ok(_) => Ok(()),
         Err(error) => {
             free_global(global);
@@ -205,7 +213,7 @@ pub fn set_clipboard_text(text: &str) -> io::Result<()> {
 /// Read Unicode text for an explicit paste, not for history capture.
 pub fn clipboard_text() -> Option<String> {
     let _guard = open_clipboard().ok()?;
-    read_unicode_text()
+    read_unicode_text(usize::MAX)
 }
 
 fn modifier(released: &mut Vec<INPUT>, vk: VIRTUAL_KEY) {
@@ -313,6 +321,19 @@ pub fn paste_into(hwnd: isize) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalized_utf16_handles_mixed_newlines_surrogates_and_utf8_limits() {
+        let wide = windows_text("é\r\n水\n𐐀\r\rZ");
+        let expected: Vec<_> = "é\r\n水\r\n𐐀\r\n\r\nZ\0".encode_utf16().collect();
+        assert_eq!(wide, expected);
+        let text = "é\n水\n𐐀\n\nZ";
+        let units = &wide[..wide.len() - 1];
+        assert_eq!(decode_text(units, text.len()).as_deref(), Some(text));
+        assert_eq!(decode_text(units, text.len() - 1), None);
+        assert_eq!(decode_text(&[13, 10, 13, 10], 2).as_deref(), Some("\n\n"));
+        assert_eq!(decode_text(&[0xd800], 3).as_deref(), Some("\u{fffd}"));
+    }
 
     #[test]
     fn clipboard_round_trip_preserves_non_ascii_text() {

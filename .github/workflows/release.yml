@@ -25,14 +25,20 @@ jobs:
 
       - name: Install tools
         run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu --no-self-update &
+          toolchain=$!
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 nsis
-          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
+          # The MinGW metapackages also install a second (POSIX) toolchain.
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-win32 g++-mingw-w64-x86-64-win32 nsis
+          wait "$toolchain"
           rustup default stable
 
       - name: Identify compiler
         id: rust
-        run: echo "version=$(rustc -V | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "version=$(rustc -V | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          # Keep runner-specific paths out of panic locations in the shipped EXE.
+          echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS=--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src=deps --remap-path-prefix=$GITHUB_WORKSPACE=." >> "$GITHUB_ENV"
 
       - name: Reuse Rust dependencies
         uses: actions/cache@v5
@@ -40,19 +46,31 @@ jobs:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-            target/debug/deps
-            target/debug/.fingerprint
-            target/debug/build
+            target/debug/deps/*
+            target/debug/.fingerprint/*
+            target/debug/build/*
             target/dist
-            target/x86_64-pc-windows-gnu/dist/deps
-            target/x86_64-pc-windows-gnu/dist/.fingerprint
-            target/x86_64-pc-windows-gnu/dist/build
-          key: rust-${{ runner.os }}-${{ runner.arch }}-gnu-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
+            target/x86_64-pc-windows-gnu/dist/deps/*
+            target/x86_64-pc-windows-gnu/dist/.fingerprint/*
+            target/x86_64-pc-windows-gnu/dist/build/*
+            !target/**/build/snap-core
+            !target/**/build/snap-win
+            !target/**/build/snaplauncher
+            !target/**/deps/*snap_core-*
+            !target/**/deps/*snap_win-*
+            !target/**/deps/snaplauncher-*
+            !target/**/.fingerprint/snap-*
+            !target/**/.fingerprint/snaplauncher-*
+          key: rust-${{ runner.os }}-${{ runner.arch }}-gnu-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml', '.github/workflows/release.yml') }}
+          restore-keys: |
+            rust-${{ runner.os }}-${{ runner.arch }}-gnu-${{ steps.rust.outputs.version }}-
 
       - name: Release
         run: packaging/release.sh ${{ inputs.publish && '--publish' || '' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          # Each workspace target is built once on a disposable runner.
+          CARGO_INCREMENTAL: "0"
 
       - uses: actions/upload-artifact@v7
         with:

@@ -35,17 +35,19 @@ pub fn load<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
 /// Writes a sibling temporary file, then renames it over `path`, creating
 /// the folder: a crash never leaves half a file. Pretty-printed.
 pub fn save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    write_atomic(path, |writer| serde_json::to_writer_pretty(writer, value))
+    write_atomic(path, &mut |writer| {
+        serde_json::to_writer_pretty(writer, value)
+    })
 }
 
 /// Save machine-managed history without indentation, using the same atomic replacement as [`save`].
 pub fn save_snapshot<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    write_atomic(path, |writer| serde_json::to_writer(writer, value))
+    write_atomic(path, &mut |writer| serde_json::to_writer(writer, value))
 }
 
 fn write_atomic(
     path: &Path,
-    encode: impl FnOnce(&mut io::BufWriter<fs::File>) -> serde_json::Result<()>,
+    encode: &mut dyn FnMut(&mut io::BufWriter<fs::File>) -> serde_json::Result<()>,
 ) -> io::Result<()> {
     if let Some(parent) = path
         .parent()

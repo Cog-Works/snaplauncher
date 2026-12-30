@@ -3,18 +3,13 @@ use snap_core::model::App;
 use std::collections::HashSet;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
-use windows::Win32::Storage::EnhancedStorage::PKEY_Link_TargetParsingPath;
+use windows::Win32::Foundation::{PROPERTYKEY, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
-};
-use windows::Win32::System::Com::StructuredStorage::{
-    PROPVARIANT, PropVariantClear, PropVariantToStringAlloc,
 };
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
-use windows::Win32::UI::Shell::PropertiesSystem::{GPS_DEFAULT, IPropertyStore};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, FOLDERID_CommonPrograms, FOLDERID_Programs,
     IEnumShellItems, IShellItem, IShellItem2, KF_FLAG_DEFAULT, SHGetKnownFolderItem,
@@ -70,9 +65,10 @@ fn apps_from_folder() -> Option<Vec<App>> {
 }
 
 fn app_from_item(item: &IShellItem) -> Option<App> {
-    let name = display_name_raw(item, SIGDN_NORMALDISPLAY)?
-        .trim()
-        .to_string();
+    let mut name = display_name_raw(item, SIGDN_NORMALDISPLAY)?;
+    if name.trim().len() != name.len() {
+        name = name.trim().to_owned();
+    }
     if name.is_empty() || !keep_name(&name) {
         return None;
     }
@@ -98,27 +94,21 @@ fn display_name_raw(item: &IShellItem, sig: SIGDN) -> Option<String> {
 }
 
 fn link_target(item: &IShellItem) -> Option<PathBuf> {
+    // propkey.h: PKEY_Link_TargetParsingPath. The generated constant alone
+    // would pull in the otherwise unused EnhancedStorage bindings.
+    const TARGET: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25),
+        pid: 2,
+    };
     let item2: IShellItem2 = item.cast().ok()?;
-    // SAFETY: item2 is a valid IShellItem2; GPS_DEFAULT yields its default property store.
-    let store: IPropertyStore = unsafe { item2.GetPropertyStore(GPS_DEFAULT) }.ok()?;
-    // SAFETY: the property key is static and GetValue returns an owned PROPVARIANT.
-    let pv = unsafe { store.GetValue(std::ptr::from_ref(&PKEY_Link_TargetParsingPath)) }.ok()?;
-    let pv = PropVariantGuard(pv);
-    let s = propvar_string(&pv.0)?;
-    let path = PathBuf::from(s);
-    path.is_absolute().then_some(path)
-}
-
-fn propvar_string(pv: &PROPVARIANT) -> Option<String> {
-    // SAFETY: pv is a valid initialized PROPVARIANT; the returned string is freed by the guard.
-    let pw = unsafe { PropVariantToStringAlloc(pv) }.ok()?;
-    let pw = CoTaskPwstr(pw);
-    if pw.0.is_null() {
+    // SAFETY: TARGET is a string property; GetString allocates with CoTaskMemAlloc.
+    let target = CoTaskPwstr(unsafe { item2.GetString(&TARGET) }.ok()?);
+    if target.0.is_null() {
         return None;
     }
-    // SAFETY: the guard owns a null-terminated string valid until drop.
-    let s = unsafe { pw.0.to_string() }.ok()?;
-    if s.is_empty() { None } else { Some(s) }
+    // SAFETY: the allocation stays alive through conversion of the terminated string.
+    let path = PathBuf::from(unsafe { target.0.to_string() }.ok()?);
+    path.is_absolute().then_some(path)
 }
 
 fn filesystem_path(item: &IShellItem) -> Option<PathBuf> {
@@ -233,12 +223,8 @@ fn keep_name(name: &str) -> bool {
 fn dedupe_and_sort(apps: &mut Vec<App>) {
     let mut seen = HashSet::new();
     apps.retain(|app| seen.insert(app.name.trim().to_lowercase()));
-    apps.sort_by(|a, b| {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    // Dedupe already removed all equal lowercase keys.
+    apps.sort_by_cached_key(|app| app.name.to_lowercase());
 }
 
 struct ComGuard {
@@ -279,18 +265,26 @@ impl Drop for CoTaskPwstr {
     }
 }
 
-struct PropVariantGuard(PROPVARIANT);
-
-impl Drop for PropVariantGuard {
-    fn drop(&mut self) {
-        // SAFETY: the guard owns this PROPVARIANT value and clears it exactly once.
-        let _ = unsafe { PropVariantClear(&mut self.0) };
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_sort_keeps_the_first_duplicate_and_orders_long_unicode_names() {
+        let mut apps = ["Zebra", "Éditeur", "editor", "éDITEUR", "Alpha"]
+            .map(|name| App {
+                name: name.into(),
+                target: name.into(),
+                path: None,
+            })
+            .to_vec();
+        dedupe_and_sort(&mut apps);
+        assert!(
+            apps.iter()
+                .map(|app| app.name.as_str())
+                .eq(["Alpha", "editor", "Zebra", "Éditeur"])
+        );
+    }
 
     #[test]
     fn lnk_filter_names() {

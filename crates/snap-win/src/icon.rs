@@ -25,25 +25,39 @@ pub struct Rgba {
     pub pixels: Vec<u8>,
 }
 
-/// The shell's icon for a path or `shell:AppsFolder\…` name. Slow: call off
-/// the UI thread; it initialises COM itself.
-pub fn load(name: &str, size: u32) -> Option<Rgba> {
-    if size == 0 {
-        return None;
-    }
-    let com = ComGuard::init().ok();
-    let image = if com.is_some() {
-        load_via_factory(name, size)
-    } else {
-        None
-    };
-    image.or_else(|| load_via_file_info(name, size))
+/// A shell icon session. Construct it on the worker that will load the icons.
+pub struct Loader {
+    com: Option<ComGuard>,
+    // CoUninitialize must run on the thread that called CoInitializeEx.
+    thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
-fn load_via_factory(name: &str, size: u32) -> Option<Rgba> {
-    let name = HSTRING::from(name);
+impl Default for Loader {
+    fn default() -> Self {
+        Self {
+            com: ComGuard::init().ok(),
+            thread_bound: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Loader {
+    /// Load a file or AppsFolder icon, falling back to file info when necessary.
+    pub fn load(&self, name: &str, size: u32) -> Option<Rgba> {
+        if size == 0 {
+            return None;
+        }
+        let name = HSTRING::from(name);
+        self.com
+            .as_ref()
+            .and_then(|_| load_via_factory(&name, size))
+            .or_else(|| load_via_file_info(&name, size))
+    }
+}
+
+fn load_via_factory(name: &HSTRING, size: u32) -> Option<Rgba> {
     // SAFETY: name is a valid HSTRING; a null bind context is accepted.
-    let item: IShellItem = unsafe { SHCreateItemFromParsingName(&name, None) }.ok()?;
+    let item: IShellItem = unsafe { SHCreateItemFromParsingName(name, None) }.ok()?;
     let factory: IShellItemImageFactory = item.cast().ok()?;
     let px = i32::try_from(size).ok()?;
     // SAFETY: GetImage returns an HBITMAP on success; the guard releases it on every path.
@@ -54,7 +68,7 @@ fn load_via_factory(name: &str, size: u32) -> Option<Rgba> {
     }
     let pixels = read_bitmap_32bpp(bitmap.0)?;
     let rgba = pixels_to_rgba(
-        &pixels.bgra,
+        pixels.bgra,
         pixels.width,
         pixels.height,
         !pixels.top_down,
@@ -64,8 +78,7 @@ fn load_via_factory(name: &str, size: u32) -> Option<Rgba> {
     Some(Rgba { size, pixels: rgba })
 }
 
-fn load_via_file_info(name: &str, size: u32) -> Option<Rgba> {
-    let wide = HSTRING::from(name);
+fn load_via_file_info(wide: &HSTRING, size: u32) -> Option<Rgba> {
     let mut info = SHFILEINFOW::default();
     let flags = SHGFI_ICON
         | if size <= 20 {
@@ -76,7 +89,7 @@ fn load_via_file_info(name: &str, size: u32) -> Option<Rgba> {
     // SAFETY: wide is valid; info is a correctly sized SHFILEINFOW output buffer.
     let ret = unsafe {
         SHGetFileInfoW(
-            &wide,
+            wide,
             FILE_FLAGS_AND_ATTRIBUTES(0),
             Some(&mut info),
             size_of::<SHFILEINFOW>() as u32,
@@ -121,7 +134,7 @@ fn icon_to_rgba(icon: HICON, size: u32) -> Option<Rgba> {
         }
     }
     let rgba = pixels_to_rgba(
-        &bgra,
+        bgra,
         pixels.width,
         pixels.height,
         !pixels.top_down,
@@ -282,55 +295,58 @@ fn mask_bit(mask: &MaskBits, x: usize, y: usize) -> bool {
 }
 
 fn pixels_to_rgba(
-    src: &[u8],
+    mut src: Vec<u8>,
     width: usize,
     height: usize,
     bottom_up: bool,
     premultiplied: bool,
     out_size: usize,
 ) -> Option<Vec<u8>> {
-    if width == 0 || height == 0 || out_size == 0 || src.len() < width * height * 4 {
+    if width == 0
+        || height == 0
+        || out_size == 0
+        || src.len() != width.checked_mul(height)?.checked_mul(4)?
+    {
         return None;
     }
-    let has_alpha = src.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0);
-    let mut work = vec![[0u8; 4]; width * height];
-    for y in 0..height {
-        let source_y = if bottom_up { height - 1 - y } else { y };
-        for x in 0..width {
-            let index = (source_y * width + x) * 4;
-            let b = src[index] as u32;
-            let g = src[index + 1] as u32;
-            let r = src[index + 2] as u32;
-            let a = if has_alpha {
-                src[index + 3] as u32
-            } else {
-                255
-            };
-            let (pb, pg, pr) = if premultiplied || !has_alpha {
-                (b, g, r)
-            } else {
-                (
-                    (b * a + 127) / 255,
-                    (g * a + 127) / 255,
-                    (r * a + 127) / 255,
-                )
-            };
-            work[y * width + x] = [pb as u8, pg as u8, pr as u8, a as u8];
+    let (pixels, _) = src.as_chunks_mut::<4>();
+    if bottom_up {
+        let (top, bottom) = pixels.split_at_mut(width * (height / 2));
+        for (a, b) in top
+            .chunks_exact_mut(width)
+            .zip(bottom.rchunks_exact_mut(width))
+        {
+            a.swap_with_slice(b);
         }
     }
-    let mut out = Vec::with_capacity(out_size * out_size * 4);
-    if width == out_size && height == out_size {
-        for pixel in &work {
-            push_rgba(&mut out, pixel[0], pixel[1], pixel[2], pixel[3]);
+    let has_alpha = pixels.iter().any(|pixel| pixel[3] != 0);
+    if !has_alpha {
+        for pixel in pixels.iter_mut() {
+            pixel[3] = 255;
         }
-    } else {
-        for y in 0..out_size {
-            let fy = ((y as f32 + 0.5) * height as f32 / out_size as f32) - 0.5;
-            for x in 0..out_size {
-                let fx = ((x as f32 + 0.5) * width as f32 / out_size as f32) - 0.5;
-                let pixel = bilinear(&work, width, height, fx, fy);
-                push_rgba(&mut out, pixel[0], pixel[1], pixel[2], pixel[3]);
+    } else if !premultiplied {
+        for [b, g, r, a] in pixels.iter_mut() {
+            if *a != 255 {
+                for channel in [b, g, r] {
+                    *channel = ((u16::from(*channel) * u16::from(*a) + 127) / 255) as u8;
+                }
             }
+        }
+    }
+    // The shell normally gives us exactly the requested dimensions. Reuse
+    // that allocation for both conversion and the final image.
+    if width == out_size && height == out_size {
+        for pixel in pixels {
+            *pixel = rgba(*pixel);
+        }
+        return Some(src);
+    }
+    let mut out = Vec::with_capacity(out_size.checked_mul(out_size)?.checked_mul(4)?);
+    for y in 0..out_size {
+        let fy = ((y as f32 + 0.5) * height as f32 / out_size as f32) - 0.5;
+        for x in 0..out_size {
+            let fx = ((x as f32 + 0.5) * width as f32 / out_size as f32) - 0.5;
+            out.extend_from_slice(&rgba(bilinear(pixels, width, height, fx, fy)));
         }
     }
     Some(out)
@@ -359,14 +375,15 @@ fn bilinear(work: &[[u8; 4]], width: usize, height: usize, fx: f32, fy: f32) -> 
     out
 }
 
-fn push_rgba(out: &mut Vec<u8>, b: u8, g: u8, r: u8, a: u8) {
-    if a == 0 {
-        out.extend_from_slice(&[0, 0, 0, 0]);
-        return;
+fn rgba([b, g, r, a]: [u8; 4]) -> [u8; 4] {
+    match a {
+        0 => return [0; 4],
+        255 => return [r, g, b, a],
+        _ => {}
     }
     let unpremultiply =
         |channel: u8| ((channel as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
-    out.extend_from_slice(&[unpremultiply(r), unpremultiply(g), unpremultiply(b), a]);
+    [unpremultiply(r), unpremultiply(g), unpremultiply(b), a]
 }
 
 struct ComGuard {
@@ -442,8 +459,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn odd_bottom_up_image_keeps_middle_row_and_unpremultiplies_alpha() {
+        let source = [[0, 0, 0, 0], [0, 64, 0, 128], [10, 0, 255, 255]]
+            .into_iter()
+            .flat_map(|pixel| pixel.repeat(3))
+            .collect();
+        let out = pixels_to_rgba(source, 3, 3, true, true, 3).unwrap();
+        assert_eq!(
+            out,
+            [[255, 0, 10, 255], [0, 128, 0, 128], [0; 4]]
+                .into_iter()
+                .flat_map(|pixel| pixel.repeat(3))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn resize_interpolates_premultiplied_channels_without_a_transparent_colour_fringe() {
+        let source = vec![0, 0, 255, 255, 255, 0, 0, 0];
+        assert_eq!(
+            pixels_to_rgba(source, 2, 1, false, false, 1).unwrap(),
+            [255, 0, 0, 128]
+        );
+    }
+
+    #[test]
     fn loads_notepad_icon() {
-        let icon = load(r"C:\windows\system32\notepad.exe", 32).expect("notepad icon");
+        let icon = Loader::default()
+            .load(r"C:\windows\system32\notepad.exe", 32)
+            .expect("notepad icon");
         assert_eq!(icon.size, 32);
         assert_eq!(icon.pixels.len(), 32 * 32 * 4);
         assert!(

@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::str::Chars;
 
-const EXACT: u32 = 10_000;
+pub(crate) const EXACT: u32 = 10_000;
 const PREFIX: u32 = 8_000;
 const WORD_PREFIX: u32 = 6_500;
 const ACRONYM: u32 = 5_000;
@@ -55,6 +55,15 @@ impl<'a> Query<'a> {
         }
     }
 
+    /// A case-folded needle for searching text already normalized by `fold_char`.
+    pub(crate) fn folded(&self) -> Cow<'_, str> {
+        if self.needle.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(self.needle.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(&self.needle)
+        }
+    }
+
     pub(crate) fn score(&self, text: &str) -> Option<u32> {
         if self.raw_empty {
             return Some(0);
@@ -81,6 +90,30 @@ impl<'a> Query<'a> {
         self.score_unicode(text)
     }
 
+    pub(crate) fn contains_ascii(&self, text: &str) -> bool {
+        if self.len == 0 {
+            return true;
+        }
+        if self.len != self.needle.len() || self.len > text.len() {
+            return false;
+        }
+        let q = self.needle.as_bytes();
+        let bytes = text.as_bytes();
+        if bytes.len() >= 128 {
+            // Only visit candidate starts; keep overlapping and final matches.
+            let starts = &bytes[..=bytes.len() - q.len()];
+            return memchr::memchr2_iter(
+                q[0].to_ascii_lowercase(),
+                q[0].to_ascii_uppercase(),
+                starts,
+            )
+            .any(|i| bytes[i + 1..i + q.len()].eq_ignore_ascii_case(&q[1..]));
+        }
+        bytes
+            .windows(q.len())
+            .any(|w| w[0].eq_ignore_ascii_case(&q[0]) && w[1..].eq_ignore_ascii_case(&q[1..]))
+    }
+
     pub(crate) fn contains(&self, text: &str) -> bool {
         if self.len == 0 {
             return true;
@@ -89,14 +122,7 @@ impl<'a> Query<'a> {
             return false;
         }
         if text.is_ascii() {
-            if self.len != self.needle.len() {
-                return false;
-            }
-            let q = self.needle.as_bytes();
-            return text
-                .as_bytes()
-                .windows(q.len())
-                .any(|w| w[0].eq_ignore_ascii_case(&q[0]) && w[1..].eq_ignore_ascii_case(&q[1..]));
+            return self.contains_ascii(text);
         }
 
         let mut q = self.needle.chars();
@@ -254,7 +280,7 @@ fn is_word_start_ascii(t: &[u8], i: usize) -> bool {
         || (t[i - 1].is_ascii_lowercase() && t[i].is_ascii_uppercase())
 }
 
-fn fold_char(c: char) -> Option<char> {
+pub(crate) fn fold_char(c: char) -> Option<char> {
     if c.is_ascii() {
         return Some(c.to_ascii_lowercase());
     }
@@ -366,6 +392,16 @@ mod tests {
         assert!(query.contains("жж\u{301}Я"));
         assert_eq!(query.score("zhya"), None);
         assert!(!query.contains("zhya"));
+    }
+
+    #[test]
+    fn long_ascii_contains_checks_last_position_overlaps_and_punctuation() {
+        let text = format!("{};aAbC", "0".repeat(512));
+        assert!(contains("ABC", &text));
+        assert!(contains(";A", &text));
+        assert!(contains("c", &text));
+        assert!(!contains("abcd", &text));
+        assert!(!contains("ж", &text));
     }
 
     #[test]

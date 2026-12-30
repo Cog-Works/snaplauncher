@@ -1,5 +1,6 @@
 //! Script commands: files in the scripts folder, described by Raycast-style
 //! header comments (`@raycast.title`, `@raycast.description`, or `@snap.*`).
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -24,68 +25,73 @@ pub fn discover(dir: &Path) -> Vec<Script> {
         return Vec::new();
     };
     let mut scripts = Vec::new();
-    for entry in entries {
-        let Ok(entry) = entry else {
-            continue;
-        };
+    let mut bytes = Vec::new();
+    for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(metadata) = fs::metadata(&path) else {
-            continue;
-        };
-        if !metadata.is_file() {
-            continue;
-        }
         let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
             continue;
         };
-        let ext = ext.to_ascii_lowercase();
-        if !matches!(ext.as_str(), "ps1" | "bat" | "cmd" | "py" | "js" | "exe") {
+        let executable = ext.eq_ignore_ascii_case("exe");
+        if !executable
+            && !["ps1", "bat", "cmd", "py", "js"]
+                .iter()
+                .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+        {
             continue;
         }
-        let stem = path
-            .file_stem()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if ext == "exe" {
-            scripts.push(Script {
-                path,
-                title: stem,
-                description: String::new(),
-            });
-            continue;
-        }
-        let mut bytes = Vec::with_capacity(HEADER_BYTES as usize);
-        let Ok(file) = File::open(&path) else {
-            continue;
+        // Directory enumeration supplies the type on Windows. Preserve the
+        // previous follow-links behavior without reopening every regular file.
+        let is_file = match entry.file_type() {
+            Ok(kind) if !kind.is_symlink() => kind.is_file(),
+            _ => path.is_file(),
         };
-        if file.take(HEADER_BYTES).read_to_end(&mut bytes).is_err() {
+        if !is_file {
             continue;
         }
-        let text = decode_text(&bytes);
-        let (title, description) = parse_header(&text);
-        scripts.push(Script {
-            path,
-            title: title.filter(|value| !value.is_empty()).unwrap_or(stem),
-            description: description.unwrap_or_default(),
+        let (title, description) = if executable {
+            (None, None)
+        } else {
+            let Ok(file) = File::open(&path) else {
+                continue;
+            };
+            bytes.clear();
+            bytes.reserve(HEADER_BYTES as usize);
+            if file.take(HEADER_BYTES).read_to_end(&mut bytes).is_err() {
+                continue;
+            }
+            parse_header(&decode_text(&bytes))
+        };
+        let title = title.unwrap_or_else(|| {
+            path.file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
         });
+        scripts.push((
+            title.to_lowercase(),
+            Script {
+                path,
+                title,
+                description: description.unwrap_or_default(),
+            },
+        ));
     }
-    scripts.sort_by_cached_key(|script| {
-        (
-            script.title.to_lowercase(),
-            script.title.clone(),
-            script.path.clone(),
-        )
+    scripts.sort_unstable_by(|(a_key, a), (b_key, b)| {
+        a_key
+            .cmp(b_key)
+            .then_with(|| a.title.cmp(&b.title))
+            .then_with(|| a.path.cmp(&b.path))
     });
-    scripts
+    scripts.into_iter().map(|(_, script)| script).collect()
 }
 
-fn decode_text(bytes: &[u8]) -> String {
+fn decode_text(bytes: &[u8]) -> Cow<'_, str> {
     let (data, little_endian) = match bytes {
         [0xff, 0xfe, data @ ..] => (data, true),
         [0xfe, 0xff, data @ ..] => (data, false),
         _ => {
             let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-            return String::from_utf8_lossy(bytes).into_owned();
+            return String::from_utf8_lossy(bytes);
         }
     };
     // A bounded header read may end halfway through a UTF-16 unit.
@@ -97,9 +103,11 @@ fn decode_text(bytes: &[u8]) -> String {
             u16::from_be_bytes(pair)
         }
     });
-    char::decode_utf16(units)
-        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect()
+    Cow::Owned(
+        char::decode_utf16(units)
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect(),
+    )
 }
 
 fn parse_header(text: &str) -> (Option<String>, Option<String>) {
@@ -115,6 +123,9 @@ fn parse_header(text: &str) -> (Option<String>, Option<String>) {
         if description.is_none() {
             description = metadata_value(comment, &["@raycast.description", "@snap.description"])
                 .map(str::to_owned);
+        }
+        if title.is_some() && description.is_some() {
+            break;
         }
     }
     (title, description)
@@ -189,6 +200,25 @@ mod tests {
     fn temp_dir() -> PathBuf {
         let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("snap-core-script-{}-{id}", std::process::id()))
+    }
+
+    #[test]
+    fn mixed_case_extensions_and_utf16_headers_sort_by_title_then_path() {
+        let dir = temp_dir();
+        fs::create_dir_all(dir.join("ignored.Py")).unwrap();
+        let header: Vec<u8> = "\u{feff}# @snap.title Run\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        fs::write(dir.join("b.Ps1"), header).unwrap();
+        fs::write(dir.join("a.JS"), "\u{feff}// @snap.title Run\n").unwrap();
+        fs::write(dir.join("run.ExE"), []).unwrap();
+        let scripts = discover(&dir);
+        fs::remove_dir_all(dir).unwrap();
+        let names = scripts
+            .iter()
+            .map(|script| script.path.file_name().unwrap().to_str().unwrap());
+        assert!(names.eq(["a.JS", "b.Ps1", "run.ExE"]));
     }
 
     #[test]

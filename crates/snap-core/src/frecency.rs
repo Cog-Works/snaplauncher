@@ -16,6 +16,12 @@ struct Entry {
     /// Unix seconds `score` was last brought up to.
     at: u64,
 }
+impl Entry {
+    fn score_at(&self, now: u64) -> f64 {
+        decay(self.score, now.saturating_sub(self.at))
+    }
+}
+
 impl Frecency {
     /// Count a use of `id` at `now` (Unix seconds).
     pub fn record(&mut self, id: &str, now: u64) {
@@ -38,11 +44,9 @@ impl Frecency {
     }
     /// 0.0 for what was never run.
     pub fn score(&self, id: &str, now: u64) -> f64 {
-        match self.entries.get(id) {
-            Some(entry) if now > entry.at => decay(entry.score, now - entry.at),
-            Some(entry) => entry.score,
-            None => 0.0,
-        }
+        self.entries
+            .get(id)
+            .map_or(0.0, |entry| entry.score_at(now))
     }
     /// Drops entries decayed below 0.01, so the file stays bounded.
     pub fn prune(&mut self, now: u64) {
@@ -55,21 +59,19 @@ impl Frecency {
         });
     }
 
-    pub(crate) fn score_file(&self, path: &str, now: u64) -> f64 {
-        if self.entries.is_empty() {
-            return 0.0;
-        }
-        let prefix = "file:";
-        let total = prefix.len() + path.len();
-        if total <= 512 {
-            let mut buffer = [0u8; 512];
-            buffer[..prefix.len()].copy_from_slice(prefix.as_bytes());
-            buffer[prefix.len()..total].copy_from_slice(path.as_bytes());
-            if let Ok(id) = std::str::from_utf8(&buffer[..total]) {
-                return self.score(id, now);
-            }
-        }
-        self.score(&format!("{prefix}{path}"), now)
+    /// Borrow paths directly from history instead of constructing "file:…" for
+    /// every candidate. A cancelled or empty search never builds the lookup.
+    pub(crate) fn file_scorer(&self, now: u64) -> impl Fn(&str) -> f64 + '_ {
+        let scores = std::cell::LazyCell::new(move || {
+            self.entries
+                .iter()
+                .filter_map(|(id, entry)| {
+                    let path = id.strip_prefix("file:")?;
+                    Some((path, entry.score_at(now)))
+                })
+                .collect::<HashMap<_, _>>()
+        });
+        move |path| scores.get(path).copied().unwrap_or(0.0)
     }
 }
 
@@ -95,6 +97,18 @@ mod tests {
         frecency.record("app:x", week);
         assert!((frecency.score("app:x", week) - 1.5).abs() < 1e-9);
         assert!((frecency.score("app:x", 2 * week) - 0.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn file_score_preserves_long_unicode_paths_without_leaking_into_the_next_match() {
+        let mut history = Frecency::default();
+        let path = "目录/".repeat(200);
+        history.record(&format!("file:{path}"), 0);
+        history.record("file:x", 604800);
+        let score = history.file_scorer(604800);
+        assert_eq!(score(&path), 0.5);
+        assert_eq!(score("x"), 1.0);
+        assert_eq!(score("unseen"), 0.0);
     }
 
     #[test]

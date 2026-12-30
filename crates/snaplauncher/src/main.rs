@@ -108,6 +108,13 @@ fn build(cx: &mut WindowContext) {
         errors.push(error);
     }
 
+    if let Ok(Some(host)) = &host
+        && config.clipboard.enabled
+        && let Err(e) = host.set_clipboard_enabled(true)
+    {
+        errors.push(format!("Clipboard history: {e}"));
+    }
+
     let blurred = runtime.signal(false);
     let appearance = runtime.signal(config.appearance);
     let look = theme::install(&runtime, cx.ui.theme(), blurred.clone(), appearance.clone());

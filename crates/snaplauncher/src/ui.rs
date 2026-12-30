@@ -6,9 +6,8 @@ use snap_core::{
 };
 use zgx::{
     compose::{
-        NodeHandle, ScrollbarStyle, VariableHeights, View, button, column, component, div,
-        image_signal, row, scroll, svg, switch, text, text_input, text_signal,
-        variable_virtual_list,
+        NodeHandle, ScrollbarStyle, VariableHeights, View, button, column, component, div, image,
+        row, scroll, svg, switch, text, text_input, text_signal, variable_virtual_list,
     },
     input::{EventPhase, InputEvent, PointerButton},
     reactive::Signal,
@@ -376,7 +375,8 @@ fn item_at<R>(app: &App, index: &Signal<usize>, read: impl FnOnce(&Item) -> R) -
     let item_index = app
         .rows
         .with(|rows| rows.get(row_index).and_then(|row| row.item_index))?;
-    app.items.with(|items| items.get(item_index).map(read))
+    app.items
+        .with(|items| items.get(item_index).map(|item| read(item)))
 }
 
 fn item_index_at(app: &App, index: &Signal<usize>) -> Option<usize> {
@@ -592,35 +592,26 @@ fn item_icon(app: &Rc<App>, icon: Icon, kind: &str) -> View {
     match icon {
         Icon::Glyph(glyph) => glyph_tile(glyph),
         Icon::Shell(name) => {
-            if let Err(e) = app.icons.request(&name) {
-                app.add_startup_error(format!("Icons: {e}"));
-            }
-            shell_icon(app.clone(), name, fallback_glyph(kind))
+            let fallback = fallback_glyph(kind);
+            let icon = match app.icons.request(name) {
+                Ok(icon) => icon,
+                Err(e) => {
+                    app.add_startup_error(format!("Icons: {e}"));
+                    return glyph_tile(fallback);
+                }
+            };
+            let ready = icon.clone();
+            switch(
+                move || ready.with(Option::is_some),
+                move |_, _| match icon.get() {
+                    Some(source) => image("", source).size(28., 28.).shrink_0(),
+                    None => glyph_tile(fallback),
+                },
+            )
+            .size(28., 28.)
+            .shrink_0()
         }
     }
-}
-
-fn shell_icon(app: Rc<App>, name: String, fallback: Glyph) -> View {
-    let select_app = app.clone();
-    let select_name = name.clone();
-    switch(
-        move || select_app.icons.get(&select_name).is_some(),
-        move |loaded, _| {
-            if loaded && let Some(source) = app.icons.get(&name) {
-                let cache = app.icons.clone();
-                let load_name = name.clone();
-                image_signal("", move || {
-                    cache.get(&load_name).unwrap_or_else(|| source.clone())
-                })
-                .size(28., 28.)
-                .shrink_0()
-            } else {
-                glyph_tile(fallback)
-            }
-        },
-    )
-    .size(28., 28.)
-    .shrink_0()
 }
 
 fn fallback_glyph(kind: &str) -> Glyph {
@@ -731,9 +722,7 @@ fn clip_details(app: Rc<App>) -> View {
         .pb(6.)
         .shrink_0()
         .child(detail("Copied", |clip| relative_age(clip.at, now_secs())))
-        .child(detail("Characters", |clip| {
-            clip.text.chars().count().to_string()
-        }))
+        .child(detail("Characters", |clip| clip.char_count().to_string()))
         .child(detail("Pinned", |clip| {
             if clip.pinned { "Yes" } else { "No" }.to_owned()
         }))
@@ -890,9 +879,9 @@ fn action_row(app: Rc<App>, index: usize, action: &Action) -> View {
                 _ => {}
             }
         })
-        .child(mark(icons::effect_mark(&action.effect, &action.title), 16.))
+        .child(mark(icons::effect_mark(&action.effect, action.title), 16.))
         .child(
-            text(action.title.clone())
+            text(action.title)
                 .grow()
                 .flex_basis(0.)
                 .min_w(0.)
@@ -1087,7 +1076,7 @@ fn bar_actions(app: Rc<App>) -> View {
                     }
                 })
                 .child(text_signal(move || {
-                    title_app.enter_title().unwrap_or_default()
+                    title_app.enter_title().unwrap_or_default().to_owned()
                 }))
                 .child(
                     key_cap(mark(Mark::Enter, 12.))

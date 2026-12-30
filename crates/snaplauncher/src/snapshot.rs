@@ -1,5 +1,5 @@
-//! Batch bursts without extending the deadline on every update. A slow disk
-//! can hold at most one pending snapshot in addition to the one being written.
+//! One disk writer. Each file gets one pending snapshot and an independent
+//! error status. A burst cannot extend the first update's deadline.
 use std::{
     cell::RefCell,
     io,
@@ -8,59 +8,71 @@ use std::{
     time::Duration,
 };
 
+use snap_core::{clipboard::History, frecency::Frecency};
+
 const WRITE_INTERVAL: Duration = Duration::from_millis(300);
 
-struct State<T> {
-    pending: Option<T>,
+pub enum Snapshot {
+    Clipboard(History),
+    Frecency(Frecency),
+}
+
+#[derive(Default)]
+struct State {
+    pending: [Option<Snapshot>; 2],
     closing: bool,
 }
 
-pub struct SnapshotSaver<T> {
-    state: Arc<(Mutex<State<T>>, Condvar)>,
+impl State {
+    fn idle(&self) -> bool {
+        self.pending.iter().all(Option::is_none)
+    }
+}
+
+pub struct SnapshotSaver {
+    state: Arc<(Mutex<State>, Condvar)>,
     worker: RefCell<Option<JoinHandle<Result<(), String>>>>,
 }
 
-impl<T> SnapshotSaver<T> {
+impl SnapshotSaver {
     pub fn spawn(
-        label: &'static str,
-        save: impl Fn(&T) -> io::Result<()> + Send + 'static,
+        save: impl Fn(&Snapshot) -> io::Result<()> + Send + 'static,
         report: impl Fn(String) + Send + 'static,
-    ) -> Self
-    where
-        T: Send + 'static,
-    {
-        let state = Arc::new((
-            Mutex::new(State {
-                pending: None,
-                closing: false,
-            }),
-            Condvar::new(),
-        ));
+    ) -> Self {
+        let state = Arc::new((Mutex::new(State::default()), Condvar::new()));
         let shared = state.clone();
         let worker = thread::spawn(move || {
             let (lock, changed) = &*shared;
-            let mut last_write = Ok(());
+            let mut errors = [None, None];
             loop {
-                let Ok(guard) = lock.lock() else {
-                    return Err(format!("Save {label}: worker interrupted"));
-                };
+                let guard = lock.lock().map_err(|_| "Save worker interrupted")?;
                 let guard = changed
-                    .wait_while(guard, |s| s.pending.is_none() && !s.closing)
-                    .map_err(|_| format!("Save {label}: worker interrupted"))?;
+                    .wait_while(guard, |s| s.idle() && !s.closing)
+                    .map_err(|_| "Save worker interrupted")?;
                 let (mut guard, _) = changed
                     .wait_timeout_while(guard, WRITE_INTERVAL, |s| !s.closing)
-                    .map_err(|_| format!("Save {label}: worker interrupted"))?;
-                let Some(latest) = guard.pending.take() else {
-                    return last_write;
-                };
+                    .map_err(|_| "Save worker interrupted")?;
+                let batch = std::mem::take(&mut guard.pending);
                 let closing = guard.closing;
                 drop(guard);
-                last_write = save(&latest).map_err(|e| format!("Save {label}: {e}"));
-                if closing {
-                    return last_write;
+
+                for (pending, error) in batch.into_iter().zip(&mut errors) {
+                    let Some(snapshot) = pending else { continue };
+                    let label = match snapshot {
+                        Snapshot::Clipboard(_) => "clipboard",
+                        Snapshot::Frecency(_) => "frecency",
+                    };
+                    *error = save(&snapshot).err().map(|e| format!("Save {label}: {e}"));
+                    if !closing && let Some(message) = error {
+                        report(message.clone());
+                    }
                 }
-                if let Err(error) = &last_write {
-                    report(error.clone());
+                if closing {
+                    return match errors {
+                        [None, None] => Ok(()),
+                        [Some(e), None] | [None, Some(e)] => Err(e),
+                        [Some(a), Some(b)] => Err(format!("{a}\n{b}")),
+                    };
                 }
             }
         });
@@ -70,17 +82,23 @@ impl<T> SnapshotSaver<T> {
         }
     }
 
-    pub fn save(&self, snapshot: T) -> Result<(), String> {
+    pub fn save(&self, snapshot: Snapshot) -> Result<(), String> {
         let (lock, changed) = &*self.state;
         let mut state = lock.lock().map_err(|_| "Save worker interrupted")?;
         if state.closing {
             return Err("Save worker stopped".into());
         }
-        let previous = state.pending.replace(snapshot);
+        let idle = state.idle();
+        let slot = match snapshot {
+            Snapshot::Clipboard(_) => 0,
+            Snapshot::Frecency(_) => 1,
+        };
+        let previous = state.pending[slot].replace(snapshot);
         drop(state);
-        if previous.is_none() {
+        if idle {
             changed.notify_one();
         }
+        drop(previous);
         Ok(())
     }
 
@@ -95,7 +113,7 @@ impl<T> SnapshotSaver<T> {
     }
 }
 
-impl<T> Drop for SnapshotSaver<T> {
+impl Drop for SnapshotSaver {
     fn drop(&mut self) {
         let _ = self.close();
     }
@@ -106,38 +124,57 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
+    fn history(at: u64) -> Snapshot {
+        let mut clips = History::default();
+        clips.push("example", at, 1);
+        Snapshot::Clipboard(clips)
+    }
+
     #[test]
     fn shutdown_persists_latest_state_even_during_an_earlier_write() {
         let (writes, saved) = mpsc::channel();
         let (resume, gate) = mpsc::channel();
         let saver = SnapshotSaver::spawn(
-            "test",
-            move |v: &u32| {
-                writes.send(*v).unwrap();
-                if *v == 1 {
+            move |snapshot| {
+                let Snapshot::Clipboard(clips) = snapshot else {
+                    panic!("unexpected snapshot")
+                };
+                let at = clips.iter().next().unwrap().at;
+                writes.send(at).unwrap();
+                if at == 1 {
                     gate.recv_timeout(Duration::from_secs(3)).unwrap();
                 }
                 Ok(())
             },
             |error| panic!("{error}"),
         );
-        saver.save(1).unwrap();
+        saver.save(history(1)).unwrap();
         assert_eq!(saved.recv_timeout(Duration::from_secs(3)).unwrap(), 1);
-        saver.save(2).unwrap();
-        saver.save(3).unwrap();
+        saver.save(history(2)).unwrap();
+        saver.save(history(3)).unwrap();
         resume.send(()).unwrap();
         saver.close().unwrap();
         assert_eq!(saved.into_iter().collect::<Vec<_>>(), [3]);
     }
 
     #[test]
-    fn shutdown_surfaces_the_last_write_error() {
+    fn shutdown_flushes_both_files_without_hiding_an_earlier_failure() {
+        let (tx, rx) = mpsc::channel();
         let saver = SnapshotSaver::spawn(
-            "history",
-            |_: &u32| Err(io::Error::other("disk full")),
+            move |snapshot| match snapshot {
+                Snapshot::Clipboard(_) => Err(io::Error::other("disk full")),
+                Snapshot::Frecency(state) => {
+                    tx.send(state.score("app", 1)).unwrap();
+                    Ok(())
+                }
+            },
             |_| {},
         );
-        saver.save(1).unwrap();
-        assert_eq!(saver.close().unwrap_err(), "Save history: disk full");
+        saver.save(history(1)).unwrap();
+        let mut state = Frecency::default();
+        state.record("app", 1);
+        saver.save(Snapshot::Frecency(state)).unwrap();
+        assert_eq!(saver.close().unwrap_err(), "Save clipboard: disk full");
+        assert!(rx.try_recv().unwrap() > 0.0);
     }
 }

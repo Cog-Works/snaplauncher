@@ -1,6 +1,6 @@
 //! The file index.
 use std::collections::VecDeque;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::os::windows::fs::MetadataExt;
 use std::path::PathBuf;
 use windows::Win32::Storage::FileSystem::{
@@ -46,6 +46,7 @@ pub fn index_cancellable(
     // Queue indices into the append-only output instead of cloning directory paths.
     let mut queue = VecDeque::<usize>::new();
     let mut children = Vec::new();
+    let mut parent = PathBuf::new();
     loop {
         if cancelled() {
             return None;
@@ -68,6 +69,8 @@ pub fn index_cancellable(
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
+        let remaining = limit - out.len();
+        let compare = |a: &(OsString, bool), b: &(OsString, bool)| a.0.cmp(&b.0);
         for entry in entries {
             if cancelled() {
                 return None;
@@ -84,25 +87,34 @@ pub fn index_cancellable(
             }
             let name = entry.file_name();
             if !skip_name(&name) {
-                children.push((dir.join(name), meta.is_dir()));
+                children.push((name, meta.is_dir()));
+                // Near the global limit even one directory can have many
+                // more children than will fit. Keep only the earliest names.
+                if children.len() == remaining.saturating_mul(2) {
+                    children.select_nth_unstable_by(remaining, compare);
+                    children.truncate(remaining);
+                }
             }
         }
-
-        // Siblings share a prefix, so comparing the raw paths preserves component order.
-        let compare =
-            |a: &(PathBuf, bool), b: &(PathBuf, bool)| a.0.as_os_str().cmp(b.0.as_os_str());
-        let remaining = limit - out.len();
         if children.len() > remaining {
             children.select_nth_unstable_by(remaining, compare);
             children.truncate(remaining);
         }
         children.sort_unstable_by(compare);
         let at_limit = children.len() == remaining;
+        if children.is_empty() {
+            continue;
+        }
+        // The parent may itself live in `out`, which can move on reserve.
+        parent.clone_from(dir);
         out.reserve(children.len());
-        for (path, is_dir) in children.drain(..) {
+        for (name, is_dir) in children.drain(..) {
             if is_dir && !at_limit {
                 queue.push_back(out.len());
             }
+            let mut path = PathBuf::with_capacity(parent.as_os_str().len() + 1 + name.len());
+            path.push(&parent);
+            path.push(name);
             out.push(path);
         }
     }

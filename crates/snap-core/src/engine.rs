@@ -15,7 +15,7 @@ use std::{
     cmp::Ordering,
     collections::{BinaryHeap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 const MAX_VIEW_ROWS: usize = 200;
@@ -47,7 +47,7 @@ pub struct Engine {
     pub sources: Sources,
     /// Root rows built from apps, scripts, quicklinks and commands: rebuilt
     /// by `rebuild`, not per keystroke.
-    root: Vec<Item>,
+    root: Vec<Arc<Item>>,
 }
 impl Engine {
     /// Build the root index from the initial sources.
@@ -61,31 +61,44 @@ impl Engine {
     }
     /// Call after changing `sources.config`, `apps` or `scripts`.
     pub fn rebuild(&mut self) {
-        let mut root = Vec::new();
-        let mut seen = HashSet::new();
+        let builtins = builtin_items();
+        let capacity = self.sources.apps.len()
+            + self.sources.scripts.len()
+            + self.sources.config.quicklinks.len()
+            + builtins.len();
+        let mut root = Vec::with_capacity(capacity);
+        let mut seen = HashSet::with_capacity(capacity);
 
         for app in &self.sources.apps {
             let path = app.path.as_ref();
             let path_text = path.map(|path| path.to_string_lossy().into_owned());
-            let mut actions = vec![Action {
-                title: "Open".to_owned(),
-                effect: Effect::Open(app.target.clone()),
-            }];
-            let mut keywords = vec![app.target.clone()];
+            let target: Arc<str> = Arc::from(app.target.as_str());
+            let mut actions = Vec::with_capacity(if path.is_some() { 4 } else { 1 });
+            actions.push(Action {
+                title: "Open",
+                effect: Effect::Open(target.clone()),
+            });
+            let mut keywords = Vec::with_capacity(1 + usize::from(path.is_some()));
+            keywords.push(app.target.clone());
             if let (Some(path), Some(path_text)) = (path, path_text.as_ref()) {
+                let location: Arc<str> = if path_text == &app.target {
+                    target.clone()
+                } else {
+                    keywords.push(path_text.clone());
+                    Arc::from(path_text.as_str())
+                };
                 actions.push(Action {
-                    title: "Run as Administrator".to_owned(),
-                    effect: Effect::OpenAsAdmin(path_text.clone()),
+                    title: "Run as Administrator",
+                    effect: Effect::OpenAsAdmin(location.clone()),
                 });
                 actions.push(Action {
-                    title: "Show in Explorer".to_owned(),
+                    title: "Show in Explorer",
                     effect: Effect::Reveal(path.clone()),
                 });
                 actions.push(Action {
-                    title: "Copy Path".to_owned(),
-                    effect: Effect::Copy(Arc::from(path_text.as_str())),
+                    title: "Copy Path",
+                    effect: Effect::Copy(location),
                 });
-                keywords.push(path_text.clone());
             }
             push_unique(
                 &mut root,
@@ -95,7 +108,7 @@ impl Engine {
                     title: app.name.clone(),
                     subtitle: path_text.unwrap_or_else(|| app.target.clone()),
                     kind: "Application",
-                    icon: Icon::Shell(app.target.clone()),
+                    icon: Icon::Shell(target),
                     keywords,
                     actions,
                 },
@@ -120,11 +133,11 @@ impl Engine {
                     keywords,
                     actions: vec![
                         Action {
-                            title: "Run".to_owned(),
+                            title: "Run",
                             effect: Effect::RunScript(script.path.clone()),
                         },
                         Action {
-                            title: "Reveal".to_owned(),
+                            title: "Reveal",
                             effect: Effect::Reveal(script.path.clone()),
                         },
                     ],
@@ -136,7 +149,7 @@ impl Engine {
             push_unique(&mut root, &mut seen, quicklink_item(link));
         }
 
-        for item in builtin_items() {
+        for item in builtins {
             push_unique(&mut root, &mut seen, item);
         }
         self.root = root;
@@ -161,20 +174,22 @@ impl Engine {
     }
 
     fn root_empty(&self, now: u64) -> Vec<Section> {
-        let mut scored: Vec<(usize, f64)> = self
-            .root
-            .iter()
-            .enumerate()
-            .filter_map(|(index, item)| {
-                let score = self.sources.frecency.score(&item.id, now);
-                (score > 0.0).then_some((index, score))
-            })
-            .collect();
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-        let mut sections = Vec::new();
-        // Root IDs are already unique. At most eight indices need excluding.
-        scored.truncate(MAX_SUGGESTIONS);
+        // Keep just the eight winners in rank order. Equal scores keep discovery order.
+        let mut scored = Vec::with_capacity(MAX_SUGGESTIONS);
+        for (index, item) in self.root.iter().enumerate() {
+            let score = self.sources.frecency.score(&item.id, now);
+            if score <= 0.0 {
+                continue;
+            }
+            let position = scored.partition_point(|&(_, earlier)| earlier >= score);
+            if position < MAX_SUGGESTIONS {
+                if scored.len() == MAX_SUGGESTIONS {
+                    scored.pop();
+                }
+                scored.insert(position, (index, score));
+            }
+        }
+        let mut sections = Vec::with_capacity(2);
         if !scored.is_empty() {
             let items = scored
                 .iter()
@@ -185,13 +200,12 @@ impl Engine {
                 items,
             });
         }
-        let commands: Vec<Item> = self
-            .root
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| !scored.iter().any(|(suggested, _)| suggested == index))
-            .map(|(_, item)| item.clone())
-            .collect();
+        let mut commands = Vec::with_capacity(self.root.len() - scored.len());
+        for (index, item) in self.root.iter().enumerate() {
+            if !scored.iter().any(|&(suggested, _)| suggested == index) {
+                commands.push(Arc::clone(item));
+            }
+        }
         if !commands.is_empty() {
             sections.push(Section {
                 title: "Commands".to_owned(),
@@ -214,18 +228,18 @@ impl Engine {
                 keywords: Vec::new(),
                 actions: vec![
                     Action {
-                        title: "Copy".to_owned(),
+                        title: "Copy",
                         effect: Effect::Copy(text.clone()),
                     },
                     Action {
-                        title: "Paste".to_owned(),
+                        title: "Paste",
                         effect: Effect::Paste(text),
                     },
                 ],
             };
             sections.push(Section {
                 title: "Calculator".to_owned(),
-                items: vec![item],
+                items: vec![Arc::new(item)],
             });
         }
 
@@ -237,29 +251,29 @@ impl Engine {
             });
         }
 
-        let mut use_items = Vec::new();
-        let mut used = HashSet::new();
-        let encoded = percent_encode(query);
-        for link in &self.sources.config.web_searches {
-            let id = format!("web:{}|{}", link.name, link.target);
-            if !used.insert(id.clone()) {
+        let searches = &self.sources.config.web_searches;
+        let mut use_items = Vec::with_capacity(searches.len() + 1);
+        let mut used = HashSet::with_capacity(searches.len());
+        let encoded = std::cell::LazyCell::new(|| percent_encode(query));
+        for link in searches {
+            if !used.insert((&link.name, &link.target)) {
                 continue;
             }
             let target = link.target.replace("{query}", &encoded);
-            use_items.push(Item {
-                id,
+            use_items.push(Arc::new(Item {
+                id: format!("web:{}|{}", link.name, link.target),
                 title: link.name.clone(),
                 subtitle: target.clone(),
                 kind: "Web Search",
                 icon: Icon::Glyph(Glyph::Globe),
                 keywords: vec![link.target.clone()],
                 actions: vec![Action {
-                    title: "Search".to_owned(),
+                    title: "Search",
                     effect: Effect::OpenUrl(target),
                 }],
-            });
+            }));
         }
-        use_items.push(Item {
+        use_items.push(Arc::new(Item {
             id: "web:search-files".to_owned(),
             title: "Search Files".to_owned(),
             subtitle: format!("Find files matching \"{query}\""),
@@ -267,10 +281,10 @@ impl Engine {
             icon: Icon::Glyph(Glyph::Search),
             keywords: vec!["files".to_owned(), "find".to_owned(), "folders".to_owned()],
             actions: vec![Action {
-                title: "Search".to_owned(),
+                title: "Search",
                 effect: Effect::Push(View::Files),
             }],
-        });
+        }));
         sections.push(Section {
             title: format!("Use \"{query}\" with"),
             items: use_items,
@@ -278,7 +292,7 @@ impl Engine {
         sections
     }
 
-    fn root_results(&self, query: &str, now: u64) -> Vec<Item> {
+    fn root_results(&self, query: &str, now: u64) -> Vec<Arc<Item>> {
         let alias_matches: Vec<(usize, &str)> = self
             .sources
             .config
@@ -292,12 +306,11 @@ impl Engine {
         let prepared = fuzzy::Query::new(query);
 
         let mut candidates = Vec::new();
-        for root in &self.root {
+        for (order, root) in self.root.iter().enumerate() {
             let (source, fuzzy) = match quicklink_query(root, query) {
-                Some((rest, is_url)) => (
-                    Match::Quicklink { root, rest, is_url },
-                    Some(fuzzy::score(&root.title, &root.title).unwrap_or(10_000)),
-                ),
+                Some((rest, is_url)) => {
+                    (Match::Quicklink { root, rest, is_url }, Some(fuzzy::EXACT))
+                }
                 None => (Match::Root(root), match_score(&prepared, root)),
             };
             let alias_rank = alias_rank(&root.title, &alias_matches, &mut alias_used);
@@ -307,48 +320,51 @@ impl Engine {
             let frecency = self.sources.frecency.score(&root.id, now);
             let rank = f64::from(fuzzy.unwrap_or(0)) * (1.0 + 0.1 * frecency.ln_1p());
             candidates.push(Candidate {
+                order,
                 alias_rank,
                 rank,
                 source,
             });
+            if candidates.len() == 2 * MAX_RESULTS {
+                Candidate::trim(&mut candidates);
+            }
         }
-        for window in &self.sources.windows {
+        for (index, window) in self.sources.windows.iter().enumerate() {
             let exe = window.exe.to_string_lossy();
             let title = window_title(window, &exe);
             let fuzzy = score_window(&prepared, title, &exe);
             let alias_rank = alias_rank(title, &alias_matches, &mut alias_used);
             if fuzzy.is_some() || alias_rank.is_some() {
                 candidates.push(Candidate {
+                    order: self.root.len() + index,
                     alias_rank,
                     rank: f64::from(fuzzy.unwrap_or(0)),
                     source: Match::Window(window),
                 });
+                if candidates.len() == 2 * MAX_RESULTS {
+                    Candidate::trim(&mut candidates);
+                }
             }
         }
 
-        // Stable sort keeps source order for tied scores.
-        candidates.sort_by(|a, b| {
-            a.alias_rank
-                .unwrap_or(usize::MAX)
-                .cmp(&b.alias_rank.unwrap_or(usize::MAX))
-                .then_with(|| b.rank.total_cmp(&a.rank))
-        });
+        Candidate::trim(&mut candidates);
+        candidates.sort_unstable_by(Candidate::compare);
         candidates
             .into_iter()
-            .take(MAX_RESULTS)
             .map(|candidate| candidate.source.into_item())
             .collect()
     }
 
     fn clipboard(&self, query: &str, now: u64) -> Vec<Section> {
         let prepared = fuzzy::Query::new(query);
-        let items: Vec<Item> = self
+        let folded = prepared.folded();
+        let items: Vec<Arc<Item>> = self
             .sources
             .history
             .iter()
-            .filter(|clip| query.is_empty() || prepared.contains(&clip.text))
+            .filter(|clip| clip.matches(&prepared, &folded))
             .take(MAX_VIEW_ROWS)
-            .map(|clip| clip_item(clip, now))
+            .map(|clip| Arc::new(clip_item(clip, now)))
             .collect();
         if items.is_empty() {
             Vec::new()
@@ -373,12 +389,12 @@ impl Engine {
     }
 
     fn windows(&self, query: &str) -> Vec<Section> {
-        let items: Vec<Item> = if query.is_empty() {
+        let items: Vec<Arc<Item>> = if query.is_empty() {
             self.sources
                 .windows
                 .iter()
                 .take(MAX_VIEW_ROWS)
-                .map(window_item)
+                .map(|window| Arc::new(window_item(window)))
                 .collect()
         } else {
             let prepared = fuzzy::Query::new(query);
@@ -391,11 +407,12 @@ impl Engine {
                     window_match_score(&prepared, window).map(|score| (score, index, window))
                 })
                 .collect();
-            matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            rank_view(&mut matches, |a, b| {
+                b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+            });
             matches
                 .into_iter()
-                .take(MAX_VIEW_ROWS)
-                .map(|(_, _, window)| window_item(window))
+                .map(|(_, _, window)| Arc::new(window_item(window)))
                 .collect()
         };
         if items.is_empty() {
@@ -410,11 +427,11 @@ impl Engine {
 
     fn snippets(&self, query: &str, now: u64) -> Vec<Section> {
         let snippets = &self.sources.config.snippets;
-        let items: Vec<Item> = if query.is_empty() {
+        let items: Vec<Arc<Item>> = if query.is_empty() {
             snippets
                 .iter()
                 .take(MAX_VIEW_ROWS)
-                .map(snippet_item)
+                .map(|snippet| Arc::new(snippet_item(snippet)))
                 .collect()
         } else {
             let prepared = fuzzy::Query::new(query);
@@ -428,11 +445,12 @@ impl Engine {
                     Some((score, index))
                 })
                 .collect();
-            matches.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            rank_view(&mut matches, |a, b| {
+                b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+            });
             matches
                 .into_iter()
-                .take(MAX_VIEW_ROWS)
-                .map(|(_, index)| snippet_item(&snippets[index]))
+                .map(|(_, index)| Arc::new(snippet_item(&snippets[index])))
                 .collect()
         };
         if items.is_empty() {
@@ -446,15 +464,42 @@ impl Engine {
     }
 }
 
+fn rank_view<T>(matches: &mut Vec<T>, compare: impl Fn(&T, &T) -> Ordering) {
+    if matches.len() > MAX_VIEW_ROWS {
+        matches.select_nth_unstable_by(MAX_VIEW_ROWS, &compare);
+        matches.truncate(MAX_VIEW_ROWS);
+    }
+    matches.sort_unstable_by(compare);
+}
+
 struct Candidate<'a> {
+    order: usize,
     alias_rank: Option<usize>,
     rank: f64,
     source: Match<'a>,
 }
 
+impl Candidate<'_> {
+    // Include discovery order so an unstable partition cannot change ties.
+    fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        self.alias_rank
+            .unwrap_or(usize::MAX)
+            .cmp(&other.alias_rank.unwrap_or(usize::MAX))
+            .then_with(|| other.rank.total_cmp(&self.rank))
+            .then_with(|| self.order.cmp(&other.order))
+    }
+
+    fn trim(candidates: &mut Vec<Self>) {
+        if candidates.len() > MAX_RESULTS {
+            candidates.select_nth_unstable_by(MAX_RESULTS, Self::compare);
+            candidates.truncate(MAX_RESULTS);
+        }
+    }
+}
+
 // Rank borrowed data; build the actions and expand templates only for visible results.
 enum Match<'a> {
-    Root(&'a Item),
+    Root(&'a Arc<Item>),
     Window(&'a OpenWindow),
     Quicklink {
         root: &'a Item,
@@ -464,10 +509,10 @@ enum Match<'a> {
 }
 
 impl Match<'_> {
-    fn into_item(self) -> Item {
+    fn into_item(self) -> Arc<Item> {
         match self {
-            Self::Root(item) => item.clone(),
-            Self::Window(window) => window_item(window),
+            Self::Root(item) => Arc::clone(item),
+            Self::Window(window) => Arc::new(window_item(window)),
             Self::Quicklink { root, rest, is_url } => {
                 let query = if is_url {
                     Cow::Owned(percent_encode(rest))
@@ -475,7 +520,7 @@ impl Match<'_> {
                     Cow::Borrowed(rest)
                 };
                 let target = root.subtitle.replace("{query}", &query);
-                Item {
+                Arc::new(Item {
                     id: root.id.clone(),
                     title: root.title.clone(),
                     kind: root.kind,
@@ -483,7 +528,7 @@ impl Match<'_> {
                     keywords: root.keywords.clone(),
                     actions: vec![quicklink_action(target.clone(), is_url)],
                     subtitle: target,
-                }
+                })
             }
         }
     }
@@ -500,6 +545,28 @@ pub struct FileSearch {
 struct MatchCache {
     query: String,
     indices: Vec<usize>,
+    // File actions and labels depend only on the path. Do not keep the row
+    // alive when the user leaves Files or when a new index replaces this one.
+    rows: Vec<(usize, Weak<Item>)>,
+}
+
+impl MatchCache {
+    fn row(&mut self, slot: usize, index: usize, path: &Path) -> Arc<Item> {
+        if let Some((previous, item)) = self.rows.get(slot)
+            && *previous == index
+            && let Some(item) = item.upgrade()
+        {
+            return item;
+        }
+        let item = Arc::new(file_item(path));
+        let entry = (index, Arc::downgrade(&item));
+        if let Some(old) = self.rows.get_mut(slot) {
+            *old = entry;
+        } else {
+            self.rows.push(entry);
+        }
+        item
+    }
 }
 
 impl FileSearch {
@@ -535,45 +602,64 @@ fn file_results(
     query: &str,
     frecency: &Frecency,
     now: u64,
-    cache: Option<&mut MatchCache>,
+    mut cache: Option<&mut MatchCache>,
     cancelled: impl Fn() -> bool,
 ) -> Option<Vec<Section>> {
     if cancelled() {
         return None;
     }
-    let items: Vec<Item> = if query.is_empty() {
+    let items: Vec<Arc<Item>> = if query.is_empty() {
         files
             .iter()
             .take(MAX_VIEW_ROWS)
-            .map(|path| file_item(path))
+            .map(|path| Arc::new(file_item(path)))
             .collect()
     } else {
         let prepared = fuzzy::Query::new(query);
         // Both filename subsequences and path substrings can only narrow on append.
         // Retain every match, not just the visible 200: a later exact match can jump to first.
-        let previous = cache
-            .as_ref()
-            .filter(|c| !c.query.is_empty() && query.starts_with(&c.query))
-            .map(|c| c.indices.as_slice());
-        let count = previous.map_or(files.len(), <[usize]>::len);
-        let mut matches = Vec::new();
+        let mut narrow = false;
+        let mut count = files.len();
+        if let Some(cache) = cache.as_deref_mut() {
+            narrow = !cache.query.is_empty() && query.starts_with(&cache.query);
+            if narrow {
+                count = cache.indices.len();
+            }
+            // Compaction overwrites the old list. A cancelled pass must not
+            // advertise the partially overwritten indices as a valid prefix.
+            cache.query.clear();
+        }
+        let mut kept = 0;
+        let spans_components = query.contains(['/', '\\']);
+        let mut last_parent = None;
         let mut heap = BinaryHeap::with_capacity(MAX_VIEW_ROWS.min(count));
+        let usage = frecency.file_scorer(now);
         for i in 0..count {
             if i % 128 == 0 && cancelled() {
                 return None;
             }
-            let index = previous.map_or(i, |indices| indices[i]);
-            let path = &files[index];
-            let Some(full) = path.to_str() else { continue };
-            let Some(score) = file_score(&prepared, full) else {
+            let index = match &cache {
+                Some(c) if narrow => c.indices[i],
+                _ => i,
+            };
+            let Some(full) = files[index].to_str() else {
                 continue;
             };
-            if cache.is_some() {
-                matches.push(index);
+            let Some(score) = file_score(&prepared, full, spans_components, &mut last_parent)
+            else {
+                continue;
+            };
+            if let Some(cache) = &mut cache {
+                // kept <= i, so a hit never overwrites an unread index.
+                if kept < cache.indices.len() {
+                    cache.indices[kept] = index;
+                } else {
+                    cache.indices.push(index);
+                }
+                kept += 1;
             }
-            let usage = frecency.score_file(full, now);
-            let score = f64::from(score) * (1.0 + 0.1 * usage.ln_1p());
-            let candidate = FileCandidate { score, index, path };
+            let score = f64::from(score) * (1.0 + 0.1 * usage(full).ln_1p());
+            let candidate = FileCandidate { score, index };
             if heap.len() < MAX_VIEW_ROWS {
                 heap.push(candidate);
             } else if let Some(mut worst) = heap.peek_mut()
@@ -585,13 +671,21 @@ fn file_results(
         if cancelled() {
             return None;
         }
-        if let Some(cache) = cache {
+        if let Some(cache) = &mut cache {
             query.clone_into(&mut cache.query);
-            cache.indices = matches;
+            cache.indices.truncate(kept);
+            cache.rows.truncate(heap.len());
         }
         heap.into_sorted_vec()
             .into_iter()
-            .map(|candidate| file_item(candidate.path))
+            .enumerate()
+            .map(|(slot, candidate)| {
+                let path = &files[candidate.index];
+                match &mut cache {
+                    Some(cache) => cache.row(slot, candidate.index, path),
+                    None => Arc::new(file_item(path)),
+                }
+            })
             .collect()
     };
     Some(if items.is_empty() {
@@ -604,12 +698,11 @@ fn file_results(
     })
 }
 
-struct FileCandidate<'a> {
+struct FileCandidate {
     score: f64,
     index: usize,
-    path: &'a Path,
 }
-impl Ord for FileCandidate<'_> {
+impl Ord for FileCandidate {
     fn cmp(&self, other: &Self) -> Ordering {
         // The max-heap evicts the lowest score, breaking ties by latest index.
         other
@@ -618,21 +711,21 @@ impl Ord for FileCandidate<'_> {
             .then_with(|| self.index.cmp(&other.index))
     }
 }
-impl PartialOrd for FileCandidate<'_> {
+impl PartialOrd for FileCandidate {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
-impl PartialEq for FileCandidate<'_> {
+impl PartialEq for FileCandidate {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == Ordering::Equal
     }
 }
-impl Eq for FileCandidate<'_> {}
+impl Eq for FileCandidate {}
 
-fn push_unique(root: &mut Vec<Item>, seen: &mut HashSet<String>, item: Item) {
+fn push_unique(root: &mut Vec<Arc<Item>>, seen: &mut HashSet<String>, item: Item) {
     if seen.insert(item.id.clone()) {
-        root.push(item);
+        root.push(Arc::new(item));
     }
 }
 
@@ -640,10 +733,10 @@ fn quicklink_action(target: String, is_url: bool) -> Action {
     let effect = if is_url {
         Effect::OpenUrl(target)
     } else {
-        Effect::Open(target)
+        Effect::Open(target.into())
     };
     Action {
-        title: "Open".to_owned(),
+        title: "Open",
         effect,
     }
 }
@@ -669,7 +762,7 @@ fn builtin_items() -> Vec<Item> {
                     subtitle: &str,
                     kind: &'static str,
                     icon: Glyph,
-                    title_action: &str,
+                    title_action: &'static str,
                     effect: Effect,
                     keywords: &[&str]| {
         items.push(Item {
@@ -683,7 +776,7 @@ fn builtin_items() -> Vec<Item> {
                 .map(|keyword| (*keyword).to_owned())
                 .collect(),
             actions: vec![Action {
-                title: title_action.to_owned(),
+                title: title_action,
                 effect,
             }],
         });
@@ -968,6 +1061,10 @@ fn quicklink_query<'a>(item: &Item, query: &'a str) -> Option<(&'a str, bool)> {
 
 fn match_score(query: &fuzzy::Query<'_>, item: &Item) -> Option<u32> {
     let mut best = query.score(&item.title);
+    // Even an exact keyword is discounted to 75% of its score.
+    if best.is_some_and(|score| score >= fuzzy::EXACT * 3 / 4) {
+        return best;
+    }
     for keyword in &item.keywords {
         if let Some(score) = query.score(keyword) {
             let adjusted = score * 3 / 4;
@@ -988,10 +1085,14 @@ fn alias_rank(title: &str, aliases: &[(usize, &str)], used: &mut [bool]) -> Opti
 }
 
 fn is_url(target: &str) -> bool {
-    let lower = target.to_ascii_lowercase();
     ["http://", "https://", "ftp://", "file://", "mailto:"]
         .iter()
-        .any(|prefix| lower.starts_with(prefix))
+        .any(|prefix| {
+            target
+                .as_bytes()
+                .get(..prefix.len())
+                .is_some_and(|part| part.eq_ignore_ascii_case(prefix.as_bytes()))
+        })
 }
 
 fn window_title<'a>(window: &'a OpenWindow, exe: &'a str) -> &'a str {
@@ -1013,11 +1114,11 @@ fn window_item(window: &OpenWindow) -> Item {
         keywords: vec![exe],
         actions: vec![
             Action {
-                title: "Focus".to_owned(),
+                title: "Focus",
                 effect: Effect::FocusWindow(window.hwnd),
             },
             Action {
-                title: "Close".to_owned(),
+                title: "Close",
                 effect: Effect::CloseWindow(window.hwnd),
             },
         ],
@@ -1061,14 +1162,8 @@ pub fn relative_age(at: u64, now: u64) -> String {
 }
 
 fn clip_item(clip: &Clip, now: u64) -> Item {
-    let first_line = clip
-        .text
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .map(str::trim)
-        .unwrap_or("");
-    let title: String = first_line.chars().take(100).collect();
-    let chars = clip.text.chars().count();
+    let title = clip.title().to_owned();
+    let chars = clip.char_count();
     let unit = if chars == 1 { "char" } else { "chars" };
     Item {
         id: format!("clip:{}", clip.id),
@@ -1079,23 +1174,23 @@ fn clip_item(clip: &Clip, now: u64) -> Item {
         keywords: Vec::new(),
         actions: vec![
             Action {
-                title: "Paste".to_owned(),
-                effect: Effect::Paste(clip.text.clone()),
+                title: "Paste",
+                effect: Effect::Paste(clip.text().clone()),
             },
             Action {
-                title: "Copy".to_owned(),
-                effect: Effect::Copy(clip.text.clone()),
+                title: "Copy",
+                effect: Effect::Copy(clip.text().clone()),
             },
             Action {
-                title: if clip.pinned { "Unpin" } else { "Pin" }.to_owned(),
+                title: if clip.pinned { "Unpin" } else { "Pin" },
                 effect: Effect::TogglePinClip(clip.id),
             },
             Action {
-                title: "Delete".to_owned(),
+                title: "Delete",
                 effect: Effect::DeleteClip(clip.id),
             },
             Action {
-                title: "Clear History".to_owned(),
+                title: "Clear History",
                 effect: Effect::ClearClips,
             },
         ],
@@ -1103,7 +1198,7 @@ fn clip_item(clip: &Clip, now: u64) -> Item {
 }
 
 fn file_item(path: &Path) -> Item {
-    let display = path.to_string_lossy().into_owned();
+    let display = path.to_string_lossy();
     let trimmed = display.trim_end_matches(['/', '\\']);
     let (directory, name) = match trimmed.rfind(['/', '\\']) {
         Some(position) => (&trimmed[..position], &trimmed[position + 1..]),
@@ -1115,36 +1210,57 @@ fn file_item(path: &Path) -> Item {
         name.to_owned()
     };
     let subtitle = directory.trim_end_matches(['/', '\\']).to_owned();
+    let display: Arc<str> = display.into();
     Item {
         id: format!("file:{display}"),
         title,
         subtitle,
         kind: "File",
         icon: Icon::Shell(display.clone()),
-        keywords: vec![display.clone()],
+        // File queries score the indexed path before building the row.
+        keywords: Vec::new(),
         actions: vec![
             Action {
-                title: "Open".to_owned(),
+                title: "Open",
                 effect: Effect::Open(display.clone()),
             },
             Action {
-                title: "Reveal".to_owned(),
+                title: "Reveal",
                 effect: Effect::Reveal(path.to_path_buf()),
             },
             Action {
-                title: "Copy Path".to_owned(),
-                effect: Effect::Copy(display.into()),
+                title: "Copy Path",
+                effect: Effect::Copy(display),
             },
         ],
     }
 }
 
-fn file_score(query: &fuzzy::Query<'_>, full: &str) -> Option<u32> {
+fn file_score<'a>(
+    query: &fuzzy::Query<'_>,
+    full: &'a str,
+    spans_components: bool,
+    last_parent: &mut Option<(&'a str, bool)>,
+) -> Option<u32> {
     let trimmed = full.trim_end_matches(['/', '\\']);
-    let name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
-    query
-        .score(name)
-        .or_else(|| query.contains(full).then_some(fuzzy::SUBSTRING / 4))
+    let (parent, name) = trimmed.rsplit_once(['/', '\\']).unwrap_or(("", trimmed));
+    if let Some(score) = query.score(name) {
+        return Some(score);
+    }
+    // A substring of the name would have matched above. Without a
+    // separator, only the parent can match, and siblings share it.
+    let matched = if spans_components {
+        query.contains(full)
+    } else if let Some((previous, matched)) = *last_parent
+        && previous == parent
+    {
+        matched
+    } else {
+        let matched = query.contains(parent);
+        *last_parent = Some((parent, matched));
+        matched
+    };
+    matched.then_some(fuzzy::SUBSTRING / 4)
 }
 
 fn snippet_id(snippet: &crate::config::Snippet) -> String {
@@ -1169,11 +1285,11 @@ fn snippet_item(snippet: &crate::config::Snippet) -> Item {
         keywords: Vec::new(),
         actions: vec![
             Action {
-                title: "Paste".to_owned(),
+                title: "Paste",
                 effect: Effect::Paste(text.clone()),
             },
             Action {
-                title: "Copy".to_owned(),
+                title: "Copy",
                 effect: Effect::Copy(text),
             },
         ],
@@ -1213,7 +1329,7 @@ mod tests {
             })
     }
 
-    fn item<'a>(items: &'a [Item], title: &str) -> &'a Item {
+    fn item<'a>(items: &'a [Arc<Item>], title: &str) -> &'a Item {
         items
             .iter()
             .find(|item| item.title == title)
@@ -1261,7 +1377,7 @@ mod tests {
             editor
                 .actions
                 .iter()
-                .map(|action| action.title.as_str())
+                .map(|action| action.title)
                 .collect::<Vec<_>>(),
             vec![
                 "Open",
@@ -1272,11 +1388,11 @@ mod tests {
         );
         assert_eq!(
             editor.actions[0].effect,
-            Effect::Open("shell:AppsFolder\\Editor".to_owned())
+            Effect::Open("shell:AppsFolder\\Editor".into())
         );
         assert_eq!(
             editor.actions[1].effect,
-            Effect::OpenAsAdmin("C:\\Apps\\editor.exe".to_owned())
+            Effect::OpenAsAdmin("C:\\Apps\\editor.exe".into())
         );
         assert_eq!(
             editor.actions[2].effect,
@@ -1290,7 +1406,7 @@ mod tests {
         assert_eq!(packaged.actions.len(), 1);
         assert_eq!(
             packaged.actions[0].effect,
-            Effect::Open("shell:AppsFolder\\Packaged".to_owned())
+            Effect::Open("shell:AppsFolder\\Packaged".into())
         );
 
         let script = item(items, "Hello Script");
@@ -1382,6 +1498,34 @@ mod tests {
     }
 
     #[test]
+    fn ties_at_both_cutoffs_keep_source_order_and_old_rows_survive_rebuild() {
+        let mut sources = Sources {
+            apps: (0..100)
+                .map(|i| app("Design", &format!("tool{i}")))
+                .collect(),
+            ..Sources::default()
+        };
+        for i in 0..100 {
+            sources.frecency.record(&format!("app:tool{i}"), 10);
+        }
+        let mut engine = Engine::new(sources);
+        let empty = engine.search(View::Root, "", 10);
+        let typed = engine.search(View::Root, "Design", 10);
+        engine.sources.apps.clear();
+        engine.rebuild();
+        for (rows, heading, limit) in [
+            (&empty, "Suggestions", MAX_SUGGESTIONS),
+            (&typed, "Results", MAX_RESULTS),
+        ] {
+            let ids = section(rows, heading)
+                .items
+                .iter()
+                .map(|item| item.id.as_str());
+            assert!(ids.eq((0..limit).map(|i| format!("app:tool{i}"))));
+        }
+    }
+
+    #[test]
     fn frecency_lifts_a_tie_and_fills_suggestions() {
         let mut sources = Sources {
             apps: vec![app("Tie", "tie-a.exe"), app("Tie", "tie-b.exe")],
@@ -1393,13 +1537,12 @@ mod tests {
 
         let sections = engine.search(View::Root, "tie", now);
         let results = section(&sections, "Results");
-        let title_items: Vec<&Item> = results
+        let ids = results
             .items
             .iter()
             .filter(|item| item.title == "Tie")
-            .collect();
-        assert_eq!(title_items[0].id, "app:tie-b.exe");
-        assert_eq!(title_items[1].id, "app:tie-a.exe");
+            .map(|item| item.id.as_str());
+        assert!(ids.eq(["app:tie-b.exe", "app:tie-a.exe"]));
 
         let sections = engine.search(View::Root, "", now);
         assert_eq!(sections[0].title, "Suggestions");
@@ -1469,7 +1612,7 @@ mod tests {
         let work = item(&results.items, "Work");
         assert_eq!(
             work.actions[0].effect,
-            Effect::Open("C:\\Work\\my folder\\project".to_owned())
+            Effect::Open("C:\\Work\\my folder\\project".into())
         );
     }
 
@@ -1518,7 +1661,7 @@ mod tests {
         assert_eq!(
             clip.actions
                 .iter()
-                .map(|action| action.title.as_str())
+                .map(|action| action.title)
                 .collect::<Vec<_>>(),
             vec!["Paste", "Copy", "Unpin", "Delete", "Clear History"]
         );
@@ -1555,15 +1698,12 @@ mod tests {
         let files = &section(&sections, "Files").items;
         assert_eq!(files.len(), 200);
         assert_eq!(files[0].title, "file_000.txt");
-        assert_eq!(
-            files[0].icon,
-            Icon::Shell("C:\\files\\file_000.txt".to_owned())
-        );
+        assert_eq!(files[0].icon, Icon::Shell("C:\\files\\file_000.txt".into()));
         assert_eq!(
             files[0]
                 .actions
                 .iter()
-                .map(|action| action.title.as_str())
+                .map(|action| action.title)
                 .collect::<Vec<_>>(),
             vec!["Open", "Reveal", "Copy Path"]
         );
@@ -1644,6 +1784,59 @@ mod tests {
         );
         let result = search.search("receipt", usage, 0, || false).unwrap();
         assert_eq!(section(&result, "Files").items[0].title, "receipt.txt");
+    }
+
+    #[test]
+    fn sibling_matches_preserve_separator_queries_and_prefer_filenames() {
+        let mut search = FileSearch::new(
+            [
+                r"C:\Café\one",
+                r"C:\Café\two",
+                r"C:\Other\three",
+                r"C:\Other\cafe.txt",
+                "demo/dir/",
+            ]
+            .map(PathBuf::from)
+            .into(),
+        );
+        for (query, expected) in [
+            ("cafe", &["cafe.txt", "one", "two"][..]),
+            (r"cafe\t", &["two"][..]),
+            (r"other\th", &["three"][..]),
+            ("dir/", &["dir"][..]),
+        ] {
+            let result = search
+                .search(query, &Frecency::default(), 0, || false)
+                .unwrap();
+            let titles = section(&result, "Files")
+                .items
+                .iter()
+                .map(|row| row.title.as_str());
+            assert!(titles.eq(expected.iter().copied()), "{query}");
+        }
+    }
+
+    #[test]
+    fn visible_file_actions_follow_reranking_and_released_rows_can_be_rebuilt() {
+        let mut search = FileSearch::new(vec!["one/report.txt".into(), "two/report.txt".into()]);
+        let mut history = Frecency::default();
+        let old = search.search("rep", &history, 0, || false).unwrap();
+        history.record("file:two/report.txt", 1);
+        let new = search.search("repo", &history, 1, || false).unwrap();
+        assert_eq!(
+            old[0].items[0].actions[0].effect,
+            Effect::Open("one/report.txt".into())
+        );
+        assert_eq!(
+            new[0].items[0].actions[0].effect,
+            Effect::Open("two/report.txt".into())
+        );
+        drop((old, new));
+        let again = search.search("report", &history, 2, || false).unwrap();
+        assert_eq!(
+            again[0].items[1].actions[0].effect,
+            Effect::Open("one/report.txt".into())
+        );
     }
 
     #[test]

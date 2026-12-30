@@ -3,6 +3,7 @@
 use crate::input;
 use core::ffi::c_void;
 use core::mem::size_of;
+use std::cell::Cell;
 use std::io;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, mpsc};
@@ -83,6 +84,27 @@ static RUNTIME: Mutex<Option<RuntimeState>> = Mutex::new(None);
 static TOGGLE_MESSAGE: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
 static HOTKEY_ID: AtomicU32 = AtomicU32::new(0);
+
+thread_local! {
+    // The window procedure can also run inside the tray menu's nested loop.
+    static CAPTURING: Cell<bool> = const { Cell::new(false) };
+}
+
+fn set_capture(hwnd: HWND, enabled: bool) -> io::Result<()> {
+    if CAPTURING.get() == enabled {
+        return Ok(());
+    }
+    // SAFETY: the caller owns this live window on the host thread.
+    unsafe {
+        if enabled {
+            AddClipboardFormatListener(hwnd)?;
+        } else {
+            RemoveClipboardFormatListener(hwnd)?;
+        }
+    }
+    CAPTURING.set(enabled);
+    Ok(())
+}
 
 fn lock_runtime() -> std::sync::MutexGuard<'static, Option<RuntimeState>> {
     match RUNTIME.lock() {
@@ -311,7 +333,10 @@ unsafe extern "system" fn wndproc(
         return LRESULT(0);
     }
     if message == WM_CLIPBOARDUPDATE {
-        if let Some(text) = input::clipboard_text_for_history() {
+        // Removing the listener doesn't retract messages already queued.
+        if CAPTURING.get()
+            && let Some(text) = input::clipboard_text_for_history()
+        {
             emit(HostEvent::ClipboardText(text));
         }
         return LRESULT(0);
@@ -369,7 +394,6 @@ struct HostSession {
     class_registered: bool,
     icon: HICON,
     icon_owned: bool,
-    listener_added: bool,
     hook: HWINEVENTHOOK,
     hotkey: Option<HotkeyReg>,
 }
@@ -391,13 +415,8 @@ impl Drop for HostSession {
                 let _ = UnhookWinEvent(self.hook);
             }
         }
-        if self.listener_added {
-            // SAFETY: the listener was added for this window on this thread.
-            unsafe {
-                let _ = RemoveClipboardFormatListener(self.hwnd);
-            }
-        }
         if !self.hwnd.0.is_null() {
+            let _ = set_capture(self.hwnd, false);
             let data = tray_data(self.hwnd, self.icon.0 as isize);
             // SAFETY: deleting the tray icon is safe even if adding it failed.
             unsafe {
@@ -456,7 +475,6 @@ fn setup_session(send: impl Fn(HostEvent) + Send + 'static) -> io::Result<HostSe
         class_registered,
         icon: HICON(core::ptr::null_mut()),
         icon_owned: false,
-        listener_added: false,
         hook: HWINEVENTHOOK(core::ptr::null_mut()),
         hotkey: None,
     };
@@ -509,11 +527,6 @@ fn setup_session(send: impl Fn(HostEvent) + Send + 'static) -> io::Result<HostSe
     // The tray is best effort here: Explorer may not be ready yet and TaskbarCreated retries it.
     // SAFETY: data is a valid NOTIFYICONDATAW for this window.
     let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
-    // SAFETY: hwnd is a live top-level window owned by this thread.
-    unsafe {
-        AddClipboardFormatListener(hwnd)?;
-    }
-    session.listener_added = true;
     // SAFETY: win_event_proc is a valid callback and the hook is unhooked in Drop.
     let hook = unsafe {
         SetWinEventHook(
@@ -536,6 +549,10 @@ fn setup_session(send: impl Fn(HostEvent) + Send + 'static) -> io::Result<HostSe
 }
 
 enum Command {
+    Capture {
+        enabled: bool,
+        reply: mpsc::SyncSender<io::Result<()>>,
+    },
     SetHotkey {
         hotkey: String,
         reply: mpsc::SyncSender<io::Result<()>>,
@@ -587,6 +604,9 @@ fn process_requests(
 ) {
     while let Ok(command) = commands.try_recv() {
         match command {
+            Command::Capture { enabled, reply } => {
+                let _ = reply.send(set_capture(hwnd, enabled));
+            }
             Command::SetHotkey { hotkey, reply } => {
                 let result = register_hotkey(hwnd, &hotkey, current);
                 let _ = reply.send(result);
@@ -679,6 +699,12 @@ impl Host {
                 Err(io::Error::other("host thread stopped before starting"))
             }
         }
+    }
+
+    /// Subscribe to clipboard updates only while history capture is enabled.
+    /// A new host starts unsubscribed until settings have been loaded.
+    pub fn set_clipboard_enabled(&self, enabled: bool) -> io::Result<()> {
+        self.request(|reply| Command::Capture { enabled, reply })
     }
 
     /// Replaces the global hotkey. Err, keeping the old one, when `hotkey`
@@ -857,6 +883,36 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn clipboard_subscription_can_be_disabled_and_reenabled_on_the_host_thread() {
+        // SAFETY: a hidden, built-in window on this test thread. No host mutex,
+        // system hotkeys, clipboard reads or clipboard writes are involved.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                None,
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        assert!(!CAPTURING.get());
+        for enabled in [true, true, false, false, true, false] {
+            set_capture(hwnd, enabled).unwrap();
+            assert_eq!(CAPTURING.get(), enabled);
+        }
+        // SAFETY: our hidden test window, on its owning thread.
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    #[test]
     fn hotkey_parser_table() {
         let cases: &[(&str, u32, u32)] = &[
             ("Alt+Space", MOD_ALT.0, 0x20),
@@ -936,6 +992,8 @@ mod tests {
         .expect("host start")
         .expect("first instance");
 
+        host.set_clipboard_enabled(true)
+            .expect("subscribe to clipboard");
         input::set_clipboard_text("wörld\n日本語").expect("set clipboard");
         let mut got_clipboard = false;
         for _ in 0..5 {
