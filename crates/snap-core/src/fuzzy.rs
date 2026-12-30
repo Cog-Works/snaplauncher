@@ -100,14 +100,16 @@ impl<'a> Query<'a> {
         let q = self.needle.as_bytes();
         let bytes = text.as_bytes();
         if bytes.len() >= 128 {
-            // Only visit candidate starts; keep overlapping and final matches.
-            let starts = &bytes[..=bytes.len() - q.len()];
+            // Look for the query's rarest byte where it would have to be, and
+            // compare only there; keeps overlapping and final matches.
+            let at = (0..q.len()).min_by_key(|&i| commonness(q[i])).unwrap_or(0);
+            let places = &bytes[at..=at + bytes.len() - q.len()];
             return memchr::memchr2_iter(
-                q[0].to_ascii_lowercase(),
-                q[0].to_ascii_uppercase(),
-                starts,
+                q[at].to_ascii_lowercase(),
+                q[at].to_ascii_uppercase(),
+                places,
             )
-            .any(|i| bytes[i + 1..i + q.len()].eq_ignore_ascii_case(&q[1..]));
+            .any(|i| bytes[i..i + q.len()].eq_ignore_ascii_case(q));
         }
         bytes
             .windows(q.len())
@@ -278,6 +280,32 @@ fn is_word_start_ascii(t: &[u8], i: usize) -> bool {
     i == 0
         || !t[i - 1].is_ascii_alphanumeric()
         || (t[i - 1].is_ascii_lowercase() && t[i].is_ascii_uppercase())
+}
+
+/// One bit for each kind of character in `text`, folded as a query is. A text
+/// missing one of a query's bits can't match it, even as a subsequence.
+pub(crate) fn char_mask(text: &str) -> u64 {
+    text.chars().filter_map(fold_char).fold(0, |mask, c| {
+        mask | 1
+            << match c {
+                'a'..='z' => c as u32 - 'a' as u32,
+                '0'..='9' => 26 + c as u32 - '0' as u32,
+                _ if c.is_ascii() => 36 + c as u32 % 27,
+                _ => 63,
+            }
+    })
+}
+
+/// Roughly how common a byte is in text and code: lower is rarer.
+fn commonness(b: u8) -> u8 {
+    match b.to_ascii_lowercase() {
+        b' ' | b'e' => 9,
+        b't' | b'a' | b'o' | b'i' | b'n' | b's' | b'r' => 8,
+        b'h' | b'l' | b'd' | b'c' | b'u' | b'm' => 6,
+        b'p' | b'f' | b'g' | b'y' | b'b' | b'w' | b'.' | b',' | b'\n' => 4,
+        b'v' | b'k' | b'0'..=b'9' | b'-' | b'_' | b'/' | b'"' | b'(' | b')' => 3,
+        _ => 1,
+    }
 }
 
 pub(crate) fn fold_char(c: char) -> Option<char> {

@@ -73,6 +73,25 @@ impl Frecency {
         });
         move |path| scores.get(path).copied().unwrap_or(0.0)
     }
+
+    /// The lengths of the file paths in use: a path of another length needs no lookup.
+    pub(crate) fn file_lengths(&self) -> Lengths {
+        let mut lengths = Lengths([0; 4]);
+        for id in self.entries.keys() {
+            if let Some(path) = id.strip_prefix("file:") {
+                lengths.0[path.len() / 64 % 4] |= 1 << (path.len() % 64);
+            }
+        }
+        lengths
+    }
+}
+
+/// A set of lengths, modulo 256.
+pub(crate) struct Lengths([u64; 4]);
+impl Lengths {
+    pub(crate) fn contains(&self, len: usize) -> bool {
+        self.0[len / 64 % 4] & (1 << (len % 64)) != 0
+    }
 }
 
 fn decay(score: f64, elapsed: u64) -> f64 {

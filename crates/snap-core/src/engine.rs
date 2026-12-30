@@ -377,15 +377,9 @@ impl Engine {
     }
 
     fn files(&self, query: &str, now: u64) -> Vec<Section> {
-        file_results(
-            &self.sources.files,
-            query,
-            &self.sources.frecency,
-            now,
-            None,
-            || false,
-        )
-        .unwrap_or_default()
+        FileSearch::new(self.sources.files.clone())
+            .search(query, &self.sources.frecency, now, || false)
+            .unwrap_or_default()
     }
 
     fn windows(&self, query: &str) -> Vec<Section> {
@@ -537,28 +531,121 @@ impl Match<'_> {
 /// A worker-owned file index. Replacing the index also discards cached matches.
 #[derive(Default)]
 pub struct FileSearch {
-    files: Vec<PathBuf>,
+    index: FileIndex,
     cache: MatchCache,
+}
+
+/// Paths in discovery order, in three flat buffers instead of one allocation
+/// each: siblings share their folder's text, and a scan reads memory in order.
+#[derive(Default)]
+struct FileIndex {
+    /// Folder paths, each with its closing separator, end to end.
+    dirs: String,
+    dir_ends: Vec<u32>,
+    /// What follows the folder in each path, end to end.
+    names: String,
+    files: Vec<FileEntry>,
+}
+
+struct FileEntry {
+    /// Which characters the name has: most names are ruled out by this alone.
+    chars: u64,
+    dir: u32,
+    name_end: u32,
+}
+
+impl FileIndex {
+    /// Paths that aren't valid Unicode can't be typed or opened as text: left out.
+    fn new(paths: Vec<PathBuf>) -> Self {
+        let mut index = Self {
+            files: Vec::with_capacity(paths.len()),
+            ..Self::default()
+        };
+        for path in paths {
+            let Some(full) = path.to_str() else { continue };
+            let split = split_name(full);
+            let (dir, name) = full.split_at(split);
+            if index.dir_ends.is_empty() || index.dir(index.dir_ends.len() - 1) != dir {
+                index.dirs.push_str(dir);
+                let Ok(end) = u32::try_from(index.dirs.len()) else {
+                    break;
+                };
+                index.dir_ends.push(end);
+            }
+            index.names.push_str(name);
+            let Ok(name_end) = u32::try_from(index.names.len()) else {
+                break;
+            };
+            index.files.push(FileEntry {
+                chars: fuzzy::char_mask(name),
+                dir: index.dir_ends.len() as u32 - 1,
+                name_end,
+            });
+        }
+        index.dirs.shrink_to_fit();
+        index.dir_ends.shrink_to_fit();
+        index.names.shrink_to_fit();
+        index.files.shrink_to_fit();
+        index
+    }
+
+    fn dir(&self, dir: usize) -> &str {
+        let start = if dir == 0 { 0 } else { self.dir_ends[dir - 1] };
+        &self.dirs[start as usize..self.dir_ends[dir] as usize]
+    }
+
+    /// The folder and the name of one file: together, its path.
+    fn parts(&self, file: usize) -> (&str, &str) {
+        let start = if file == 0 {
+            0
+        } else {
+            self.files[file - 1].name_end
+        };
+        let entry = &self.files[file];
+        (
+            self.dir(entry.dir as usize),
+            &self.names[start as usize..entry.name_end as usize],
+        )
+    }
+
+    fn path(&self, file: usize) -> PathBuf {
+        let (dir, name) = self.parts(file);
+        PathBuf::from([dir, name].concat())
+    }
+}
+
+/// Where the last component starts. Closing separators stay with the name.
+fn split_name(full: &str) -> usize {
+    let bytes = full.as_bytes();
+    let separator = |b: &u8| matches!(b, b'/' | b'\\');
+    let end = bytes
+        .iter()
+        .rposition(|b| !separator(b))
+        .map_or(0, |i| i + 1);
+    bytes[..end]
+        .iter()
+        .rposition(separator)
+        .map_or(0, |i| i + 1)
 }
 
 #[derive(Default)]
 struct MatchCache {
     query: String,
-    indices: Vec<usize>,
+    indices: Vec<u32>,
     // File actions and labels depend only on the path. Do not keep the row
     // alive when the user leaves Files or when a new index replaces this one.
     rows: Vec<(usize, Weak<Item>)>,
 }
 
 impl MatchCache {
-    fn row(&mut self, slot: usize, index: usize, path: &Path) -> Arc<Item> {
+    fn row(&mut self, slot: usize, index: usize, files: &FileIndex) -> Arc<Item> {
         if let Some((previous, item)) = self.rows.get(slot)
             && *previous == index
             && let Some(item) = item.upgrade()
         {
             return item;
         }
-        let item = Arc::new(file_item(path));
+        let item = Arc::new(file_item(&files.path(index)));
         let entry = (index, Arc::downgrade(&item));
         if let Some(old) = self.rows.get_mut(slot) {
             *old = entry;
@@ -573,7 +660,7 @@ impl FileSearch {
     /// Take ownership of the paths in discovery order.
     pub fn new(files: Vec<PathBuf>) -> Self {
         Self {
-            files,
+            index: FileIndex::new(files),
             cache: MatchCache::default(),
         }
     }
@@ -586,80 +673,107 @@ impl FileSearch {
         now: u64,
         cancelled: impl Fn() -> bool,
     ) -> Option<Vec<Section>> {
-        file_results(
-            &self.files,
-            query.trim(),
-            frecency,
-            now,
-            Some(&mut self.cache),
-            cancelled,
-        )
+        if cancelled() {
+            return None;
+        }
+        let query = query.trim();
+        let items = if query.is_empty() {
+            (0..self.index.files.len().min(MAX_VIEW_ROWS))
+                .map(|file| Arc::new(file_item(&self.index.path(file))))
+                .collect()
+        } else {
+            self.matches(query, frecency, now, cancelled)?
+        };
+        Some(if items.is_empty() {
+            Vec::new()
+        } else {
+            vec![Section {
+                title: "Files".to_owned(),
+                items,
+            }]
+        })
     }
-}
 
-fn file_results(
-    files: &[PathBuf],
-    query: &str,
-    frecency: &Frecency,
-    now: u64,
-    mut cache: Option<&mut MatchCache>,
-    cancelled: impl Fn() -> bool,
-) -> Option<Vec<Section>> {
-    if cancelled() {
-        return None;
-    }
-    let items: Vec<Arc<Item>> = if query.is_empty() {
-        files
-            .iter()
-            .take(MAX_VIEW_ROWS)
-            .map(|path| Arc::new(file_item(path)))
-            .collect()
-    } else {
+    fn matches(
+        &mut self,
+        query: &str,
+        frecency: &Frecency,
+        now: u64,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<Vec<Arc<Item>>> {
+        let Self { index, cache } = self;
         let prepared = fuzzy::Query::new(query);
+        let wanted = fuzzy::char_mask(&prepared.folded());
         // Both filename subsequences and path substrings can only narrow on append.
         // Retain every match, not just the visible 200: a later exact match can jump to first.
-        let mut narrow = false;
-        let mut count = files.len();
-        if let Some(cache) = cache.as_deref_mut() {
-            narrow = !cache.query.is_empty() && query.starts_with(&cache.query);
-            if narrow {
-                count = cache.indices.len();
-            }
-            // Compaction overwrites the old list. A cancelled pass must not
-            // advertise the partially overwritten indices as a valid prefix.
-            cache.query.clear();
-        }
+        let narrow = !cache.query.is_empty() && query.starts_with(&cache.query);
+        let count = if narrow {
+            cache.indices.len()
+        } else {
+            index.files.len()
+        };
+        // Compaction overwrites the old list. A cancelled pass must not
+        // advertise the partially overwritten indices as a valid prefix.
+        cache.query.clear();
         let mut kept = 0;
         let spans_components = query.contains(['/', '\\']);
-        let mut last_parent = None;
+        let mut last_dir = None;
+        let mut scratch = String::new();
         let mut heap = BinaryHeap::with_capacity(MAX_VIEW_ROWS.min(count));
         let usage = frecency.file_scorer(now);
+        let used_lengths = frecency.file_lengths();
         for i in 0..count {
-            if i % 128 == 0 && cancelled() {
+            if i % 1024 == 0 && cancelled() {
                 return None;
             }
-            let index = match &cache {
-                Some(c) if narrow => c.indices[i],
-                _ => i,
+            let file = if narrow { cache.indices[i] as usize } else { i };
+            let entry = &index.files[file];
+            let by_name = if wanted & !entry.chars == 0 {
+                let (_, name) = index.parts(file);
+                prepared.score(name.trim_end_matches(['/', '\\']))
+            } else {
+                None
             };
-            let Some(full) = files[index].to_str() else {
-                continue;
-            };
-            let Some(score) = file_score(&prepared, full, spans_components, &mut last_parent)
-            else {
-                continue;
-            };
-            if let Some(cache) = &mut cache {
-                // kept <= i, so a hit never overwrites an unread index.
-                if kept < cache.indices.len() {
-                    cache.indices[kept] = index;
-                } else {
-                    cache.indices.push(index);
+            let score = match by_name {
+                Some(score) => score,
+                None => {
+                    // A substring of the name would have matched above. Without a
+                    // separator, only the folder can match, and siblings share it.
+                    let matched = if spans_components {
+                        let (dir, name) = index.parts(file);
+                        join(&mut scratch, dir, name);
+                        prepared.contains(&scratch)
+                    } else if let Some((dir, matched)) = last_dir
+                        && dir == entry.dir
+                    {
+                        matched
+                    } else {
+                        let dir = index.dir(entry.dir as usize);
+                        let matched =
+                            prepared.contains(dir.strip_suffix(['/', '\\']).unwrap_or(dir));
+                        last_dir = Some((entry.dir, matched));
+                        matched
+                    };
+                    if !matched {
+                        continue;
+                    }
+                    fuzzy::SUBSTRING / 4
                 }
-                kept += 1;
+            };
+            // kept <= i, so a hit never overwrites an unread index.
+            if kept < cache.indices.len() {
+                cache.indices[kept] = file as u32;
+            } else {
+                cache.indices.push(file as u32);
             }
-            let score = f64::from(score) * (1.0 + 0.1 * usage(full).ln_1p());
-            let candidate = FileCandidate { score, index };
+            kept += 1;
+            let mut score = f64::from(score);
+            let (dir, name) = index.parts(file);
+            if used_lengths.contains(dir.len() + name.len()) {
+                join(&mut scratch, dir, name);
+                score *= 1.0 + 0.1 * usage(&scratch).ln_1p();
+            }
+            let candidate = FileCandidate { score, index: file };
             if heap.len() < MAX_VIEW_ROWS {
                 heap.push(candidate);
             } else if let Some(mut worst) = heap.peek_mut()
@@ -671,31 +785,23 @@ fn file_results(
         if cancelled() {
             return None;
         }
-        if let Some(cache) = &mut cache {
-            query.clone_into(&mut cache.query);
-            cache.indices.truncate(kept);
-            cache.rows.truncate(heap.len());
-        }
-        heap.into_sorted_vec()
-            .into_iter()
-            .enumerate()
-            .map(|(slot, candidate)| {
-                let path = &files[candidate.index];
-                match &mut cache {
-                    Some(cache) => cache.row(slot, candidate.index, path),
-                    None => Arc::new(file_item(path)),
-                }
-            })
-            .collect()
-    };
-    Some(if items.is_empty() {
-        Vec::new()
-    } else {
-        vec![Section {
-            title: "Files".to_owned(),
-            items,
-        }]
-    })
+        query.clone_into(&mut cache.query);
+        cache.indices.truncate(kept);
+        cache.rows.truncate(heap.len());
+        Some(
+            heap.into_sorted_vec()
+                .into_iter()
+                .enumerate()
+                .map(|(slot, candidate)| cache.row(slot, candidate.index, index))
+                .collect(),
+        )
+    }
+}
+
+fn join(out: &mut String, dir: &str, name: &str) {
+    out.clear();
+    out.push_str(dir);
+    out.push_str(name);
 }
 
 struct FileCandidate {
@@ -1236,33 +1342,6 @@ fn file_item(path: &Path) -> Item {
     }
 }
 
-fn file_score<'a>(
-    query: &fuzzy::Query<'_>,
-    full: &'a str,
-    spans_components: bool,
-    last_parent: &mut Option<(&'a str, bool)>,
-) -> Option<u32> {
-    let trimmed = full.trim_end_matches(['/', '\\']);
-    let (parent, name) = trimmed.rsplit_once(['/', '\\']).unwrap_or(("", trimmed));
-    if let Some(score) = query.score(name) {
-        return Some(score);
-    }
-    // A substring of the name would have matched above. Without a
-    // separator, only the parent can match, and siblings share it.
-    let matched = if spans_components {
-        query.contains(full)
-    } else if let Some((previous, matched)) = *last_parent
-        && previous == parent
-    {
-        matched
-    } else {
-        let matched = query.contains(parent);
-        *last_parent = Some((parent, matched));
-        matched
-    };
-    matched.then_some(fuzzy::SUBSTRING / 4)
-}
-
 fn snippet_id(snippet: &crate::config::Snippet) -> String {
     format!("snippet:{}|{}", snippet.name, snippet.text)
 }
@@ -1784,6 +1863,23 @@ mod tests {
         );
         let result = search.search("receipt", usage, 0, || false).unwrap();
         assert_eq!(section(&result, "Files").items[0].title, "receipt.txt");
+    }
+
+    #[test]
+    fn file_index_gives_back_each_path_as_it_came() {
+        let paths = [
+            r"C:\Café\one.txt",
+            r"C:\Café\two",
+            r"C:\",
+            "/",
+            "",
+            "plain",
+            "demo/dir//",
+            r"C:\Café\three",
+        ]
+        .map(PathBuf::from);
+        let index = FileIndex::new(paths.to_vec());
+        assert!((0..index.files.len()).map(|i| index.path(i)).eq(paths));
     }
 
     #[test]
