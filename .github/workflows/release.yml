@@ -1,0 +1,79 @@
+# Builds the setup and publishes it as release v<version in Cargo.toml>:
+#   gh workflow run release.yml
+# Build the setup only, without a release:
+#   gh workflow run release.yml -f publish=false
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a GitHub release
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency: release
+
+env:
+  TARGET: x86_64-pc-windows-gnu
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  setup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read version
+        id: version
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "snaplauncher").version')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Check the version is unreleased
+        if: inputs.publish
+        run: |
+          tags=$(gh release list --limit 1000 --json tagName --jq '.[].tagName')
+          if grep -qxF "v$VERSION" <<< "$tags"; then
+            echo "::error::v$VERSION is already released. Raise the version in Cargo.toml first."
+            exit 1
+          fi
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 nsis
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          rustup default stable
+
+      - name: Test
+        run: cargo test --locked -p snap-core
+
+      - name: Build
+        run: cargo build --locked --profile dist --target "$TARGET" -p snaplauncher
+
+      - name: Make setup
+        run: makensis -V2 "-DVERSION=$VERSION" packaging/setup.nsi
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: setup
+          path: target/${{ env.TARGET }}/dist/SnapLauncher-Setup-*.exe
+          if-no-files-found: error
+
+      - name: Publish
+        if: inputs.publish
+        run: |
+          gh release create "v$VERSION" "target/$TARGET/dist/SnapLauncher-Setup-$VERSION.exe" \
+            --target "$GITHUB_SHA" --title "SnapLauncher $VERSION" --generate-notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
