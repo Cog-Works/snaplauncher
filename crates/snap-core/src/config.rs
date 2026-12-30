@@ -16,6 +16,56 @@ pub struct Config {
     /// `{query}` is replaced by what was typed, percent-encoded.
     pub web_searches: Vec<Quicklink>,
     pub aliases: Vec<Alias>,
+    pub appearance: Appearance,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Appearance {
+    pub theme: ThemeChoice,
+    pub accent: Accent,
+    pub background: Background,
+    /// How much the glass lets through, in percent, up to `MAX_TRANSPARENCY`.
+    pub transparency: u8,
+    /// The glow and dots in the bottom corners.
+    pub glow: bool,
+}
+impl Appearance {
+    /// Past it, text over a bright desktop is no longer easy to read.
+    pub const MAX_TRANSPARENCY: u8 = 45;
+}
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            theme: ThemeChoice::System,
+            accent: Accent::Orange,
+            background: Background::Glass,
+            transparency: 24,
+            glow: true,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    /// Windows' own light or dark.
+    System,
+    Light,
+    Dark,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Accent {
+    Orange,
+    Blue,
+    Teal,
+    Violet,
+    Slate,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Background {
+    Glass,
+    Solid,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -71,6 +121,7 @@ impl Default for Config {
                 },
             ],
             aliases: Vec::new(),
+            appearance: Appearance::default(),
         }
     }
 }
@@ -161,6 +212,20 @@ mod tests {
         assert_eq!(partial.clipboard.max_items, 7);
         assert_eq!(partial.web_searches, defaults.web_searches);
         assert!(!partial.launch_at_login);
+    }
+
+    #[test]
+    fn appearance_reads_partly_and_survives_a_round_trip() {
+        let config: Config = serde_json::from_str(
+            r#"{"appearance":{"theme":"light","accent":"teal","background":"solid"}}"#,
+        )
+        .unwrap();
+        assert_eq!(config.appearance.theme, ThemeChoice::Light);
+        assert_eq!(config.appearance.accent, Accent::Teal);
+        assert_eq!(config.appearance.background, Background::Solid);
+        assert_eq!(config.appearance.transparency, Appearance::default().transparency);
+        let text = serde_json::to_string(&config).unwrap();
+        assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), config);
     }
 
     #[test]

@@ -57,6 +57,7 @@ pub enum Effect {
     DeleteClip(u64),
     TogglePinClip(u64),
     ClearClips,
+    OpenSettings,
     /// Opens config.json in the default editor.
     EditConfig,
     Reload,

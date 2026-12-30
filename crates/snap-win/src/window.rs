@@ -6,12 +6,11 @@ use std::path::PathBuf;
 
 use windows::core::{BOOL, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE,
-};
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, EnumDisplayMonitors, HDC, HMONITOR,
     MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
@@ -20,16 +19,11 @@ use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
     QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    STYLESTRUCT, WM_STYLECHANGING,
-    BringWindowToTop, EnumWindows, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, SWP_NOACTIVATE,
+    IsHungAppWindow,         BringWindowToTop, EnumWindows, GetCursorPos, GetForegroundWindow,     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOOLWINDOW, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow,     SetWindowPos, ShowWindow, SWP_NOACTIVATE,
     SWP_NOZORDER, SW_MAXIMIZE,
-    SW_RESTORE, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
-};
+    SW_RESTORE, WM_CLOSE, };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Rect {
@@ -369,6 +363,13 @@ impl Drop for AttachedInput {
     }
 }
 
+/// Whether it can take the keyboard back: still there and on screen.
+pub fn is_usable(hwnd: isize) -> bool {
+    let target = HWND(hwnd as *mut c_void);
+    // SAFETY: both validate the handle they are given.
+    unsafe { IsWindow(Some(target)).as_bool() && IsWindowVisible(target).as_bool() }
+}
+
 /// Restores it if minimized and brings it to the front.
 pub fn focus(hwnd: isize) -> io::Result<()> {
     let target = HWND(hwnd as *mut c_void);
@@ -404,7 +405,10 @@ pub fn focus(hwnd: isize) -> io::Result<()> {
     };
     // SAFETY: GetCurrentThreadId has no preconditions.
     let current_thread = unsafe { GetCurrentThreadId() };
-    let attached = if foreground_thread != 0 && foreground_thread != current_thread {
+    // Attached to a hung app's input, this thread would hang with it.
+    // SAFETY: only reads the window's state.
+    let hung = unsafe { IsHungAppWindow(foreground) }.as_bool();
+    let attached = if foreground_thread != 0 && foreground_thread != current_thread && !hung {
         // SAFETY: attaching the two GUI threads lets us survive the foreground lock.
         unsafe { AttachThreadInput(current_thread, foreground_thread, true) }.as_bool()
     } else {
@@ -566,46 +570,6 @@ fn position_in_work(size: (u32, u32), work: Rect) -> (i32, i32) {
     let x = i64::from(work.left) + (width - window_width) / 2;
     let y = i64::from(work.top) + height / 5;
     (x as i32, y as i32)
-}
-
-/// Windows 11 rounded corners, and out of the taskbar and Alt+Tab.
-pub fn style_launcher(hwnd: isize) {
-    let target = HWND(hwnd as *mut c_void);
-    let corner = DWMWCP_ROUND;
-    // SAFETY: corner is a valid DWM_WINDOW_CORNER_PREFERENCE pointer; older Windows rejecting it is harmless.
-    let _ = unsafe {
-        DwmSetWindowAttribute(
-            target,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const DWM_WINDOW_CORNER_PREFERENCE as *const c_void,
-            size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-        )
-    };
-    // winit writes its own extended style on every show and hide, so the bits
-    // are put right as each write happens.
-    // SAFETY: called on the thread owning target; the procedure is 'static and
-    // takes no reference data. The write of the unchanged style runs it once.
-    unsafe {
-        let _ = SetWindowSubclass(target, Some(keep_tool_window), 1, 0);
-        SetWindowLongPtrW(target, GWL_EXSTYLE, GetWindowLongPtrW(target, GWL_EXSTYLE));
-    }
-}
-
-unsafe extern "system" fn keep_tool_window(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    _id: usize,
-    _data: usize,
-) -> LRESULT {
-    if message == WM_STYLECHANGING && wparam.0 as i32 == GWL_EXSTYLE.0 {
-        // SAFETY: for WM_STYLECHANGING lparam points to a STYLESTRUCT to amend.
-        let styles = unsafe { &mut *(lparam.0 as *mut STYLESTRUCT) };
-        styles.styleNew = (styles.styleNew | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0;
-    }
-    // SAFETY: passes the original message on down the subclass chain.
-    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
 #[cfg(test)]

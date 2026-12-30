@@ -1,39 +1,47 @@
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::mpsc::Sender,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use snap_core::{
-    clipboard::History,
-    config::{Config, expand_snippet},
+    clipboard::{Clip, History},
+    config::{Appearance, Config, expand_snippet},
     engine::Engine,
     frecency::Frecency,
     fuzzy,
-    model::{Action, App as AppEntry, Effect, Icon, Item, View},
+    model::{Action, App as AppEntry, Effect, Item, View},
     script, storage,
 };
 use snap_win::{
-    apps, files, host::{Host, HostEvent}, icon::Rgba, input, shell, system, window,
+    Pane, apps, files, gpu, host::{self, Host, HostEvent}, icon::Rgba, input, launcher::Launcher, shell, system, window,
 };
 use zgx::{
     compose::{NodeHandle, RowAlign, VariableHeights},
     reactive::{Effect as ReactiveEffect, Runtime, Signal},
 };
 use zgx_desktop::{
-    DisplayInfo, RemoteWake, TaskSpawner, WindowBounds, WindowFactory, WindowHandle,
+    DisplayInfo, RemoteWake, TaskSpawner, WindowFactory, WindowHandle,
 };
 
 use crate::icons::IconCache;
 
-pub const HEADER_HEIGHT: f32 = 28.;
-pub const ITEM_HEIGHT: f32 = 52.;
-pub const ACTION_HEIGHT: f32 = 36.;
+pub const WIDTH: f32 = 750.;
+pub const HEIGHT: f32 = 480.;
+/// The clear gap between the panel and the action bar under it.
+pub const GAP: f32 = 8.;
+pub const BAR_HEIGHT: f32 = 56.;
+pub const PANEL_HEIGHT: f32 = HEIGHT - GAP - BAR_HEIGHT;
+/// The corner radius of both.
+pub const RADIUS: f32 = 16.;
+
+pub const HEADER_HEIGHT: f32 = 32.;
+pub const ITEM_HEIGHT: f32 = 44.;
+pub const ANSWER_HEIGHT: f32 = 104.;
 
 const PAGE_ITEMS: usize = 7;
-const PAGE_ACTIONS: usize = 6;
 const APP_RESCAN_AFTER: Duration = Duration::from_secs(5 * 60);
 const FILE_INDEX_LIMIT: usize = 200_000;
 
@@ -54,18 +62,29 @@ pub enum Incoming {
     SaveError(String),
 }
 
+/// What a list row is made of. The list keeps a row for its place and kind,
+/// and what it shows follows the results: typing remakes no rows.
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub enum RowKey {
-    Header { section: usize, title: String },
-    Item { section: usize, id: String, icon: Icon, kind: &'static str },
-    Missing,
+pub enum RowKind {
+    Header(String),
+    Item,
+    Answer,
 }
 
 #[derive(Clone, PartialEq)]
 pub struct Row {
-    pub key: RowKey,
+    pub kind: RowKind,
     pub item_index: Option<usize>,
-    pub height: f32,
+}
+
+impl Row {
+    fn height(&self) -> f32 {
+        match self.kind {
+            RowKind::Header(_) => HEADER_HEIGHT,
+            RowKind::Item => ITEM_HEIGHT,
+            RowKind::Answer => ANSWER_HEIGHT,
+        }
+    }
 }
 
 pub struct AppInit {
@@ -79,6 +98,8 @@ pub struct AppInit {
     pub engine: Engine,
     pub paths: Paths,
     pub icons: IconCache,
+    pub blurred: Signal<bool>,
+    pub appearance: Signal<Appearance>,
     pub startup_errors: Vec<String>,
     pub create_clipboard: bool,
     pub create_frecency: bool,
@@ -102,16 +123,28 @@ pub struct App {
     pub panel_selection: Signal<usize>,
     pub status: Signal<Option<String>>,
     pub list_offset: Signal<f32>,
-    pub panel_offset: Signal<f32>,
+    pub panel_query: Signal<String>,
     pub preview_offset: Signal<f32>,
     pub heights: VariableHeights,
     pub field: RefCell<Option<NodeHandle>>,
     pub main_list: RefCell<Option<NodeHandle>>,
-    pub panel_list: RefCell<Option<NodeHandle>>,
+    pub panel_field: RefCell<Option<NodeHandle>>,
     pub engine: RefCell<Engine>,
     pub icons: IconCache,
     pub host: RefCell<Option<Host>>,
     pub paths: Paths,
+    launcher: RefCell<Option<Launcher>>,
+    /// Whether there is blur behind the panel and the action bar. Without it
+    /// they are solid.
+    blurred: Signal<bool>,
+    appearance: Signal<Appearance>,
+    /// Which of the appearance changes to save is the last one.
+    appearance_change: Cell<u64>,
+    settings: RefCell<Option<WindowHandle>>,
+    /// Told when another app's window comes to the front.
+    left: RefCell<Option<Box<dyn Fn()>>>,
+    this: Weak<Self>,
+    scale: Cell<f64>,
     visible: Cell<bool>,
     last_foreground: Cell<Option<isize>>,
     scanning_apps: Cell<bool>,
@@ -120,7 +153,7 @@ pub struct App {
     last_pointer: Cell<Option<(f32, f32)>>,
     pointer_moved: Cell<bool>,
     last_query: RefCell<String>,
-    panel_saved_query: RefCell<String>,
+    last_panel_query: RefCell<String>,
     effects: RefCell<Vec<ReactiveEffect>>,
     history_saver: HistorySaver,
     frecency_saver: FrecencySaver,
@@ -139,6 +172,8 @@ impl App {
             engine,
             paths,
             icons,
+            blurred,
+            appearance,
             startup_errors,
             create_clipboard,
             create_frecency,
@@ -151,7 +186,7 @@ impl App {
             Some(startup_errors.join(" · "))
         };
         let heights = VariableHeights::new(&runtime, 0, ITEM_HEIGHT);
-        let app = Rc::new(Self {
+        let app = Rc::new_cyclic(|this| Self {
             window,
             windows,
             tasks,
@@ -165,12 +200,12 @@ impl App {
             panel_selection: runtime.signal(0_usize),
             status: runtime.signal(status),
             list_offset: runtime.signal(0.0_f32),
-            panel_offset: runtime.signal(0.0_f32),
+            panel_query: runtime.signal(String::new()),
             preview_offset: runtime.signal(0.0_f32),
             heights,
             field: RefCell::new(None),
             main_list: RefCell::new(None),
-            panel_list: RefCell::new(None),
+            panel_field: RefCell::new(None),
             engine: RefCell::new(engine),
             icons,
             host: RefCell::new(None),
@@ -179,6 +214,14 @@ impl App {
             wake,
             displays,
             runtime,
+            launcher: RefCell::new(None),
+            blurred,
+            appearance,
+            appearance_change: Cell::new(0),
+            settings: RefCell::new(None),
+            left: RefCell::new(None),
+            this: this.clone(),
+            scale: Cell::new(1.),
             visible: Cell::new(false),
             last_foreground: Cell::new(None),
             scanning_apps: Cell::new(false),
@@ -187,7 +230,7 @@ impl App {
             last_pointer: Cell::new(None),
             pointer_moved: Cell::new(false),
             last_query: RefCell::new(String::new()),
-            panel_saved_query: RefCell::new(String::new()),
+            last_panel_query: RefCell::new(String::new()),
             effects: RefCell::new(Vec::new()),
             history_saver,
             frecency_saver,
@@ -209,12 +252,25 @@ impl App {
         app
     }
 
+    /// Keeps `effect` running as long as the app.
+    pub fn keep(&self, effect: ReactiveEffect) {
+        self.effects.borrow_mut().push(effect);
+    }
+
     fn install_query_effect(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         let effect = self.runtime.effect(move || {
             if let Some(app) = weak.upgrade() {
                 let _ = app.query.get();
                 app.sync_query();
+            }
+        });
+        self.effects.borrow_mut().push(effect);
+        let weak = Rc::downgrade(self);
+        let effect = self.runtime.effect(move || {
+            if let Some(app) = weak.upgrade() {
+                let _ = app.panel_query.get();
+                app.sync_panel_query();
             }
         });
         self.effects.borrow_mut().push(effect);
@@ -227,14 +283,24 @@ impl App {
             if !ready.get() {
                 return;
             }
-            match window::own("SnapLauncher") {
-                Some(hwnd) => window::style_launcher(hwnd),
-                None => {
-                    if let Some(app) = weak.upgrade() {
-                        app.add_startup_error("The launcher's own window wasn't found to style");
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            let made = window::own("SnapLauncher")
+                .ok_or_else(|| "its own window wasn't found".to_owned())
+                .and_then(|hwnd| Launcher::new(hwnd).map_err(|e| e.to_string()));
+            match made {
+                Ok(launcher) => {
+                    *app.launcher.borrow_mut() = Some(launcher);
+                    app.shape(1.);
+                    if app.visible.get() {
+                        app.put_on_screen();
                     }
                 }
+                Err(e) => app.add_startup_error(format!("Window: {e}")),
             }
+            // Drawn, then shown for good: cloaked, unless it is wanted already.
+            app.window.set_visible(true);
         });
         self.effects.borrow_mut().push(effect);
     }
@@ -261,25 +327,22 @@ impl App {
     }
 
     fn reveal(&self) {
-        if self.visible.get() {
+        if self.visible.replace(true) {
             return;
         }
-        self.place();
-        self.visible.set(true);
-        self.window.set_visible(true);
-        self.window.request_focus();
-        self.focus_field();
-        self.window.wake();
+        self.put_on_screen();
     }
 
     pub fn start_background(&self) {
+        // Only a frame's delay hangs on it: nothing to report where it fails.
+        std::thread::spawn(|| drop(gpu::draw_where_shown()));
         self.maybe_scan_apps();
         self.spawn_files_index();
     }
 
+    /// The root is drawn and waiting (`hide`): on screen first, the rest after.
     pub fn show(&self) {
-        self.last_pointer.set(None);
-        self.pointer_moved.set(false);
+        self.reveal();
         let list = window::list();
         // The z-order's first may be an always-on-top window nobody is using:
         // only where the tracked one is gone.
@@ -288,23 +351,21 @@ impl App {
             self.last_foreground.set(list.first().map(|w| w.hwnd));
         }
         self.engine.borrow_mut().sources.windows = list;
-        self.enter_view(View::Root);
-        self.place();
-        self.visible.set(true);
-        self.window.set_visible(true);
-        self.window.request_focus();
         self.focus_field();
-        self.window.wake();
         self.maybe_scan_apps();
     }
 
     pub fn hide(&self) {
-        if self.visible.get() {
-            self.visible.set(false);
-            self.last_pointer.set(None);
-            self.pointer_moved.set(false);
-            self.window.set_visible(false);
+        if !self.visible.replace(false) {
+            return;
         }
+        if let Some(launcher) = self.launcher.borrow().as_ref() {
+            launcher.hide(self.last_foreground.get());
+        }
+        self.last_pointer.set(None);
+        self.pointer_moved.set(false);
+        // Drawn now, while nobody waits for it.
+        self.enter_view(View::Root);
     }
 
     pub fn on_pointer_move(&self, x: f32, y: f32) {
@@ -328,7 +389,11 @@ impl App {
         }
     }
 
-    fn place(&self) {
+    fn put_on_screen(&self) {
+        let launcher = self.launcher.borrow();
+        let Some(launcher) = launcher.as_ref() else {
+            return;
+        };
         // A 1x1 window's place says which display the pointer is on.
         let (x, y) = window::launcher_position((1, 1));
         let scale = self.displays.with_untracked(|displays| {
@@ -342,14 +407,40 @@ impl App {
                 .or_else(|| displays.iter().find(|d| d.primary))
                 .map_or(1.0, |d| d.scale_factor)
         });
-        let width = (750.0 * scale).round() as u32;
-        let height = (480.0 * scale).round() as u32;
+        let width = (f64::from(WIDTH) * scale).round() as u32;
+        let height = (f64::from(HEIGHT) * scale).round() as u32;
         let (x, y) = window::launcher_position((width, height));
-        self.window.set_bounds(WindowBounds::new(width, height).at(x, y));
+        self.shape(scale);
+        launcher.show((x, y, width as i32, height as i32));
+    }
+
+    /// Puts the blur behind the panel and the action bar, clear of their gap.
+    fn shape(&self, scale: f64) {
+        if self.scale.replace(scale) == scale && self.blurred.with_untracked(|on| *on) {
+            return;
+        }
+        let launcher = self.launcher.borrow();
+        let Some(launcher) = launcher.as_ref() else {
+            return;
+        };
+        let scale = scale as f32;
+        let pane = |y: f32, height: f32| Pane {
+            x: 0.,
+            y: y * scale,
+            width: WIDTH * scale,
+            height: height * scale,
+        };
+        let panes = [pane(0., PANEL_HEIGHT), pane(PANEL_HEIGHT + GAP, BAR_HEIGHT)];
+        self.blurred.set(launcher.shape(&panes, RADIUS * scale));
     }
 
     pub fn focus_field(&self) {
-        let handle = self.field.borrow().clone();
+        let field = if self.panel_open.with_untracked(|open| *open) {
+            &self.panel_field
+        } else {
+            &self.field
+        };
+        let handle = field.borrow().clone();
         if let Some(handle) = handle {
             handle.focus();
             let delayed = handle.clone();
@@ -398,11 +489,14 @@ impl App {
             HostEvent::ClipboardText(text) => self.on_clipboard_text(text),
             HostEvent::ForegroundChanged(hwnd) => {
                 self.last_foreground.set(Some(hwnd));
+                if let Some(left) = self.left.borrow().as_ref() {
+                    left();
+                }
                 if self.visible.get() {
                     self.hide();
                 }
             }
-            HostEvent::TraySettings => self.run_effect(Effect::EditConfig, View::Root),
+            HostEvent::TraySettings => self.open_settings(),
             HostEvent::TrayQuit => self.run_effect(Effect::Quit, View::Root),
         }
     }
@@ -437,25 +531,16 @@ impl App {
         self.view.with_untracked(|v| *v)
     }
 
+    fn sync_panel_query(&self) {
+        let query = self.panel_query.with_untracked(Clone::clone);
+        if *self.last_panel_query.borrow() != query {
+            *self.last_panel_query.borrow_mut() = query;
+            self.refresh_panel(true);
+        }
+    }
+
     fn sync_query(&self) {
         let query = self.query.with_untracked(Clone::clone);
-        if self.panel_open.with_untracked(|open| *open) {
-            let changed = {
-                let mut last = self.last_query.borrow_mut();
-                if *last == query {
-                    false
-                } else {
-                    *last = query;
-                    true
-                }
-            };
-            if changed {
-                self.panel_selection.set(0);
-                self.panel_offset.set(0.0);
-                self.refresh_panel(true);
-            }
-            return;
-        }
         let changed = {
             let mut last = self.last_query.borrow_mut();
             if *last == query {
@@ -481,34 +566,20 @@ impl App {
         };
         let mut items = Vec::new();
         let mut rows = Vec::new();
-        for (si, section) in sections.into_iter().enumerate() {
+        for section in sections {
             if section.items.is_empty() {
                 continue;
             }
-            rows.push(Row {
-                key: RowKey::Header {
-                    section: si,
-                    title: section.title.clone(),
-                },
-                item_index: None,
-                height: HEADER_HEIGHT,
-            });
+            rows.push(Row { kind: RowKind::Header(section.title), item_index: None });
             for item in section.items {
-                let item_index = items.len();
                 rows.push(Row {
-                    key: RowKey::Item {
-                        section: si,
-                        id: item.id.clone(),
-                        icon: item.icon.clone(),
-                        kind: item.kind,
-                    },
-                    item_index: Some(item_index),
-                    height: ITEM_HEIGHT,
+                    kind: if item.kind == "Calculator" { RowKind::Answer } else { RowKind::Item },
+                    item_index: Some(items.len()),
                 });
                 items.push(item);
             }
         }
-        let heights: Vec<f32> = rows.iter().map(|row| row.height).collect();
+        let heights: Vec<f32> = rows.iter().map(Row::height).collect();
         self.items.set(items);
         self.rows.set(rows);
         if let Err(e) = self.heights.replace(heights) {
@@ -539,7 +610,7 @@ impl App {
             self.panel_selection.set(0);
             return;
         };
-        let query = self.query.with_untracked(Clone::clone);
+        let query = self.panel_query.with_untracked(Clone::clone);
         let trimmed = query.trim();
         let mut scored: Vec<(u32, usize, Action)> = item
             .actions
@@ -570,9 +641,6 @@ impl App {
         if next != old {
             self.panel_selection.set(next);
         }
-        if reset_selection {
-            self.panel_offset.set(0.0);
-        }
     }
 
     fn selected_item_untracked(&self) -> Option<Item> {
@@ -580,13 +648,14 @@ impl App {
         self.items.with_untracked(|items| items.get(index).cloned())
     }
 
-    pub fn selected_item(&self) -> Option<Item> {
+    /// `read` of the selected item, following it.
+    pub fn with_selected<R>(&self, read: impl FnOnce(&Item) -> R) -> Option<R> {
         let index = self.selection.get();
-        self.items.with(|items| items.get(index).cloned())
+        self.items.with(|items| items.get(index).map(read))
     }
 
     pub fn preview_text(&self) -> String {
-        let Some(item) = self.selected_item() else {
+        let Some(item) = self.with_selected(Item::clone) else {
             return String::new();
         };
         let mut best: Option<String> = None;
@@ -610,25 +679,36 @@ impl App {
         }
     }
 
-    pub fn footer_left(&self) -> String {
-        if let Some(status) = self.status.get() {
-            return status;
+    /// What Enter runs now: the open menu's action, else the item's first.
+    pub fn enter_title(&self) -> Option<String> {
+        if self.panel_open.get() {
+            let index = self.panel_selection.get();
+            return self
+                .panel_actions
+                .with(|actions| actions.get(index).map(|action| action.title.clone()));
         }
-        let Some(item) = self.selected_item() else {
-            return String::new();
-        };
-        item.actions
-            .first()
-            .map(|action| format!("↵ {}", action.title))
-            .unwrap_or_default()
+        self.with_selected(|item| item.actions.first().map(|action| action.title.clone()))?
+    }
+
+    /// Runs what Enter does.
+    pub fn run_enter(&self) {
+        if self.panel_open.with_untracked(|open| *open) {
+            self.run_panel_action(self.panel_selection.with_untracked(|s| *s));
+        } else {
+            self.run_primary();
+        }
+    }
+
+    /// The clip a clipboard row stands for.
+    pub fn clip(&self, item: &Item) -> Option<Clip> {
+        let id: u64 = item.id.strip_prefix("clip:")?.parse().ok()?;
+        self.engine.borrow().sources.history.iter().find(|clip| clip.id == id).cloned()
     }
 
     pub fn enter_view(&self, view: View) {
         self.panel_open.set(false);
         self.panel_actions.set(Vec::new());
         self.panel_selection.set(0);
-        self.panel_offset.set(0.0);
-        self.panel_saved_query.borrow_mut().clear();
         self.view.set(view);
         self.last_query.borrow_mut().clear();
         self.query.set(String::new());
@@ -658,6 +738,7 @@ impl App {
             _ => return,
         };
         self.sync_query();
+        self.sync_panel_query();
         if self.handle_key(&key, modifiers, repeat) {
             cx.prevent_default();
             cx.stop_propagation();
@@ -677,18 +758,9 @@ impl App {
                     self.move_panel_selection(-1);
                     true
                 }
-                Key::PageDown => {
-                    self.move_panel_page(1);
-                    true
-                }
-                Key::PageUp => {
-                    self.move_panel_page(-1);
-                    true
-                }
                 Key::Enter => {
                     if !repeat {
-                        let index = self.panel_selection.with_untracked(|s| *s);
-                        self.run_panel_action(index);
+                        self.run_enter();
                     }
                     true
                 }
@@ -760,7 +832,7 @@ impl App {
         }
     }
 
-    fn escape(&self) {
+    pub fn escape(&self) {
         if self.panel_open.with_untracked(|open| *open) {
             self.close_panel();
         } else if !self.query.with_untracked(String::is_empty) {
@@ -774,7 +846,7 @@ impl App {
         }
     }
 
-    fn toggle_panel(&self) {
+    pub fn toggle_panel(&self) {
         if self.panel_open.with_untracked(|open| *open) {
             self.close_panel();
             return;
@@ -785,30 +857,19 @@ impl App {
         if item.actions.is_empty() {
             return;
         }
-        let saved = self.query.with_untracked(Clone::clone);
-        *self.panel_saved_query.borrow_mut() = saved.clone();
+        self.panel_query.set(String::new());
         self.panel_open.set(true);
-        self.panel_selection.set(0);
-        self.panel_offset.set(0.0);
-        if !saved.is_empty() {
-            self.last_query.borrow_mut().clear();
-            self.query.set(String::new());
-        }
         self.refresh_panel(true);
         self.focus_field();
     }
 
-    fn close_panel(&self) {
+    pub fn close_panel(&self) {
         if !self.panel_open.with_untracked(|open| *open) {
             return;
         }
-        let restore = self.panel_saved_query.borrow().clone();
         self.panel_open.set(false);
         self.panel_actions.set(Vec::new());
         self.panel_selection.set(0);
-        self.panel_offset.set(0.0);
-        *self.last_query.borrow_mut() = restore.clone();
-        self.query.set(restore);
         self.focus_field();
     }
 
@@ -856,24 +917,6 @@ impl App {
             (current + len - 1) % len
         };
         self.panel_selection.set(next);
-        self.scroll_to_panel();
-    }
-
-    fn move_panel_page(&self, direction: isize) {
-        let len = self.panel_actions.with_untracked(Vec::len);
-        if len == 0 {
-            return;
-        }
-        let current = self.panel_selection.with_untracked(|s| *s).min(len - 1);
-        let next = if direction >= 0 {
-            (current + PAGE_ACTIONS).min(len - 1)
-        } else {
-            current.saturating_sub(PAGE_ACTIONS)
-        };
-        if next != current {
-            self.panel_selection.set(next);
-            self.scroll_to_panel();
-        }
     }
 
     fn scroll_to_selected(&self) {
@@ -887,15 +930,6 @@ impl App {
             && handle.is_mounted()
         {
             handle.scroll_to_row(row, RowAlign::Nearest);
-        }
-    }
-
-    fn scroll_to_panel(&self) {
-        let selected = self.panel_selection.with_untracked(|s| *s);
-        if let Some(handle) = self.panel_list.borrow().as_ref()
-            && handle.is_mounted()
-        {
-            handle.scroll_to_row(selected, RowAlign::Nearest);
         }
     }
 
@@ -1060,6 +1094,7 @@ impl App {
                 self.save_history();
                 self.refresh(false);
             }
+            Effect::OpenSettings => self.open_settings(),
             Effect::EditConfig => {
                 let path = self.paths.config.clone();
                 if let Err(e) = shell::open(&path.to_string_lossy()) {
@@ -1134,6 +1169,113 @@ impl App {
         });
     }
 
+    /// The settings window, in front: the one open already, if any.
+    fn open_settings(&self) {
+        let open = self.settings.borrow().as_ref().filter(|window| !window.is_closed()).cloned();
+        if open.is_none()
+            && let Some(app) = self.this.upgrade()
+        {
+            *self.settings.borrow_mut() = Some(crate::settings::open(&self.windows, app));
+        } else if let Some(hwnd) = window::own(crate::settings::TITLE) {
+            // Refused, its taskbar button still brings it up.
+            let _ = window::focus(hwnd);
+        }
+    }
+
+    pub fn config(&self) -> Config {
+        self.engine.borrow().sources.config.clone()
+    }
+
+    /// Changes config.json and what follows from it. Err, with nothing
+    /// changed, says what is in the way.
+    pub fn change_config(&self, change: impl FnOnce(&mut Config)) -> Result<(), String> {
+        // What the file says by now: it may have been edited by hand since.
+        let old = match storage::load::<Config>(&self.paths.config) {
+            Ok(config) => config.unwrap_or_else(|| self.config()),
+            Err(e) => return Err(format!("Can't read your settings file, so nothing was changed. {e}")),
+        };
+        let mut config = old.clone();
+        change(&mut config);
+        if config.hotkey != old.hotkey {
+            self.use_hotkey(&config.hotkey)?;
+        }
+        if config.launch_at_login != old.launch_at_login {
+            shell::set_launch_at_login(config.launch_at_login)
+                .map_err(|e| format!("Windows refused to change its startup apps: {e}"))?;
+        }
+        if let Err(e) = storage::save(&self.paths.config, &config) {
+            // As it was: what is in use is what the file says.
+            if config.hotkey != old.hotkey {
+                let _ = self.use_hotkey(&old.hotkey);
+            }
+            if config.launch_at_login != old.launch_at_login {
+                let _ = shell::set_launch_at_login(old.launch_at_login);
+            }
+            return Err(format!("Couldn't save your settings: {e}"));
+        }
+        self.appearance.set(config.appearance);
+        {
+            let mut engine = self.engine.borrow_mut();
+            engine.sources.config = config;
+            engine.rebuild();
+        }
+        self.refresh(false);
+        Ok(())
+    }
+
+    /// Shows `appearance` at once, and saves it when no other follows soon:
+    /// a slider being dragged makes many.
+    pub fn change_appearance(&self, appearance: Appearance) {
+        self.appearance.set(appearance);
+        let change = self.appearance_change.get().wrapping_add(1);
+        self.appearance_change.set(change);
+        let this = self.this.clone();
+        self.tasks.spawn(async move {
+            zgx::timer::sleep(Duration::from_millis(400)).await;
+            let Some(app) = this.upgrade() else {
+                return;
+            };
+            if app.appearance_change.get() == change
+                && let Err(e) = app.change_config(|config| config.appearance = appearance)
+            {
+                app.report_error(e);
+            }
+        });
+    }
+
+    fn use_hotkey(&self, hotkey: &str) -> Result<(), String> {
+        let host = self.host.borrow();
+        let host = host.as_ref().ok_or("SnapLauncher's background part isn't running. Restart it.")?;
+        host.set_hotkey(hotkey).map_err(|e| {
+            if host::is_taken(&e) {
+                format!("Another app already uses {hotkey}. Try a different shortcut.")
+            } else {
+                format!("Windows refused {hotkey}: {e}")
+            }
+        })
+    }
+
+    pub fn on_left(&self, told: Option<Box<dyn Fn()>>) {
+        *self.left.borrow_mut() = told;
+    }
+
+    /// Lets the hotkey through to the settings window while it records one.
+    pub fn pause_hotkey(&self) {
+        if let Some(host) = self.host.borrow().as_ref() {
+            // Still held, pressing it only opens the launcher.
+            let _ = host.pause_hotkey();
+        }
+    }
+
+    /// Puts back the hotkey `pause_hotkey` let go of.
+    pub fn resume_hotkey(&self) -> Result<(), String> {
+        self.use_hotkey(&self.config().hotkey)
+    }
+
+    pub fn open_path(&self, path: &Path) -> Result<(), String> {
+        shell::open(&path.to_string_lossy()).map_err(|e| format!("Couldn't open {}: {e}", path.display()))
+    }
+
     fn reload(&self) {
         let current = self.engine.borrow().sources.config.clone();
         let (config, error) = load_config(&self.paths.config, &current);
@@ -1151,6 +1293,7 @@ impl App {
             engine.sources.scripts = scripts;
             engine.rebuild();
         }
+        self.appearance.set(config.appearance);
         self.refresh(false);
         if let Some(host) = self.host.borrow().as_ref() {
             if let Err(e) = host.set_hotkey(&config.hotkey) {
@@ -1176,9 +1319,6 @@ impl App {
     pub fn select_hover(&self, index: usize) {
         if self.selection.with_untracked(|s| *s) != index {
             self.selection.set(index);
-            if self.panel_open.with_untracked(|open| *open) {
-                self.refresh_panel(true);
-            }
         }
     }
 
@@ -1187,9 +1327,6 @@ impl App {
             return;
         }
         self.selection.set(index);
-        if self.panel_open.with_untracked(|open| *open) {
-            self.close_panel();
-        }
         self.run_primary();
     }
 

@@ -73,6 +73,7 @@ Section
   !insertmacro RemoveExe
   SetOutPath "$INSTDIR"
   File "${DIST}/${EXE}"
+  File "/oname=Geist font license.txt" "../crates/snaplauncher/fonts/OFL.txt"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${EXE}"
 
@@ -92,9 +93,12 @@ SectionEnd
 Section "Uninstall"
   !insertmacro RemoveExe
   Delete "$INSTDIR\Uninstall.exe"
+  Delete "$INSTDIR\Geist font license.txt"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\${APP}.lnk"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
+  ; Written by the app for its own path: which graphics card draws it.
+  DeleteRegValue HKCU "Software\Microsoft\DirectX\UserGpuPreferences" "$INSTDIR\${EXE}"
   ; Written by the app's own launch-at-login setting.
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP}"
 

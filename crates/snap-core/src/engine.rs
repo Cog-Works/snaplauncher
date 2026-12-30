@@ -11,6 +11,7 @@ use crate::{
     },
     script::Script,
 };
+use std::borrow::Cow;
 use std::{
     cmp::Ordering,
     collections::{BinaryHeap, HashSet},
@@ -258,7 +259,7 @@ impl Engine {
             if fuzzy.is_none() && alias_rank.is_none() {
                 continue;
             }
-            let item = item.unwrap_or_else(|| root.clone());
+            let item = item.map_or(Cow::Borrowed(root), Cow::Owned);
             let base = fuzzy.unwrap_or(0) as f64;
             let frecency = self.sources.frecency.score(&item.id, now);
             let rank = base * (1.0 + 0.1 * frecency.ln_1p());
@@ -276,7 +277,7 @@ impl Engine {
                 alias_rank,
                 rank: fuzzy.unwrap_or(0) as f64,
                 order,
-                item,
+                item: Cow::Owned(item),
             });
             order += 1;
         }
@@ -287,7 +288,7 @@ impl Engine {
             (None, Some(_)) => Ordering::Greater,
             (None, None) => b.rank.total_cmp(&a.rank).then_with(|| a.order.cmp(&b.order)),
         });
-        candidates.into_iter().take(MAX_RESULTS).map(|candidate| candidate.item).collect()
+        candidates.into_iter().take(MAX_RESULTS).map(|candidate| candidate.item.into_owned()).collect()
     }
 
     fn clipboard(&self, query: &str, now: u64) -> Vec<Section> {
@@ -395,11 +396,12 @@ impl Engine {
     }
 }
 
-struct Candidate {
+struct Candidate<'a> {
     alias_rank: Option<usize>,
     rank: f64,
     order: usize,
-    item: Item,
+    /// Most matches are left out in the end: only those that stay are cloned.
+    item: Cow<'a, Item>,
 }
 
 struct FileCandidate<'a> {
@@ -575,12 +577,22 @@ fn builtin_items() -> Vec<Item> {
     push(
         "cmd:settings",
         "Open Settings",
-        "Edit config.json",
+        "",
+        "Command",
+        Glyph::Settings,
+        "Open",
+        Effect::OpenSettings,
+        &["settings", "preferences", "options", "hotkey", "theme", "appearance"],
+    );
+    push(
+        "cmd:config",
+        "Edit Config File",
+        "Snippets, quicklinks, aliases and folders",
         "Command",
         Glyph::Settings,
         "Open",
         Effect::EditConfig,
-        &["settings", "config", "configuration", "preferences", "edit config", "options"],
+        &["config", "configuration", "json", "edit config"],
     );
     push(
         "cmd:reload",
@@ -759,7 +771,7 @@ fn window_match_score(query: &str, window: &OpenWindow) -> Option<u32> {
     best
 }
 
-fn relative_age(at: u64, now: u64) -> String {
+pub fn relative_age(at: u64, now: u64) -> String {
     let seconds = now.saturating_sub(at);
     if seconds < 60 {
         "just now".to_owned()
@@ -964,7 +976,8 @@ mod tests {
         let left = item(items, "Left Half");
         assert_eq!(left.kind, "Window");
         assert_eq!(left.actions[0].effect, Effect::Place(Placement::LeftHalf));
-        assert_eq!(item(items, "Open Settings").actions[0].effect, Effect::EditConfig);
+        assert_eq!(item(items, "Open Settings").actions[0].effect, Effect::OpenSettings);
+        assert_eq!(item(items, "Edit Config File").actions[0].effect, Effect::EditConfig);
         assert_eq!(item(items, "Reload").actions[0].effect, Effect::Reload);
         assert_eq!(item(items, "Quit SnapLauncher").actions[0].effect, Effect::Quit);
     }

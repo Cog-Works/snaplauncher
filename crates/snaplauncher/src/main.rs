@@ -2,13 +2,15 @@
 
 mod app;
 mod icons;
+mod settings;
+mod theme;
 mod ui;
 
 use std::{
     cell::RefCell,
     error::Error,
     rc::{Rc, Weak},
-    sync::mpsc,
+    sync::{Arc, mpsc},
 };
 
 use snap_core::{
@@ -18,22 +20,32 @@ use snap_core::{
     frecency::Frecency,
     script, storage,
 };
-use snap_win::{host::Host, shell};
+use snap_win::{gpu, host::Host, shell};
 use zgx::compose::column;
-use zgx_desktop::{Application, WindowContext, WindowLevel, WindowOptions};
+use zgx_desktop::{Application, FontData, WindowContext, WindowLevel, WindowOptions};
 
 fn main() -> Result<(), Box<dyn Error>> {
+    gpu::use_direct3d_11();
     let options = WindowOptions {
         title: "SnapLauncher".into(),
-        width: 750.,
-        height: 480.,
+        width: f64::from(app::WIDTH),
+        height: f64::from(app::HEIGHT),
         decorations: false,
         resizable: false,
         visible: false,
         level: WindowLevel::AlwaysOnTop,
+        // The blur shows through it from a window of its own (`Backdrop`).
+        transparent: true,
         ..Default::default()
     };
-    Application::new()
+    let mut application = Application::new();
+    for font in [
+        include_bytes!("../fonts/Geist.ttf").as_slice(),
+        include_bytes!("../fonts/GeistMono.ttf").as_slice(),
+    ] {
+        application = application.font(FontData::new(Arc::<[u8]>::from(font))?);
+    }
+    application
         .window(options)
         .quit_on_last_window_close(false)
         .run(|cx| build(cx))
@@ -41,9 +53,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 fn build(cx: &mut WindowContext) {
     let runtime = cx.ui.runtime.clone();
-    cx.ui
-        .theme()
-        .follow_system(Some((zgx::theme::DARK, zgx::theme::LIGHT)));
 
     let (tx, rx) = mpsc::channel::<app::Incoming>();
     let app_cell: Rc<RefCell<Option<Weak<app::App>>>> = Rc::new(RefCell::new(None));
@@ -84,6 +93,10 @@ fn build(cx: &mut WindowContext) {
     if let Some(error) = config_error {
         errors.push(error);
     }
+
+    let blurred = runtime.signal(false);
+    let appearance = runtime.signal(config.appearance);
+    let look = theme::install(&runtime, cx.ui.theme(), blurred.clone(), appearance.clone());
 
     let (history, create_clipboard) = match storage::load::<History>(&paths.clipboard) {
         Ok(Some(history)) => (history, false),
@@ -127,10 +140,13 @@ fn build(cx: &mut WindowContext) {
         engine,
         paths,
         icons: icon_cache,
+        blurred,
+        appearance,
         startup_errors: errors,
         create_clipboard,
         create_frecency,
     });
+    app.keep(look);
     *app_cell.borrow_mut() = Some(Rc::downgrade(&app));
 
     let host_result = Host::start({

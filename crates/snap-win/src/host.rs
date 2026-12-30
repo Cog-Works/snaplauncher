@@ -533,6 +533,9 @@ enum Command {
         hotkey: String,
         reply: mpsc::SyncSender<io::Result<()>>,
     },
+    PauseHotkey {
+        reply: mpsc::SyncSender<io::Result<()>>,
+    },
 }
 
 fn register_hotkey(
@@ -580,6 +583,14 @@ fn process_requests(
             Command::SetHotkey { hotkey, reply } => {
                 let result = register_hotkey(hwnd, &hotkey, current);
                 let _ = reply.send(result);
+            }
+            Command::PauseHotkey { reply } => {
+                let result = match current.take() {
+                    // SAFETY: registered on this thread for hwnd.
+                    Some(old) => unsafe { UnregisterHotKey(Some(hwnd), old.id) },
+                    None => Ok(()),
+                };
+                let _ = reply.send(result.map_err(io::Error::from));
             }
         }
     }
@@ -667,11 +678,24 @@ impl Host {
     }
 
     /// Replaces the global hotkey. Err, keeping the old one, when `hotkey`
-    /// doesn't parse or another app holds it.
+    /// doesn't parse or another app holds it (`is_taken`).
     pub fn set_hotkey(&self, hotkey: &str) -> io::Result<()> {
+        self.request(|reply| Command::SetHotkey { hotkey: hotkey.to_owned(), reply })
+    }
+
+    /// Lets go of the hotkey until the next `set_hotkey`, so that pressing it
+    /// reaches the window recording a new one.
+    pub fn pause_hotkey(&self) -> io::Result<()> {
+        self.request(|reply| Command::PauseHotkey { reply })
+    }
+
+    fn request(
+        &self,
+        command: impl FnOnce(mpsc::SyncSender<io::Result<()>>) -> Command,
+    ) -> io::Result<()> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.commands
-            .send(Command::SetHotkey { hotkey: hotkey.to_owned(), reply: reply_tx })
+            .send(command(reply_tx))
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "host thread is gone"))?;
         let hwnd = HWND(self.hwnd as *mut c_void);
         // SAFETY: hwnd is our host window; WM_APP_REQUEST wakes its message loop.
@@ -682,6 +706,17 @@ impl Host {
             .recv()
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "host thread is gone"))?
     }
+}
+
+/// Whether `error`, from `Host::set_hotkey`, says another app holds the hotkey.
+pub fn is_taken(error: &io::Error) -> bool {
+    let taken = windows::Win32::Foundation::ERROR_HOTKEY_ALREADY_REGISTERED;
+    error.raw_os_error() == Some(taken.to_hresult().0)
+}
+
+/// Whether `hotkey` is one `Host::set_hotkey` understands.
+pub fn is_hotkey(hotkey: &str) -> bool {
+    parse_hotkey(hotkey).is_some()
 }
 
 impl Drop for Host {

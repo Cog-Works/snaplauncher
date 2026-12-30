@@ -1,15 +1,15 @@
 use std::{cell::RefCell, collections::{HashMap, HashSet}, rc::Rc, sync::mpsc};
 
-use snap_core::model::Glyph;
+use snap_core::model::{Effect, Glyph, SystemCommand};
 use snap_win::icon::Rgba;
 use zgx::{
     image::ImageData,
     reactive::{Runtime, Signal},
-    scene::Color,
-    style::rgb,
     svg::SvgData,
 };
 use std::sync::Arc;
+
+use crate::theme::Tone;
 
 const ICON_SIZE: u32 = 32;
 
@@ -111,29 +111,21 @@ fn usable(rgba: &Rgba) -> bool {
     pixels.any(|pixel| pixel != first)
 }
 
-/// A colour used only behind a glyph tile.
-pub fn glyph_color(glyph: Glyph) -> Color {
-    let value = match glyph {
-        Glyph::Calculator => 0x2563eb,
-        Glyph::Clipboard => 0x0284c7,
-        Glyph::Command => 0x475569,
-        Glyph::File => 0xd97706,
-        Glyph::Folder => 0xca8a04,
-        Glyph::Globe => 0x1d4ed8,
-        Glyph::Image => 0xdb2777,
-        Glyph::Link => 0x0891b2,
-        Glyph::Lock => 0x64748b,
-        Glyph::Power => 0xdc2626,
-        Glyph::Quit => 0xb91c1c,
-        Glyph::Search => 0x2563eb,
-        Glyph::Settings => 0x475569,
-        Glyph::Snippet => 0x7c3aed,
-        Glyph::Terminal => 0x059669,
-        Glyph::Trash => 0xdc2626,
-        Glyph::Volume => 0x16a34a,
-        Glyph::Window => 0x4f46e5,
-    };
-    rgb(value)
+/// A glyph tile's colours.
+pub fn glyph_tone(glyph: Glyph) -> Tone {
+    match glyph {
+        Glyph::Calculator | Glyph::Clipboard | Glyph::Globe | Glyph::Link => Tone::Blue,
+        Glyph::Image | Glyph::Window => Tone::Lavender,
+        Glyph::Snippet | Glyph::Terminal => Tone::Green,
+        Glyph::File | Glyph::Folder | Glyph::Search => Tone::Peach,
+        Glyph::Command
+        | Glyph::Lock
+        | Glyph::Power
+        | Glyph::Quit
+        | Glyph::Settings
+        | Glyph::Trash
+        | Glyph::Volume => Tone::Neutral,
+    }
 }
 
 /// The parsed SVG for a glyph, cached on the UI thread.
@@ -145,7 +137,7 @@ pub fn glyph_svg(glyph: Glyph) -> Option<Arc<SvgData>> {
         let mut cache = cache.borrow_mut();
         cache
             .entry(glyph)
-            .or_insert_with(|| SvgData::new(glyph_source(glyph).as_bytes()).ok().map(Arc::new))
+            .or_insert_with(|| SvgData::new(glyph_source(glyph).as_bytes()).ok().map(|svg| Arc::new(svg.current_color())))
             .clone()
     })
 }
@@ -172,3 +164,138 @@ fn glyph_source(glyph: Glyph) -> &'static str {
         Glyph::Window => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 8h18"/></svg>"##,
     }
 }
+
+/// A line icon of the launcher's own controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Mark {
+    Alert,
+    Back,
+    Close,
+    Copy,
+    Enter,
+    Erase,
+    Focus,
+    Folder,
+    Globe,
+    Open,
+    Paste,
+    Pin,
+    Power,
+    Reload,
+    Run,
+    Search,
+    Settings,
+    Shield,
+    Trash,
+    Unpin,
+}
+
+/// An action's icon. `title` tells Unpin from Pin, which share an effect.
+pub fn effect_mark(effect: &Effect, title: &str) -> Mark {
+    match effect {
+        Effect::Open(_) | Effect::Push(_) | Effect::Place(_) => Mark::Open,
+        Effect::OpenAsAdmin(_) => Mark::Shield,
+        Effect::Reveal(_) => Mark::Folder,
+        Effect::OpenUrl(_) => Mark::Globe,
+        Effect::Copy(_) => Mark::Copy,
+        Effect::Paste(_) => Mark::Paste,
+        Effect::RunScript(_) => Mark::Run,
+        Effect::System(SystemCommand::EmptyRecycleBin) | Effect::DeleteClip(_) => Mark::Trash,
+        Effect::System(_) | Effect::Quit => Mark::Power,
+        Effect::FocusWindow(_) => Mark::Focus,
+        Effect::CloseWindow(_) => Mark::Close,
+        Effect::TogglePinClip(_) if title == "Unpin" => Mark::Unpin,
+        Effect::TogglePinClip(_) => Mark::Pin,
+        Effect::ClearClips => Mark::Erase,
+        Effect::OpenSettings | Effect::EditConfig => Mark::Settings,
+        Effect::Reload => Mark::Reload,
+    }
+}
+
+/// The parsed SVG for a mark in the text colour, cached on the UI thread.
+pub fn mark_svg(mark: Mark) -> Arc<SvgData> {
+    thread_local! {
+        static CACHE: RefCell<HashMap<Mark, Arc<SvgData>>> = RefCell::new(HashMap::new());
+    }
+    CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .entry(mark)
+            .or_insert_with(|| {
+                let source = format!(
+                    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{}</svg>"##,
+                    mark_geometry(mark)
+                );
+                Arc::new(SvgData::new(source.into_bytes()).expect("built-in icon").current_color())
+            })
+            .clone()
+    })
+}
+
+fn mark_geometry(mark: Mark) -> &'static str {
+    match mark {
+        Mark::Alert => r#"<path d="M12 3.5L2.5 20h19z"/><path d="M12 10v4M12 17h.01"/>"#,
+        Mark::Back => r#"<path d="M15 18l-6-6 6-6"/>"#,
+        Mark::Close => r#"<path d="M18 6L6 18M6 6l12 12"/>"#,
+        Mark::Copy => r#"<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M4 16a2 2 0 0 1-1-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 1"/>"#,
+        Mark::Enter => r#"<path d="M20 5v6a4 4 0 0 1-4 4H4M9 10l-5 5 5 5"/>"#,
+        Mark::Erase => r#"<path d="M7 21l-4.3-4.3a1.5 1.5 0 0 1 0-2.1L13.6 3.7a1.5 1.5 0 0 1 2.1 0l5.6 5.6a1.5 1.5 0 0 1 0 2.1L12 21M22 21H7M8.5 8.8l7.7 7.7"/>"#,
+        Mark::Focus => r#"<path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="12" r="3"/>"#,
+        Mark::Folder => r#"<path d="M6 14l1.5-3h13.8l-1.8 7.3a2 2 0 0 1-2 1.7H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h4l2.5 3H18a2 2 0 0 1 2 2v2"/>"#,
+        Mark::Globe => r#"<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/>"#,
+        Mark::Open => r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 4v5"/>"#,
+        Mark::Paste => r#"<path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2M15 5h2a2 2 0 0 1 2 2v3"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M11 14.5h10M18 11.5l3 3-3 3"/>"#,
+        Mark::Pin => r#"<path d="M12 17v5M9 4v6.5L6 14v3h12v-3l-3-3.5V4M7.5 3.5h9"/>"#,
+        Mark::Power => r#"<path d="M12 3v9M6.5 6.5a8 8 0 1 0 11 0"/>"#,
+        Mark::Reload => r#"<path d="M20 11a8 8 0 0 0-14.3-4L3 9.5M3 4v5.500h5.500M4 13a8 8 0 0 0 14.3 4l2.700-2.500M21 20v-5.500h-5.500"/>"#,
+        Mark::Run => r#"<path d="M7 4l12 8-12 8z"/>"#,
+        Mark::Search => r#"<circle cx="11" cy="11" r="7.500"/><path d="M21 21l-4.600-4.600"/>"#,
+        Mark::Settings => r#"<path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/>"#,
+        Mark::Shield => r#"<path d="M12 3l7.500 2.500V12c0 4.500-3 7.500-7.500 9-4.500-1.500-7.500-4.500-7.500-9V5.500z"/>"#,
+        Mark::Trash => r#"<path d="M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14M10 11v6M14 11v6"/>"#,
+        Mark::Unpin => r#"<path d="M12 17v5M9 9v1.500L6 14v3h11M15 10V4M9.500 3.500h7M18 14l-1.500-1.700M3 3l18 18"/>"#,
+    }
+}
+
+/// The glow and halftone dots in the panel's bottom corners, `width` across,
+/// in the text colour: strongest in the corners, gone toward the middle, and
+/// thinner where rows put their icons and labels.
+pub fn ember_svg(width: f32) -> Arc<SvgData> {
+    use std::fmt::Write;
+    const STEP: usize = 6;
+    const REACH: (f32, f32) = (260., 140.);
+    const BAYER: [[f32; 4]; 4] =
+        [[0., 8., 2., 10.], [12., 4., 14., 6.], [3., 11., 1., 9.], [15., 7., 13., 5.]];
+    let height = EMBER_HEIGHT;
+    // Faint, middling and bright dots: one path each, not one node a dot.
+    let mut paths = [String::new(), String::new(), String::new()];
+    for (row, y) in (3..height as usize).step_by(STEP).enumerate() {
+        for (column, x) in (2..width as usize).step_by(STEP).enumerate() {
+            let (fx, fy) = (x as f32, y as f32);
+            let from_edge = fx.min(width - fx);
+            let strength = 1. - (from_edge / REACH.0).hypot((height - fy) / REACH.1);
+            if strength <= 0. || strength < BAYER[row % 4][column % 4] / 16. * 0.75 {
+                continue;
+            }
+            let content = (12. ..48.).contains(&fx) || (width - 88. ..width - 10.).contains(&fx);
+            if content && fy < height - 46. {
+                continue;
+            }
+            let path = if strength > 0.62 {
+                2
+            } else if strength > 0.32 {
+                1
+            } else {
+                0
+            };
+            let _ = write!(paths[path], "M{x} {y}h2v2h-2z");
+        }
+    }
+    let [faint, middling, bright] = paths;
+    let source = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}"><defs><radialGradient id="g"><stop offset="0" stop-color="#fff" stop-opacity=".24"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient></defs><g fill="url(#g)"><ellipse cx="0" cy="{height}" rx="300" ry="{height}"/><ellipse cx="{width}" cy="{height}" rx="300" ry="{height}"/></g><g fill="#fff"><path d="{faint}" opacity=".1"/><path d="{middling}" opacity=".18"/><path d="{bright}" opacity=".32"/></g></svg>"##
+    );
+    Arc::new(SvgData::new(source.into_bytes()).expect("built-in backdrop").current_color())
+}
+
+pub const EMBER_HEIGHT: f32 = 170.;

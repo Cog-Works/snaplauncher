@@ -2820,6 +2820,7 @@ version = "0.1.0"
 dependencies = [
  "snap-core",
  "windows",
+ "windows-numerics",
 ]
 
 [[package]]
