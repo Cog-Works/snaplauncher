@@ -17,10 +17,10 @@ use windows::Win32::System::WinRT::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SET_WINDOW_POS_FLAGS,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, WINDOWPOS, WM_WINDOWPOSCHANGED,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, GetWindowRect, IsWindowVisible,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, IsWindowVisible, RegisterClassW,
+    SET_WINDOW_POS_FLAGS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, WINDOWPOS,
+    WM_WINDOWPOSCHANGED, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, Interface, PCWSTR, w};
 use windows_numerics::{Vector2, Vector3};
@@ -31,9 +31,13 @@ const SUBCLASS_ID: usize = 2;
 /// A pane, in physical pixels from the launcher's top left corner.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pane {
+    /// Left edge relative to the launcher.
     pub x: f32,
+    /// Top edge relative to the launcher.
     pub y: f32,
+    /// Horizontal extent in pixels.
     pub width: f32,
+    /// Vertical extent in pixels.
     pub height: f32,
 }
 
@@ -85,8 +89,17 @@ impl Backdrop {
         let brush = compositor.CreateHostBackdropBrush()?;
         // SAFETY: this thread owns the launcher; the procedure is 'static and
         // the window it is handed outlives it (`Drop` removes it first).
-        unsafe { SetWindowSubclass(launcher, Some(follow), SUBCLASS_ID, window.0.0 as usize) }.ok()?;
-        Ok(Self { launcher, window, compositor, brush, root, _target: target, _queue: queue })
+        unsafe { SetWindowSubclass(launcher, Some(follow), SUBCLASS_ID, window.0.0 as usize) }
+            .ok()?;
+        Ok(Self {
+            launcher,
+            window,
+            compositor,
+            brush,
+            root,
+            _target: target,
+            _queue: queue,
+        })
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -102,12 +115,22 @@ impl Backdrop {
         let children = self.root.Children()?;
         children.RemoveAll()?;
         for pane in panes {
-            let size = Vector2 { X: pane.width, Y: pane.height };
+            let size = Vector2 {
+                X: pane.width,
+                Y: pane.height,
+            };
             let outline = self.compositor.CreateRoundedRectangleGeometry()?;
             outline.SetSize(size)?;
-            outline.SetCornerRadius(Vector2 { X: radius, Y: radius })?;
+            outline.SetCornerRadius(Vector2 {
+                X: radius,
+                Y: radius,
+            })?;
             let visual = self.compositor.CreateSpriteVisual()?;
-            visual.SetOffset(Vector3 { X: pane.x, Y: pane.y, Z: 0. })?;
+            visual.SetOffset(Vector3 {
+                X: pane.x,
+                Y: pane.y,
+                Z: 0.,
+            })?;
             visual.SetSize(size)?;
             visual.SetBrush(&self.brush)?;
             visual.SetClip(&self.compositor.CreateGeometricClipWithGeometry(&outline)?)?;

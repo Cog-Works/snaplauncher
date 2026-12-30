@@ -5,39 +5,39 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use std::io;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{mpsc, Mutex};
+use std::sync::{Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS, ERROR_CLASS_ALREADY_EXISTS,
-    ERROR_SUCCESS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CLASS_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError,
+    HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SetLastError, WPARAM,
 };
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
-use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, MOD_WIN,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
+    UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::{
-    ExtractIconExW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NOTIFYICONDATAW, NOTIFY_ICON_DATA_FLAGS,
+    ExtractIconExW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFY_ICON_DATA_FLAGS,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, EndMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetMessageW, GetWindowTextLengthW, GetWindowThreadProcessId, LoadIconW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu,
-    TranslateMessage, UnregisterClassW, CHILDID_SELF,
-    EVENT_SYSTEM_FOREGROUND, HICON, IDI_APPLICATION, MF_STRING, MSG, OBJID_WINDOW,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_DESTROY,
-    WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WINEVENT_OUTOFCONTEXT, WNDCLASSEXW,
+    AllowSetForegroundWindow, AppendMenuW, CHILDID_SELF, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
+    EVENT_SYSTEM_FOREGROUND, EndMenu, FindWindowW, GetCursorPos, GetMessageW, GetWindowTextLengthW,
+    GetWindowThreadProcessId, HICON, IDI_APPLICATION, LoadIconW, MF_STRING, MSG, OBJID_WINDOW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, UnregisterClassW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WM_CLIPBOARDUPDATE, WM_DESTROY,
+    WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
 };
+use windows::core::{PCWSTR, w};
 
 const CLASS_NAME_W: PCWSTR = w!("SnapLauncherHost");
 const MUTEX_NAME: PCWSTR = w!("Local\\SnapLauncherHostMutex");
@@ -57,6 +57,7 @@ const TRAY_OPEN_ID: u32 = 1;
 const TRAY_SETTINGS_ID: u32 = 2;
 const TRAY_QUIT_ID: u32 = 3;
 
+/// Notifications delivered from the Windows message loop to the launcher.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostEvent {
     /// The hotkey, or a second launch of the app.
@@ -67,7 +68,9 @@ pub enum HostEvent {
     ClipboardText(String),
     /// A window of another process came to the front.
     ForegroundChanged(isize),
+    /// The user chose Settings from the tray menu.
     TraySettings,
+    /// The user chose Quit from the tray menu.
     TrayQuit,
 }
 
@@ -133,21 +136,21 @@ fn notify_existing_instance() {
     }
     for _ in 0..50 {
         // SAFETY: FindWindowW searches for the host window by class name.
-        if let Ok(hwnd) = unsafe { FindWindowW(CLASS_NAME_W, None) } {
-            if !hwnd.0.is_null() {
-                let mut pid = 0u32;
-                // SAFETY: hwnd is a live window; pid is a valid out-pointer.
-                unsafe {
-                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                }
-                if pid != 0 {
-                    // SAFETY: this grants the first instance foreground permission.
-                    let _ = unsafe { AllowSetForegroundWindow(pid) };
-                }
-                // SAFETY: posting the registered message tells the first instance to toggle.
-                if unsafe { PostMessageW(Some(hwnd), toggle, WPARAM(0), LPARAM(0)) }.is_ok() {
-                    return;
-                }
+        if let Ok(hwnd) = unsafe { FindWindowW(CLASS_NAME_W, None) }
+            && !hwnd.0.is_null()
+        {
+            let mut pid = 0u32;
+            // SAFETY: hwnd is a live window; pid is a valid out-pointer.
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            }
+            if pid != 0 {
+                // SAFETY: this grants the first instance foreground permission.
+                let _ = unsafe { AllowSetForegroundWindow(pid) };
+            }
+            // SAFETY: posting the registered message tells the first instance to toggle.
+            if unsafe { PostMessageW(Some(hwnd), toggle, WPARAM(0), LPARAM(0)) }.is_ok() {
+                return;
             }
         }
         thread::sleep(Duration::from_millis(10));
@@ -155,17 +158,18 @@ fn notify_existing_instance() {
 }
 
 fn tray_data(hwnd: HWND, icon: isize) -> NOTIFYICONDATAW {
-    let mut data = NOTIFYICONDATAW::default();
-    data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-    data.hWnd = hwnd;
-    data.uID = TRAY_ID;
-    data.uCallbackMessage = WM_TRAY;
-    data.hIcon = HICON(icon as *mut c_void);
     let flags = NIF_MESSAGE.0 | NIF_TIP.0 | if icon != 0 { NIF_ICON.0 } else { 0 };
-    data.uFlags = NOTIFY_ICON_DATA_FLAGS(flags);
-    let mut units = "SnapLauncher".encode_utf16();
-    for slot in &mut data.szTip {
-        *slot = units.next().unwrap_or(0);
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ID,
+        uCallbackMessage: WM_TRAY,
+        hIcon: HICON(icon as *mut c_void),
+        uFlags: NOTIFY_ICON_DATA_FLAGS(flags),
+        ..Default::default()
+    };
+    for (slot, unit) in data.szTip.iter_mut().zip("SnapLauncher".encode_utf16()) {
+        *slot = unit;
     }
     data
 }
@@ -496,7 +500,10 @@ fn setup_session(send: impl Fn(HostEvent) + Send + 'static) -> io::Result<HostSe
     TASKBAR_CREATED_MESSAGE.store(taskbar_message, Ordering::SeqCst);
     {
         let mut runtime = lock_runtime();
-        *runtime = Some(RuntimeState { send: Box::new(send), icon: icon.0 as isize });
+        *runtime = Some(RuntimeState {
+            send: Box::new(send),
+            icon: icon.0 as isize,
+        });
     }
     let data = tray_data(hwnd, icon.0 as isize);
     // The tray is best effort here: Explorer may not be ready yet and TaskbarCreated retries it.
@@ -538,17 +545,14 @@ enum Command {
     },
 }
 
-fn register_hotkey(
-    hwnd: HWND,
-    hotkey: &str,
-    current: &mut Option<HotkeyReg>,
-) -> io::Result<()> {
+fn register_hotkey(hwnd: HWND, hotkey: &str, current: &mut Option<HotkeyReg>) -> io::Result<()> {
     let (modifiers, vk) = parse_hotkey(hotkey)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid hotkey"))?;
-    if let Some(old) = current.as_ref() {
-        if old.modifiers == modifiers && old.vk == vk {
-            return Ok(());
-        }
+    if current
+        .as_ref()
+        .is_some_and(|old| old.modifiers == modifiers && old.vk == vk)
+    {
+        return Ok(());
     }
     let new_id = match current.as_ref() {
         Some(old) if old.id == HOTKEY_ID_A => HOTKEY_ID_B,
@@ -559,17 +563,20 @@ fn register_hotkey(
     unsafe {
         RegisterHotKey(Some(hwnd), new_id, with_norepeat, vk)?;
     }
-    let old_id = current.as_ref().map(|old| old.id);
-    if let Some(old_id) = old_id {
-        // SAFETY: old_id was registered on this thread for hwnd.
-        if let Err(error) = unsafe { UnregisterHotKey(Some(hwnd), old_id) } {
-            // SAFETY: undoing the new registration preserves the old hotkey.
-            let _ = unsafe { UnregisterHotKey(Some(hwnd), new_id) };
-            return Err(error.into());
-        }
+    if let Some(old) = current.as_ref()
+        // SAFETY: old.id was registered on this thread for hwnd.
+        && let Err(error) = unsafe { UnregisterHotKey(Some(hwnd), old.id) }
+    {
+        // SAFETY: undoing the new registration preserves the old hotkey.
+        let _ = unsafe { UnregisterHotKey(Some(hwnd), new_id) };
+        return Err(error.into());
     }
     HOTKEY_ID.store(new_id as u32, Ordering::SeqCst);
-    *current = Some(HotkeyReg { id: new_id, modifiers, vk });
+    *current = Some(HotkeyReg {
+        id: new_id,
+        modifiers,
+        vk,
+    });
     Ok(())
 }
 
@@ -669,10 +676,7 @@ impl Host {
             }
             Err(_) => {
                 let _ = join.join();
-                Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "host thread stopped before starting",
-                ))
+                Err(io::Error::other("host thread stopped before starting"))
             }
         }
     }
@@ -680,7 +684,10 @@ impl Host {
     /// Replaces the global hotkey. Err, keeping the old one, when `hotkey`
     /// doesn't parse or another app holds it (`is_taken`).
     pub fn set_hotkey(&self, hotkey: &str) -> io::Result<()> {
-        self.request(|reply| Command::SetHotkey { hotkey: hotkey.to_owned(), reply })
+        self.request(|reply| Command::SetHotkey {
+            hotkey: hotkey.to_owned(),
+            reply,
+        })
     }
 
     /// Lets go of the hotkey until the next `set_hotkey`, so that pressing it
@@ -741,10 +748,7 @@ fn parse_hotkey(input: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
         Some(body) => (body, true),
         None => (trimmed, false),
     };
-    let mut tokens: Vec<&str> = body.split('+').collect();
-    if trailing_plus {
-        tokens.push("+");
-    }
+    let tokens = body.split('+').chain(trailing_plus.then_some("+"));
     let mut modifiers = HOT_KEY_MODIFIERS(0);
     let mut key: Option<(u32, bool)> = None;
     for raw in tokens {
@@ -762,7 +766,7 @@ fn parse_hotkey(input: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
                 if key.is_some() {
                     return None;
                 }
-                key = Some(parse_key(&upper, token)?);
+                key = Some(parse_key(&upper)?);
             }
         }
     }
@@ -773,12 +777,14 @@ fn parse_hotkey(input: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
     Some((modifiers, vk))
 }
 
-fn parse_key(upper: &str, original: &str) -> Option<(u32, bool)> {
-    let mut chars = upper.chars();
-    if let (Some(ch), None) = (chars.next(), chars.next()) {
-        if ch.is_ascii_uppercase() || ch.is_ascii_digit() {
-            return Some((ch as u32, false));
-        }
+fn parse_key(upper: &str) -> Option<(u32, bool)> {
+    if let [key] = upper.as_bytes() {
+        let vk = if key.is_ascii_alphanumeric() {
+            u32::from(*key)
+        } else {
+            punctuation_key(char::from(*key))?
+        };
+        return Some((vk, false));
     }
     match upper {
         "SPACE" => return Some((0x20, false)),
@@ -808,21 +814,14 @@ fn parse_key(upper: &str, original: &str) -> Option<(u32, bool)> {
         "BACKTICK" | "GRAVE" => return Some((0xC0, false)),
         _ => {}
     }
-    if let Some(rest) = upper.strip_prefix('F') {
-        if !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()) {
-            let number: u32 = rest.parse().ok()?;
-            if (1..=24).contains(&number) {
-                return Some((0x70 + number - 1, true));
-            }
-            return None;
-        }
+    let rest = upper.strip_prefix('F')?;
+    if !rest.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
     }
-    if original.chars().count() == 1 {
-        if let Some(vk) = punctuation_key(upper.chars().next()?) {
-            return Some((vk, false));
-        }
-    }
-    None
+    let number: u32 = rest.parse().ok()?;
+    (1..=24)
+        .contains(&number)
+        .then(|| (0x70 + number - 1, true))
 }
 
 fn punctuation_key(ch: char) -> Option<u32> {
@@ -890,7 +889,11 @@ mod tests {
             ("F1", 0, 0x70),
             ("f5", 0, 0x74),
             ("Ctrl+F24", MOD_CONTROL.0, 0x87),
-            ("Ctrl+Shift+Alt+Win+9", MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_ALT.0 | MOD_WIN.0, 0x39),
+            (
+                "Ctrl+Shift+Alt+Win+9",
+                MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_ALT.0 | MOD_WIN.0,
+                0x39,
+            ),
             ("cOnTrOl+super+ArRoWlEfT", MOD_CONTROL.0 | MOD_WIN.0, 0x25),
         ];
         for &(text, modifiers, vk) in cases {
@@ -950,7 +953,8 @@ mod tests {
 
         assert!(host.set_hotkey("DefinitelyNotAHotkey").is_err());
         host.set_hotkey("Ctrl+Alt+Shift+F12").expect("valid hotkey");
-        host.set_hotkey("Ctrl+Alt+Shift+F11").expect("replacement hotkey");
+        host.set_hotkey("Ctrl+Alt+Shift+F11")
+            .expect("replacement hotkey");
         assert!(host.set_hotkey("Ctrl+NotAKey").is_err());
         drop(host);
     }

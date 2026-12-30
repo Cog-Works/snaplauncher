@@ -1,37 +1,81 @@
 //! What every slice shares: rows, their actions, and what an action does.
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 /// One row of results. `actions[0]` runs on Enter; the rest are in the Ctrl+K panel.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     /// Stable across restarts: frecency is keyed by it ("app:…", "cmd:…", "file:…").
     pub id: String,
+    /// Primary result label.
     pub title: String,
+    /// Context for the selected result, such as its path.
     pub subtitle: String,
     /// Right-aligned label: "Application", "Command", "Quicklink"…
     pub kind: &'static str,
+    /// Leading image or built-in symbol.
     pub icon: Icon,
     /// Extra text matched below the title's rank.
     pub keywords: Vec<String>,
+    /// Menu order, with the primary action first.
     pub actions: Vec<Action>,
 }
 
+/// Source for the image displayed beside a result.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     /// The shell's icon for a path or a `shell:AppsFolder\…` name.
     Shell(String),
+    /// Symbol rendered without a Windows shell lookup.
     Glyph(Glyph),
 }
 
+/// Built-in symbols for results and commands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Glyph {
-    Calculator, Clipboard, Command, File, Folder, Globe, Image, Link, Lock,
-    Power, Quit, Search, Settings, Snippet, Terminal, Trash, Volume, Window,
+    /// Inline calculation.
+    Calculator,
+    /// Clipboard history.
+    Clipboard,
+    /// Generic command.
+    Command,
+    /// File without a shell icon.
+    File,
+    /// Directory or reveal action.
+    Folder,
+    /// Web search or URL.
+    Globe,
+    /// Image file.
+    Image,
+    /// Local quicklink.
+    Link,
+    /// Lock the session.
+    Lock,
+    /// Power or session command.
+    Power,
+    /// Exit the launcher.
+    Quit,
+    /// Search field or command.
+    Search,
+    /// Preferences.
+    Settings,
+    /// Saved text template.
+    Snippet,
+    /// Script command.
+    Terminal,
+    /// Recycle Bin or deletion.
+    Trash,
+    /// Audio control.
+    Volume,
+    /// Window switching or placement.
+    Window,
 }
 
+/// A named operation offered by a result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Action {
+    /// Searchable label in the actions menu.
     pub title: String,
+    /// Operation to dispatch when chosen.
     pub effect: Effect,
 }
 
@@ -40,63 +84,131 @@ pub struct Action {
 pub enum Effect {
     /// Path, `shell:AppsFolder\…`, with the shell's default verb.
     Open(String),
+    /// Request elevation for an executable or shortcut.
     OpenAsAdmin(String),
+    /// Select the path in Explorer.
     Reveal(PathBuf),
+    /// Open a URL with its registered handler.
     OpenUrl(String),
-    Copy(String),
+    /// Replace the clipboard with plain text.
+    Copy(Arc<str>),
     /// Copy, hide, then Ctrl+V into the window that was in front.
-    Paste(String),
+    Paste(Arc<str>),
+    /// Launch a discovered script without waiting for completion.
     RunScript(PathBuf),
+    /// Invoke a Windows command.
     System(SystemCommand),
+    /// Bring the given native window to the foreground.
     FocusWindow(isize),
+    /// Ask the given native window to close.
     CloseWindow(isize),
     /// Places the window that was in front before the launcher.
     Place(Placement),
     /// Goes to another view, keeping the launcher open.
     Push(View),
+    /// Remove a history entry by ID, even if pinned.
     DeleteClip(u64),
+    /// Toggle a history entry's protection from automatic removal.
     TogglePinClip(u64),
+    /// Remove only unpinned entries.
     ClearClips,
+    /// Show the launcher's settings window.
     OpenSettings,
     /// Opens config.json in the default editor.
     EditConfig,
+    /// Reload configuration, scripts and search sources.
     Reload,
+    /// Stop the background host and exit.
     Quit,
 }
 
+/// Scope in which the engine interprets a query.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum View {
+    /// Combined launcher search.
     #[default]
     Root,
+    /// Saved clipboard text, pinned entries first.
     Clipboard,
+    /// Indexed files and folders.
     Files,
+    /// Open application windows.
     Windows,
+    /// Configured text templates.
     Snippets,
 }
 
+/// System operations supported by the launcher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemCommand {
-    Lock, Sleep, Restart, ShutDown, SignOut, EmptyRecycleBin,
-    VolumeUp, VolumeDown, ToggleMute,
+    /// Lock the workstation.
+    Lock,
+    /// Suspend the computer.
+    Sleep,
+    /// Restart Windows.
+    Restart,
+    /// Power off the computer.
+    ShutDown,
+    /// End the current user session.
+    SignOut,
+    /// Ask Windows to empty the Recycle Bin.
+    EmptyRecycleBin,
+    /// Increase output volume.
+    VolumeUp,
+    /// Decrease output volume.
+    VolumeDown,
+    /// Toggle audio output mute.
+    ToggleMute,
 }
 
+/// Window layout relative to the display's usable work area.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
-    LeftHalf, RightHalf, TopHalf, BottomHalf,
-    TopLeft, TopRight, BottomLeft, BottomRight,
-    LeftThird, CenterThird, RightThird,
-    Maximize, Center, Restore, NextDisplay,
+    /// Left half, full height.
+    LeftHalf,
+    /// Right half, full height.
+    RightHalf,
+    /// Upper half, full width.
+    TopHalf,
+    /// Lower half, full width.
+    BottomHalf,
+    /// Upper left quarter.
+    TopLeft,
+    /// Upper right quarter.
+    TopRight,
+    /// Lower left quarter.
+    BottomLeft,
+    /// Lower right quarter.
+    BottomRight,
+    /// Left column of three.
+    LeftThird,
+    /// Middle column of three.
+    CenterThird,
+    /// Right column of three.
+    RightThird,
+    /// Use the native maximized state.
+    Maximize,
+    /// Center on the current display.
+    Center,
+    /// Return to the native restored state.
+    Restore,
+    /// Move to the next monitor.
+    NextDisplay,
 }
 
+/// A named group of ordered search results.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Section {
+    /// Heading shown above this group.
     pub title: String,
+    /// Results in display order.
     pub items: Vec<Item>,
 }
 
 /// An installed app, as the platform crate finds it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct App {
+    /// Searchable display name.
     pub name: String,
     /// Passed to `Effect::Open` and `Icon::Shell` as it is.
     pub target: String,
@@ -107,7 +219,10 @@ pub struct App {
 /// A top-level window, front to back.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpenWindow {
+    /// Native handle, valid only while the window exists.
     pub hwnd: isize,
+    /// Current caption, or empty if unavailable.
     pub title: String,
+    /// Owning executable, also used to match queries.
     pub exe: PathBuf,
 }

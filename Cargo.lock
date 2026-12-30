@@ -4311,7 +4311,6 @@ dependencies = [
  "objc2-io-surface",
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
- "png 0.18.1",
  "pollster",
  "rustc-hash 2.1.5",
  "tiny-skia 0.12.0",

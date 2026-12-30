@@ -7,27 +7,26 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use windows::core::{GUID, HRESULT, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
     WIN32_ERROR,
 };
 use windows::Win32::System::Com::{
-    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
-    COINIT_DISABLE_OLE1DDE,
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+    RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    ILCreateFromPathW, ILFree, SHGetKnownFolderPath, SHOpenFolderAndSelectItems, ShellExecuteExW,
-    FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW,
+    FOLDERID_RoamingAppData, ILCreateFromPathW, ILFree, KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI,
+    SHELLEXECUTEINFOW, SHGetKnownFolderPath, SHOpenFolderAndSelectItems, ShellExecuteExW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, SW_SHOWNORMAL};
+use windows::core::{GUID, HRESULT, HSTRING, PCWSTR, PWSTR};
 
 /// ShellExecuteEx with the default verb: paths, URLs, `shell:` names.
 pub fn open(target: &str) -> io::Result<()> {
@@ -111,8 +110,8 @@ fn batch_command_line(path: &Path) -> OsString {
 fn shell_execute(verb: Option<&str>, target: &str, params: Option<&str>) -> io::Result<()> {
     let _com = ComGuard::init().map_err(hresult_to_io)?;
     let file = HSTRING::from(target);
-    let verb_wide = verb.map(|word| HSTRING::from(word));
-    let params_wide = params.map(|words| HSTRING::from(words));
+    let verb_wide = verb.map(HSTRING::from);
+    let params_wide = params.map(HSTRING::from);
     let lp_verb = match &verb_wide {
         Some(wide) => PCWSTR::from_raw(wide.as_ptr()),
         None => PCWSTR::null(),
@@ -173,7 +172,10 @@ pub fn data_dir() -> PathBuf {
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .or_else(|| known_folder(&FOLDERID_RoamingAppData));
-    base.map_or_else(|| PathBuf::from("SnapLauncher"), |base| base.join("SnapLauncher"))
+    base.map_or_else(
+        || PathBuf::from("SnapLauncher"),
+        |base| base.join("SnapLauncher"),
+    )
 }
 
 fn known_folder(id: &GUID) -> Option<PathBuf> {
@@ -233,9 +235,8 @@ pub fn set_launch_at_login(on: bool) -> io::Result<()> {
     } else {
         let mut key = HKEY::default();
         // SAFETY: run_key is valid; key receives the opened handle on success.
-        let status = unsafe {
-            RegOpenKeyExW(HKEY_CURRENT_USER, &run_key, None, KEY_SET_VALUE, &mut key)
-        };
+        let status =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &run_key, None, KEY_SET_VALUE, &mut key) };
         if status == ERROR_FILE_NOT_FOUND {
             return Ok(());
         }
@@ -253,6 +254,7 @@ pub fn set_launch_at_login(on: bool) -> io::Result<()> {
     }
 }
 
+/// Read the local calendar and clock for snippet expansion.
 pub fn local_time() -> LocalTime {
     // SAFETY: GetLocalTime takes no arguments and returns a SYSTEMTIME value.
     let time = unsafe { GetLocalTime() };

@@ -36,7 +36,15 @@ pub fn draw_where_shown() -> io::Result<()> {
     let program = HSTRING::from(std::env::current_exe()?.as_os_str());
     // SAFETY: only asks whether the value is there.
     let chosen = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, PREFERENCES, &program, RRF_RT_REG_SZ, None, None, None)
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PREFERENCES,
+            &program,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            None,
+        )
     };
     if chosen == ERROR_SUCCESS {
         return Ok(());

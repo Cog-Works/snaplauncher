@@ -5,22 +5,22 @@ use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::core::w;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
-    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL,
-    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_V,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow};
+use windows::core::w;
 
 const OPEN_RETRIES: usize = 50;
 const OPEN_RETRY_DELAY: Duration = Duration::from_millis(5);
@@ -135,42 +135,39 @@ fn read_unicode_text() -> Option<String> {
 pub(crate) fn clipboard_text_for_history() -> Option<String> {
     let _guard = open_clipboard().ok()?;
     // SAFETY: RegisterClipboardFormatW only registers/returns a format id.
-    let exclude = unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
-    if exclude != 0 {
-        // SAFETY: clipboard is open on this thread.
-        if unsafe { IsClipboardFormatAvailable(exclude) }.is_ok() {
-            return None;
-        }
+    let exclude =
+        unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
+    // SAFETY: clipboard is open on this thread.
+    if exclude != 0 && unsafe { IsClipboardFormatAvailable(exclude) }.is_ok() {
+        return None;
     }
     // SAFETY: RegisterClipboardFormatW only registers/returns a format id.
     let include = unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) };
-    if include != 0 {
-        // SAFETY: clipboard is open on this thread.
-        if unsafe { IsClipboardFormatAvailable(include) }.is_ok() {
-            // SAFETY: the format exists and the clipboard is open on this thread.
-            let data = unsafe { GetClipboardData(include) }.ok()?;
-            let global = HGLOBAL(data.0);
-            // SAFETY: GlobalSize reports the byte length of the locked clipboard block.
-            let bytes = unsafe { GlobalSize(global) };
-            if bytes < size_of::<u32>() {
-                return None;
-            }
-            // SAFETY: global is a valid clipboard HGLOBAL owned by the clipboard for this call.
-            let ptr = unsafe { GlobalLock(global) } as *const u32;
-            if ptr.is_null() {
-                return None;
-            }
-            // SAFETY: the format carries a DWORD; unaligned read avoids alignment assumptions.
-            let value = unsafe { ptr::read_unaligned(ptr) };
-            unlock_global(global);
-            if value == 0 {
-                return None;
-            }
+    // SAFETY: clipboard is open on this thread.
+    if include != 0 && unsafe { IsClipboardFormatAvailable(include) }.is_ok() {
+        // SAFETY: the format exists and the clipboard is open on this thread.
+        let data = unsafe { GetClipboardData(include) }.ok()?;
+        let global = HGLOBAL(data.0);
+        // SAFETY: the clipboard owns this HGLOBAL until we close it.
+        if unsafe { GlobalSize(global) } < size_of::<u32>() {
+            return None;
+        }
+        // SAFETY: global is a valid clipboard HGLOBAL.
+        let ptr = unsafe { GlobalLock(global) } as *const u32;
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: checked the block size and lock; no alignment assumption.
+        let value = unsafe { ptr::read_unaligned(ptr) };
+        unlock_global(global);
+        if value == 0 {
+            return None;
         }
     }
     read_unicode_text()
 }
 
+/// Replace the clipboard with Unicode text, normalizing newlines for Windows.
 pub fn set_clipboard_text(text: &str) -> io::Result<()> {
     let normalized = crlf(text);
     let mut wide: Vec<u16> = normalized.encode_utf16().collect();
@@ -205,6 +202,7 @@ pub fn set_clipboard_text(text: &str) -> io::Result<()> {
     }
 }
 
+/// Read Unicode text for an explicit paste, not for history capture.
 pub fn clipboard_text() -> Option<String> {
     let _guard = open_clipboard().ok()?;
     read_unicode_text()
@@ -280,7 +278,10 @@ pub fn paste_into(hwnd: isize) -> io::Result<()> {
     let target = HWND(hwnd as *mut c_void);
     // SAFETY: IsWindow validates the caller-provided handle.
     if !unsafe { IsWindow(Some(target)) }.as_bool() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "window does not exist"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "window does not exist",
+        ));
     }
     // Activation is asynchronous: an error now may still come good below.
     let focused = crate::window::focus(hwnd);
@@ -300,7 +301,10 @@ pub fn paste_into(hwnd: isize) -> io::Result<()> {
     }
     if !front {
         focused?;
-        return Err(io::Error::new(io::ErrorKind::TimedOut, "window did not come to the front"));
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "window did not come to the front",
+        ));
     }
     release_modifiers()?;
     send_ctrl_v()

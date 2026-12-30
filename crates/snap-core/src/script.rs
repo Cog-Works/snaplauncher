@@ -6,11 +6,14 @@ use std::path::{Path, PathBuf};
 
 const HEADER_BYTES: u64 = 4096;
 
+/// A runnable command discovered in the scripts directory.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Script {
+    /// Script or executable to launch.
     pub path: PathBuf,
     /// `title`, else the file's stem.
     pub title: String,
+    /// Optional header description, empty when omitted.
     pub description: String,
 }
 /// .ps1 .bat .cmd .py .js .exe directly in `dir`, sorted by title. A missing
@@ -44,7 +47,11 @@ pub fn discover(dir: &Path) -> Vec<Script> {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         if ext == "exe" {
-            scripts.push(Script { path, title: stem, description: String::new() });
+            scripts.push(Script {
+                path,
+                title: stem,
+                description: String::new(),
+            });
             continue;
         }
         let mut bytes = Vec::with_capacity(HEADER_BYTES as usize);
@@ -63,22 +70,36 @@ pub fn discover(dir: &Path) -> Vec<Script> {
         });
     }
     scripts.sort_by_cached_key(|script| {
-        (script.title.to_lowercase(), script.title.clone(), script.path.clone())
+        (
+            script.title.to_lowercase(),
+            script.title.clone(),
+            script.path.clone(),
+        )
     });
     scripts
 }
 
 fn decode_text(bytes: &[u8]) -> String {
-    if bytes.starts_with(&[0xff, 0xfe]) {
-        let units = bytes[2..].chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
-        return char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect();
-    }
-    if bytes.starts_with(&[0xfe, 0xff]) {
-        let units = bytes[2..].chunks_exact(2).map(|pair| u16::from_be_bytes([pair[0], pair[1]]));
-        return char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect();
-    }
-    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-    String::from_utf8_lossy(bytes).into_owned()
+    let (data, little_endian) = match bytes {
+        [0xff, 0xfe, data @ ..] => (data, true),
+        [0xfe, 0xff, data @ ..] => (data, false),
+        _ => {
+            let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+    };
+    // A bounded header read may end halfway through a UTF-16 unit.
+    let (pairs, _) = data.as_chunks::<2>();
+    let units = pairs.iter().map(|&pair| {
+        if little_endian {
+            u16::from_le_bytes(pair)
+        } else {
+            u16::from_be_bytes(pair)
+        }
+    });
+    char::decode_utf16(units)
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
 }
 
 fn parse_header(text: &str) -> (Option<String>, Option<String>) {
@@ -124,13 +145,11 @@ fn comment_body(line: &str) -> Option<&str> {
     if let Some(rest) = trimmed.strip_prefix("::") {
         return Some(rest.trim());
     }
-    if let Some(prefix) = trimmed.get(..3) {
-        if prefix.eq_ignore_ascii_case("rem") {
-            let rest = &trimmed[3..];
-            if rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace) {
-                return Some(rest.trim());
-            }
-        }
+    if let Some((prefix, rest)) = trimmed.split_at_checked(3)
+        && prefix.eq_ignore_ascii_case("rem")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        return Some(rest.trim());
     }
     None
 }
@@ -145,7 +164,11 @@ fn metadata_value<'a>(line: &'a str, keys: &[&str]) -> Option<&'a str> {
             continue;
         }
         let rest = &line[key.len()..];
-        if rest.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-') {
+        if rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-')
+        {
             continue;
         }
         let rest = rest.strip_prefix(':').unwrap_or(rest).trim();
@@ -194,13 +217,20 @@ mod tests {
         .unwrap();
         fs::write(dir.join("e.exe"), [0xff, 0x00, 0xfe, 0x01]).unwrap();
         fs::write(dir.join("noheader.bat"), "echo hi\n").unwrap();
-        fs::write(dir.join("single.js"), "/* @raycast.title Single */\n// @raycast.description Single Desc\n").unwrap();
+        fs::write(
+            dir.join("single.js"),
+            "/* @raycast.title Single */\n// @raycast.description Single Desc\n",
+        )
+        .unwrap();
         fs::write(dir.join("ignored.txt"), "# @raycast.title Ignored\n").unwrap();
         fs::write(dir.join("sub/inside.py"), "# @raycast.title Inside\n").unwrap();
 
         let scripts = discover(&dir);
         let titles: Vec<&str> = scripts.iter().map(|script| script.title.as_str()).collect();
-        assert_eq!(titles, vec!["Alpha", "Beta", "Delta", "e", "Gamma", "noheader", "Single"]);
+        assert_eq!(
+            titles,
+            vec!["Alpha", "Beta", "Delta", "e", "Gamma", "noheader", "Single"]
+        );
         let by_title = |title: &str| scripts.iter().find(|script| script.title == title).unwrap();
         assert_eq!(by_title("Alpha").description, "First");
         assert_eq!(by_title("Beta").description, "Second");

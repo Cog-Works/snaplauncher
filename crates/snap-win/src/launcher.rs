@@ -16,9 +16,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetForegroundWindow, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
-    IsWindowVisible, STYLESTRUCT, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_STYLECHANGING, WM_WINDOWPOSCHANGED,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    IsWindowVisible, STYLESTRUCT, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_STYLECHANGING,
+    WM_WINDOWPOSCHANGED, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::BOOL;
 
@@ -54,7 +54,13 @@ impl Launcher {
         // SAFETY: this thread owns the window; the state outlives the
         // subclass, which `Drop` removes first.
         unsafe {
-            SetWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID, &raw const *state as usize).ok()?;
+            SetWindowSubclass(
+                hwnd,
+                Some(subclass),
+                SUBCLASS_ID,
+                &raw const *state as usize,
+            )
+            .ok()?;
             // winit writes its own extended style on every change, so the bits
             // are put right as each write happens: this one runs it once.
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
@@ -139,13 +145,26 @@ impl State {
             let mut now = RECT::default();
             // SAFETY: now is a valid out-pointer.
             let read = unsafe { GetWindowRect(self.hwnd, &mut now) };
-            let there = (now.left, now.top, now.right - now.left, now.bottom - now.top);
+            let there = (
+                now.left,
+                now.top,
+                now.right - now.left,
+                now.bottom - now.top,
+            );
             if read.is_err() || there == (x, y, width, height) {
                 return;
             }
             // SAFETY: this thread's own window.
             let _ = unsafe {
-                SetWindowPos(self.hwnd, None, x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER)
+                SetWindowPos(
+                    self.hwnd,
+                    None,
+                    x,
+                    y,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                )
             };
         }
     }

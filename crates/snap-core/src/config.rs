@@ -2,27 +2,39 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Persistent launcher settings, including user-defined search sources.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// "Alt+Space", "Ctrl+Shift+K", "Win+J"…
     pub hotkey: String,
+    /// Start the background host at sign-in.
     pub launch_at_login: bool,
+    /// Text history capture and retention.
     pub clipboard: ClipboardConfig,
     /// Folders file search covers; empty means the user's own folders.
     pub file_roots: Vec<PathBuf>,
+    /// Named destinations in root search.
     pub quicklinks: Vec<Quicklink>,
+    /// Templates in the snippets view.
     pub snippets: Vec<Snippet>,
     /// `{query}` is replaced by what was typed, percent-encoded.
     pub web_searches: Vec<Quicklink>,
+    /// Exact matches promoted above fuzzy results.
     pub aliases: Vec<Alias>,
+    /// Colours and window material.
     pub appearance: Appearance,
 }
+
+/// Visual preferences shared by the launcher and settings preview.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Appearance {
+    /// Whether to follow Windows or use a fixed palette.
     pub theme: ThemeChoice,
+    /// Selection and primary action colour.
     pub accent: Accent,
+    /// Preferred panel material, subject to Windows transparency settings.
     pub background: Background,
     /// How much the glass lets through, in percent, up to `MAX_TRANSPARENCY`.
     pub transparency: u8,
@@ -44,55 +56,86 @@ impl Default for Appearance {
         }
     }
 }
+
+/// How to select the light or dark palette.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeChoice {
     /// Windows' own light or dark.
     System,
+    /// Always use the light palette.
     Light,
+    /// Always use the dark palette.
     Dark,
 }
+
+/// Accent families with separate light and dark shades.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Accent {
+    /// Default warm orange.
     Orange,
+    /// Blue highlight.
     Blue,
+    /// Blue-green highlight.
     Teal,
+    /// Violet highlight.
     Violet,
+    /// Muted grey-blue highlight.
     Slate,
 }
+
+/// Preferred background for the main panel and action bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Background {
+    /// Blur the desktop when supported.
     Glass,
+    /// Use an opaque fill.
     Solid,
 }
+
+/// Clipboard history policy.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClipboardConfig {
+    /// Capture new clipboard text.
     pub enabled: bool,
+    /// Target history size; pinned entries survive even above this limit.
     pub max_items: usize,
 }
 impl Default for ClipboardConfig {
     fn default() -> Self {
-        Self { enabled: true, max_items: 200 }
+        Self {
+            enabled: true,
+            max_items: 200,
+        }
     }
 }
+
+/// A named destination or web search template.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Quicklink {
+    /// Searchable label and prefix for a parameterized destination.
     pub name: String,
     /// A URL or a path; `{query}` takes what follows the link's name.
     pub target: String,
 }
+
+/// A named text template.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Snippet {
+    /// Searchable label.
     pub name: String,
+    /// Raw text, expanded by [`expand_snippet`] on paste.
     pub text: String,
 }
 /// Typing exactly `alias` puts the item whose title is `title` first.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Alias {
+    /// Case-insensitive query shortcut.
     pub alias: String,
+    /// Display title of the target result.
     pub title: String,
 }
 impl Default for Config {
@@ -128,36 +171,32 @@ impl Default for Config {
 /// `{date}`, `{time}`, `{datetime}` and `{clipboard}` in a snippet;
 /// unknown placeholders stay as they are.
 pub fn expand_snippet(text: &str, clipboard: &str, now: LocalTime) -> String {
-    let date = format!("{:04}-{:02}-{:02}", now.year, now.month, now.day);
-    let time = format!("{:02}:{:02}", now.hour, now.minute);
+    use std::cell::LazyCell;
+
+    let date = LazyCell::new(|| format!("{:04}-{:02}-{:02}", now.year, now.month, now.day));
+    let time = LazyCell::new(|| format!("{:02}:{:02}", now.hour, now.minute));
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(pos) = rest.find('{') {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos..];
-        let replacement = if after.starts_with("{date}") {
-            Some((date.as_str(), 6))
-        } else if after.starts_with("{time}") {
-            Some((time.as_str(), 6))
-        } else if after.starts_with("{datetime}") {
-            // Recomputed only when used; keeps the common path allocation-free.
+    while let Some((before, after)) = rest.split_once('{') {
+        out.push_str(before);
+        rest = if let Some(tail) = after.strip_prefix("date}") {
+            out.push_str(&date);
+            tail
+        } else if let Some(tail) = after.strip_prefix("time}") {
+            out.push_str(&time);
+            tail
+        } else if let Some(tail) = after.strip_prefix("datetime}") {
             out.push_str(&date);
             out.push(' ');
             out.push_str(&time);
-            rest = &after[10..];
-            continue;
-        } else if after.starts_with("{clipboard}") {
-            Some((clipboard, 11))
-        } else {
-            None
-        };
-        if let Some((value, len)) = replacement {
-            out.push_str(value);
-            rest = &after[len..];
+            tail
+        } else if let Some(tail) = after.strip_prefix("clipboard}") {
+            out.push_str(clipboard);
+            tail
         } else {
             out.push('{');
-            rest = &after[1..];
-        }
+            after
+        };
     }
     out.push_str(rest);
     out
@@ -165,7 +204,16 @@ pub fn expand_snippet(text: &str, clipboard: &str, now: LocalTime) -> String {
 /// Local wall-clock time, from the platform crate.
 #[derive(Clone, Copy, Debug)]
 pub struct LocalTime {
-    pub year: u16, pub month: u8, pub day: u8, pub hour: u8, pub minute: u8,
+    /// Calendar year.
+    pub year: u16,
+    /// Month, starting at one.
+    pub month: u8,
+    /// Day of the month, starting at one.
+    pub day: u8,
+    /// Hour on the 24-hour clock.
+    pub hour: u8,
+    /// Minute within the hour.
+    pub minute: u8,
 }
 /// Percent-encodes for a URL's query (RFC 3986 unreserved kept, UTF-8 bytes).
 pub fn percent_encode(text: &str) -> String {
@@ -196,17 +244,25 @@ mod tests {
         assert!(defaults.file_roots.is_empty());
         assert!(defaults.quicklinks.is_empty());
         assert!(defaults.snippets.is_empty());
-        let names: Vec<&str> = defaults.web_searches.iter().map(|link| link.name.as_str()).collect();
+        let names: Vec<&str> = defaults
+            .web_searches
+            .iter()
+            .map(|link| link.name.as_str())
+            .collect();
         assert_eq!(names, vec!["Google", "DuckDuckGo", "GitHub"]);
-        assert!(defaults.web_searches.iter().all(|link| link.target.contains("{query}")));
+        assert!(
+            defaults
+                .web_searches
+                .iter()
+                .all(|link| link.target.contains("{query}"))
+        );
         assert!(defaults.aliases.is_empty());
 
         let parsed: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(parsed, defaults);
-        let partial: Config = serde_json::from_str(
-            r#"{"hotkey":"Ctrl+Shift+K","clipboard":{"max_items":7}}"#,
-        )
-        .unwrap();
+        let partial: Config =
+            serde_json::from_str(r#"{"hotkey":"Ctrl+Shift+K","clipboard":{"max_items":7}}"#)
+                .unwrap();
         assert_eq!(partial.hotkey, "Ctrl+Shift+K");
         assert!(partial.clipboard.enabled);
         assert_eq!(partial.clipboard.max_items, 7);
@@ -223,14 +279,23 @@ mod tests {
         assert_eq!(config.appearance.theme, ThemeChoice::Light);
         assert_eq!(config.appearance.accent, Accent::Teal);
         assert_eq!(config.appearance.background, Background::Solid);
-        assert_eq!(config.appearance.transparency, Appearance::default().transparency);
+        assert_eq!(
+            config.appearance.transparency,
+            Appearance::default().transparency
+        );
         let text = serde_json::to_string(&config).unwrap();
         assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), config);
     }
 
     #[test]
     fn snippets_expand_known_placeholders_only() {
-        let now = LocalTime { year: 2026, month: 12, day: 30, hour: 9, minute: 5 };
+        let now = LocalTime {
+            year: 2026,
+            month: 12,
+            day: 30,
+            hour: 9,
+            minute: 5,
+        };
         let expanded = expand_snippet(
             "D={date} T={time} DT={datetime} C={clipboard} U={unknown}",
             "copied",

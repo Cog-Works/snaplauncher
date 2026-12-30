@@ -2,6 +2,7 @@
 
 use std::f64::consts::{E, PI};
 
+/// A complete, finite calculation or unit conversion.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Answer {
     /// The expression as understood, for the row's subtitle.
@@ -14,7 +15,8 @@ pub struct Answer {
 
 /// None unless `input` is really a calculation: a lone number, a word or a
 /// half-typed expression is None, never an error.
-/// + - * / % ^ ( ) unary minus, "x"/"×"/"÷", "15% of 80", "200 + 10%",
+///
+/// Supports `+ - * / % ^ ( )`, unary minus, "x"/"×"/"÷", "15% of 80", "200 + 10%",
 /// sqrt/sin/cos/tan/ln/log/abs/round/floor/ceil, pi, e, 0x/0b literals;
 /// "10 km to mi" / "in" / "as" for length, mass, temperature, volume, speed,
 /// time and data (KB = 1000, KiB = 1024). Division by zero is None.
@@ -23,12 +25,12 @@ pub fn evaluate(input: &str) -> Option<Answer> {
     if text.is_empty() {
         return None;
     }
-    match conversion(text) {
-        Conversion::Value(value) => return finish(text, value),
+    let tokens = tokenize(text)?;
+    let value = match conversion(text, &tokens) {
+        Conversion::Value(value) => value,
         Conversion::Invalid => return None,
-        Conversion::NotConversion => {}
-    }
-    let value = arithmetic(text, true)?;
+        Conversion::NoUnits => arithmetic(&tokens, true)?,
+    };
     finish(text, value)
 }
 
@@ -65,7 +67,7 @@ impl Val {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 enum TokenKind<'a> {
     Number { value: f64, non_decimal: bool },
     Ident(&'a str),
@@ -108,18 +110,14 @@ fn tokenize(input: &str) -> Option<Vec<Token<'_>>> {
                 return None;
             }
             tokens.push(Token {
-                kind: TokenKind::Number {
-                    value,
-                    non_decimal,
-                },
+                kind: TokenKind::Number { value, non_decimal },
                 start,
                 end,
             });
             pos = end;
             continue;
         }
-        if ch.is_alphabetic()
-            || matches!(ch, '_' | '°' | 'µ' | 'μ' | 'π' | '℃' | '℉' | '²' | '³')
+        if ch.is_alphabetic() || matches!(ch, '_' | '°' | 'µ' | 'μ' | 'π' | '℃' | '℉' | '²' | '³')
         {
             if matches!(ch, 'x' | 'X') {
                 let next = input[start + 1..].chars().next();
@@ -266,13 +264,12 @@ fn number(input: &str, start: usize) -> Option<(f64, bool, usize)> {
     value.is_finite().then_some((value, false, i))
 }
 
-fn arithmetic(input: &str, require_meaningful: bool) -> Option<f64> {
-    let tokens = tokenize(input)?;
+fn arithmetic(tokens: &[Token<'_>], require_meaningful: bool) -> Option<f64> {
     if tokens.is_empty() {
         return None;
     }
     let mut parser = Parser {
-        tokens: &tokens,
+        tokens,
         pos: 0,
         meaningful: false,
     };
@@ -403,11 +400,8 @@ impl<'a, 't> Parser<'a, 't> {
         if depth > MAX_DEPTH {
             return None;
         }
-        match self.peek()?.clone() {
-            TokenKind::Number {
-                value,
-                non_decimal,
-            } => {
+        match *self.peek()? {
+            TokenKind::Number { value, non_decimal } => {
                 self.pos += 1;
                 if non_decimal {
                     self.meaningful = true;
@@ -603,11 +597,7 @@ fn trim_fraction_zeros(raw: &str) -> &str {
         return raw;
     }
     let trimmed = raw.trim_end_matches('0');
-    if trimmed.ends_with('.') {
-        &trimmed[..trimmed.len() - 1]
-    } else {
-        trimmed
-    }
+    trimmed.strip_suffix('.').unwrap_or(trimmed)
 }
 
 fn trim_scientific(raw: &str) -> String {
@@ -638,17 +628,14 @@ fn group_digits(digits: &str) -> String {
 }
 
 enum Conversion {
-    NotConversion,
+    NoUnits,
     Invalid,
     Value(f64),
 }
 
-fn conversion(input: &str) -> Conversion {
-    let Some(tokens) = tokenize(input) else {
-        return Conversion::NotConversion;
-    };
-    for idx in (0..tokens.len()).rev() {
-        let TokenKind::Ident(word) = &tokens[idx].kind else {
+fn conversion(input: &str, tokens: &[Token<'_>]) -> Conversion {
+    for (idx, token) in tokens.iter().enumerate().rev() {
+        let TokenKind::Ident(word) = token.kind else {
             continue;
         };
         if !(word.eq_ignore_ascii_case("to")
@@ -657,19 +644,14 @@ fn conversion(input: &str) -> Conversion {
         {
             continue;
         }
-        let Some(target) = parse_unit(&input[tokens[idx].end..]) else {
+        let Some(target) = parse_unit(&input[token.end..]) else {
             continue;
         };
-        let left = &input[..tokens[idx].start];
-        let Some(left_tokens) = tokenize(left) else {
-            continue;
-        };
-        for k in 1..left_tokens.len() {
-            let split = left_tokens[k].start;
-            let Some(source) = parse_unit(&left[split..]) else {
+        for (split, unit) in tokens[..idx].iter().enumerate().skip(1) {
+            let Some(source) = parse_unit(&input[unit.start..token.start]) else {
                 continue;
             };
-            let Some(value) = arithmetic(&left[..split], false) else {
+            let Some(value) = arithmetic(&tokens[..split], false) else {
                 continue;
             };
             let Some(result) = convert(value, source, target) else {
@@ -681,7 +663,7 @@ fn conversion(input: &str) -> Conversion {
             return Conversion::Invalid;
         }
     }
-    Conversion::NotConversion
+    Conversion::NoUnits
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -711,7 +693,7 @@ impl TempScale {
         }
     }
 
-    fn from_celsius(self, value: f64) -> f64 {
+    fn convert_from_celsius(self, value: f64) -> f64 {
         match self {
             TempScale::Celsius => value,
             TempScale::Fahrenheit => value * 9.0 / 5.0 + 32.0,
@@ -741,9 +723,7 @@ fn convert(value: f64, source: Unit, target: Unit) -> Option<f64> {
     }
     let out = match (source, target) {
         (Unit::Linear(_, a), Unit::Linear(_, b)) => value * a / b,
-        (Unit::Temperature(a), Unit::Temperature(b)) => {
-            b.from_celsius(a.to_celsius(value))
-        }
+        (Unit::Temperature(a), Unit::Temperature(b)) => b.convert_from_celsius(a.to_celsius(value)),
         _ => return None,
     };
     out.is_finite().then_some(out)
@@ -761,9 +741,7 @@ fn parse_unit(raw: &str) -> Option<Unit> {
         "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => {
             Unit::Linear(Dimension::Length, 0.01)
         }
-        "m" | "meter" | "meters" | "metre" | "metres" => {
-            Unit::Linear(Dimension::Length, 1.0)
-        }
+        "m" | "meter" | "meters" | "metre" | "metres" => Unit::Linear(Dimension::Length, 1.0),
         "km" | "kilometer" | "kilometers" | "kilometre" | "kilometres" => {
             Unit::Linear(Dimension::Length, 1000.0)
         }
@@ -777,9 +755,7 @@ fn parse_unit(raw: &str) -> Option<Unit> {
         "ft" | "foot" | "feet" => Unit::Linear(Dimension::Length, 0.3048),
         "yd" | "yard" | "yards" => Unit::Linear(Dimension::Length, 0.9144),
         "mi" | "mile" | "miles" => Unit::Linear(Dimension::Length, 1609.344),
-        "nmi" | "nautical mile" | "nautical miles" => {
-            Unit::Linear(Dimension::Length, 1852.0)
-        }
+        "nmi" | "nautical mile" | "nautical miles" => Unit::Linear(Dimension::Length, 1852.0),
 
         "mg" | "milligram" | "milligrams" => Unit::Linear(Dimension::Mass, 1e-6),
         "g" | "gram" | "grams" => Unit::Linear(Dimension::Mass, 0.001),
@@ -787,25 +763,17 @@ fn parse_unit(raw: &str) -> Option<Unit> {
         "t" | "tonne" | "tonnes" | "metric ton" | "metric tons" => {
             Unit::Linear(Dimension::Mass, 1000.0)
         }
-        "lb" | "lbs" | "pound" | "pounds" => {
-            Unit::Linear(Dimension::Mass, 0.45359237)
-        }
-        "oz" | "ounce" | "ounces" => {
-            Unit::Linear(Dimension::Mass, 0.028349523125)
-        }
+        "lb" | "lbs" | "pound" | "pounds" => Unit::Linear(Dimension::Mass, 0.45359237),
+        "oz" | "ounce" | "ounces" => Unit::Linear(Dimension::Mass, 0.028349523125),
         "st" | "stone" | "stones" => Unit::Linear(Dimension::Mass, 6.35029318),
 
-        "c" | "celsius" | "degc" | "deg c" | "degree c" | "degrees c"
-        | "degree celsius" | "degrees celsius" => Unit::Temperature(TempScale::Celsius),
-        "f" | "fahrenheit" | "degf" | "deg f" | "degree f" | "degrees f"
-        | "degree fahrenheit" | "degrees fahrenheit" => {
-            Unit::Temperature(TempScale::Fahrenheit)
-        }
+        "c" | "celsius" | "degc" | "deg c" | "degree c" | "degrees c" | "degree celsius"
+        | "degrees celsius" => Unit::Temperature(TempScale::Celsius),
+        "f" | "fahrenheit" | "degf" | "deg f" | "degree f" | "degrees f" | "degree fahrenheit"
+        | "degrees fahrenheit" => Unit::Temperature(TempScale::Fahrenheit),
         "k" | "kelvin" | "kelvins" => Unit::Temperature(TempScale::Kelvin),
 
-        "l" | "liter" | "liters" | "litre" | "litres" => {
-            Unit::Linear(Dimension::Volume, 1.0)
-        }
+        "l" | "liter" | "liters" | "litre" | "litres" => Unit::Linear(Dimension::Volume, 1.0),
         "ml" | "milliliter" | "milliliters" | "millilitre" | "millilitres" => {
             Unit::Linear(Dimension::Volume, 0.001)
         }
@@ -818,50 +786,37 @@ fn parse_unit(raw: &str) -> Option<Unit> {
         "m3" | "cubic meter" | "cubic meters" | "cubic metre" | "cubic metres" => {
             Unit::Linear(Dimension::Volume, 1000.0)
         }
-        "cm3" | "cc" | "cubic centimeter" | "cubic centimeters"
-        | "cubic centimetre" | "cubic centimetres" => {
-            Unit::Linear(Dimension::Volume, 0.001)
-        }
-        "gal" | "gallon" | "gallons" => {
-            Unit::Linear(Dimension::Volume, 3.785411784)
-        }
+        "cm3" | "cc" | "cubic centimeter" | "cubic centimeters" | "cubic centimetre"
+        | "cubic centimetres" => Unit::Linear(Dimension::Volume, 0.001),
+        "gal" | "gallon" | "gallons" => Unit::Linear(Dimension::Volume, 3.785411784),
         "qt" | "quart" | "quarts" => Unit::Linear(Dimension::Volume, 0.946352946),
         "pt" | "pint" | "pints" => Unit::Linear(Dimension::Volume, 0.473176473),
         "cup" | "cups" => Unit::Linear(Dimension::Volume, 0.2365882365),
         "fl oz" | "floz" | "fluid ounce" | "fluid ounces" => {
             Unit::Linear(Dimension::Volume, 0.0295735295625)
         }
-        "tbsp" | "tablespoon" | "tablespoons" => {
-            Unit::Linear(Dimension::Volume, 0.01478676478125)
-        }
-        "tsp" | "teaspoon" | "teaspoons" => {
-            Unit::Linear(Dimension::Volume, 0.00492892159375)
-        }
+        "tbsp" | "tablespoon" | "tablespoons" => Unit::Linear(Dimension::Volume, 0.01478676478125),
+        "tsp" | "teaspoon" | "teaspoons" => Unit::Linear(Dimension::Volume, 0.00492892159375),
 
-        "m/s" | "mps" | "meter per second" | "meters per second"
-        | "metre per second" | "metres per second" => {
-            Unit::Linear(Dimension::Speed, 1.0)
-        }
-        "km/h" | "kph" | "kmh" | "kilometer per hour" | "kilometers per hour"
-        | "kilometre per hour" | "kilometres per hour" => {
-            Unit::Linear(Dimension::Speed, 1000.0 / 3600.0)
-        }
-        "mph" | "mile per hour" | "miles per hour" => {
-            Unit::Linear(Dimension::Speed, 0.44704)
-        }
+        "m/s" | "mps" | "meter per second" | "meters per second" | "metre per second"
+        | "metres per second" => Unit::Linear(Dimension::Speed, 1.0),
+        "km/h"
+        | "kph"
+        | "kmh"
+        | "kilometer per hour"
+        | "kilometers per hour"
+        | "kilometre per hour"
+        | "kilometres per hour" => Unit::Linear(Dimension::Speed, 1000.0 / 3600.0),
+        "mph" | "mile per hour" | "miles per hour" => Unit::Linear(Dimension::Speed, 0.44704),
         "ft/s" | "fps" | "foot per second" | "feet per second" => {
             Unit::Linear(Dimension::Speed, 0.3048)
         }
-        "kn" | "kt" | "knot" | "knots" => {
-            Unit::Linear(Dimension::Speed, 1852.0 / 3600.0)
-        }
+        "kn" | "kt" | "knot" | "knots" => Unit::Linear(Dimension::Speed, 1852.0 / 3600.0),
 
         "ns" | "nanosecond" | "nanoseconds" => Unit::Linear(Dimension::Time, 1e-9),
         "us" | "microsecond" | "microseconds" => Unit::Linear(Dimension::Time, 1e-6),
         "ms" | "millisecond" | "milliseconds" => Unit::Linear(Dimension::Time, 0.001),
-        "s" | "sec" | "secs" | "second" | "seconds" => {
-            Unit::Linear(Dimension::Time, 1.0)
-        }
+        "s" | "sec" | "secs" | "second" | "seconds" => Unit::Linear(Dimension::Time, 1.0),
         "min" | "mins" | "minute" | "minutes" => Unit::Linear(Dimension::Time, 60.0),
         "h" | "hr" | "hrs" | "hour" | "hours" => Unit::Linear(Dimension::Time, 3600.0),
         "d" | "day" | "days" => Unit::Linear(Dimension::Time, 86400.0),
@@ -926,15 +881,9 @@ fn parse_data_unit(raw: &str) -> Option<Unit> {
     } else {
         data_prefix(prefix)?
     };
-    let bits = if last == 'B' {
-        false
-    } else if s.len() == 1 {
-        true
-    } else if s.chars().all(|c| c.is_ascii_lowercase()) {
-        false
-    } else {
-        true
-    };
+    // Treat lowercase abbreviations like "kb" as bytes, but "b" and "Kb" as bits.
+    let bits =
+        last == 'b' && (prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_lowercase()));
     let scale = if bits { factor / 8.0 } else { factor };
     Some(Unit::Linear(Dimension::Data, scale))
 }
@@ -946,10 +895,8 @@ fn parse_data_word(lower: &str) -> Option<Unit> {
         (rest, false)
     } else if let Some(rest) = lower.strip_suffix("bits") {
         (rest, true)
-    } else if let Some(rest) = lower.strip_suffix("bit") {
-        (rest, true)
     } else {
-        return None;
+        (lower.strip_suffix("bit")?, true)
     };
     let factor = match prefix {
         "" => 1.0,

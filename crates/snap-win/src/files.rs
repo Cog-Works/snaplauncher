@@ -1,20 +1,20 @@
 //! The file index.
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
-use windows::core::{GUID, HSTRING, PWSTR};
+use std::ffi::OsStr;
+use std::os::windows::fs::MetadataExt;
+use std::path::PathBuf;
 use windows::Win32::Storage::FileSystem::{
-    GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, INVALID_FILE_ATTRIBUTES,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
-    SHGetKnownFolderPath, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
-    FOLDERID_Pictures, FOLDERID_Videos, KF_FLAG_DEFAULT,
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures,
+    FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
+use windows::core::{GUID, PWSTR};
 
-const SKIP_ATTRIBUTES: u32 = FILE_ATTRIBUTE_HIDDEN.0
-    | FILE_ATTRIBUTE_SYSTEM.0
-    | FILE_ATTRIBUTE_REPARSE_POINT.0;
+const SKIP_ATTRIBUTES: u32 =
+    FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0 | FILE_ATTRIBUTE_REPARSE_POINT.0;
 
 const SKIP_NAMES: [&str; 7] = [
     "node_modules",
@@ -31,77 +31,92 @@ const SKIP_NAMES: [&str; 7] = [
 /// and system entries, reparse points, node_modules, target, .git and the
 /// like. Slow: call off the UI thread.
 pub fn index(roots: &[PathBuf], limit: usize) -> Vec<PathBuf> {
-    if limit == 0 {
-        return Vec::new();
-    }
-    let roots: Vec<PathBuf> = if roots.is_empty() {
-        default_roots()
-    } else {
-        roots.to_vec()
-    };
-    let mut out = Vec::new();
-    let mut queue: VecDeque<PathBuf> = roots.into_iter().collect();
-    while let Some(dir) = queue.pop_front() {
-        let Some(attrs) = file_attributes(&dir) else {
-            continue;
+    index_cancellable(roots, limit, || false).unwrap_or_default()
+}
+
+/// Like [`index`], but stops and discards partial results when `cancelled` returns true.
+pub fn index_cancellable(
+    roots: &[PathBuf],
+    limit: usize,
+    cancelled: impl Fn() -> bool,
+) -> Option<Vec<PathBuf>> {
+    let mut defaults = roots.is_empty().then(default_roots);
+    let mut roots = roots.iter();
+    let mut out: Vec<PathBuf> = Vec::new();
+    // Queue indices into the append-only output instead of cloning directory paths.
+    let mut queue = VecDeque::<usize>::new();
+    let mut children = Vec::new();
+    loop {
+        if cancelled() {
+            return None;
+        }
+        if out.len() == limit {
+            return Some(out);
+        }
+        let default = defaults.as_mut().and_then(Iterator::next);
+        let Some(dir) = default
+            .as_ref()
+            .or_else(|| roots.next())
+            .or_else(|| queue.pop_front().map(|i| &out[i]))
+        else {
+            return Some(out);
         };
-        if attrs & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+        // An empty root must not turn into a wildcard in the working directory.
+        if dir.as_os_str().is_empty() {
             continue;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
-        let mut paths: Vec<PathBuf> = entries
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .collect();
-        paths.sort();
-        for path in paths {
-            if out.len() >= limit {
-                return out;
+        for entry in entries {
+            if cancelled() {
+                return None;
             }
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy())
-                .unwrap_or_default();
-            if skip_name(&name) {
-                continue;
-            }
-            let Some(attrs) = file_attributes(&path) else {
+            let Ok(entry) = entry else {
                 continue;
             };
-            if attrs & SKIP_ATTRIBUTES != 0 {
+            // Windows already supplied these attributes during enumeration.
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.file_attributes() & SKIP_ATTRIBUTES != 0 {
                 continue;
             }
-            let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
-            if is_dir {
-                queue.push_back(path.clone());
-            }
-            out.push(path);
-            if out.len() == limit {
-                return out;
+            let name = entry.file_name();
+            if !skip_name(&name) {
+                children.push((dir.join(name), meta.is_dir()));
             }
         }
+
+        // Siblings share a prefix, so comparing the raw paths preserves component order.
+        let compare =
+            |a: &(PathBuf, bool), b: &(PathBuf, bool)| a.0.as_os_str().cmp(b.0.as_os_str());
+        let remaining = limit - out.len();
+        if children.len() > remaining {
+            children.select_nth_unstable_by(remaining, compare);
+            children.truncate(remaining);
+        }
+        children.sort_unstable_by(compare);
+        let at_limit = children.len() == remaining;
+        out.reserve(children.len());
+        for (path, is_dir) in children.drain(..) {
+            if is_dir && !at_limit {
+                queue.push_back(out.len());
+            }
+            out.push(path);
+        }
     }
-    out
 }
 
-fn skip_name(name: &str) -> bool {
-    if name.starts_with('.') {
-        return true;
-    }
-    SKIP_NAMES
-        .iter()
-        .any(|skip| name.eq_ignore_ascii_case(skip))
+fn skip_name(name: &OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    bytes.starts_with(b".")
+        || SKIP_NAMES
+            .iter()
+            .any(|skip| bytes.eq_ignore_ascii_case(skip.as_bytes()))
 }
 
-fn file_attributes(path: &Path) -> Option<u32> {
-    // SAFETY: the temporary HSTRING is a valid null-terminated copy of path for the call.
-    let attrs = unsafe { GetFileAttributesW(&HSTRING::from(path)) };
-    (attrs != INVALID_FILE_ATTRIBUTES).then_some(attrs)
-}
-
-fn default_roots() -> Vec<PathBuf> {
+fn default_roots() -> impl Iterator<Item = PathBuf> {
     [
         &FOLDERID_Desktop,
         &FOLDERID_Documents,
@@ -112,7 +127,6 @@ fn default_roots() -> Vec<PathBuf> {
     ]
     .into_iter()
     .filter_map(known_folder)
-    .collect()
 }
 
 fn known_folder(id: &GUID) -> Option<PathBuf> {
@@ -141,19 +155,70 @@ impl Drop for CoTaskPwstr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+    use windows::Win32::Storage::FileSystem::SetFileAttributesW;
+    use windows::core::HSTRING;
 
-    #[test]
-    fn index_walks_breadth_first_skips_ignored_and_honours_limit() {
+    fn temp_root(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
         let root = std::env::temp_dir().join(format!(
-            "snap-win-files-{}-{nanos}",
+            "snap-win-files-{label}-{}-{nanos}",
             std::process::id()
         ));
+        std::fs::create_dir(&root).expect("create test root");
+        root
+    }
+
+    #[test]
+    fn index_cancels_during_directory_enumeration() {
+        let root = temp_root("cancel");
+        for i in 0..8 {
+            std::fs::write(root.join(i.to_string()), []).expect("create indexed file");
+        }
+        let polls = Cell::new(0);
+        let result = index_cancellable(std::slice::from_ref(&root), 8, || {
+            polls.set(polls.get() + 1);
+            polls.get() >= 4
+        });
+        std::fs::remove_dir_all(&root).expect("remove test root");
+
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn index_skips_system_subtrees_but_scans_explicit_roots_first() {
+        let root = temp_root("system");
+        let system = root.join("admin");
+        let explicit = root.join("TaRgEt");
+        let visible = root.join("visible");
+        for dir in [&system, &explicit, &visible] {
+            std::fs::create_dir(dir).expect("create subtree");
+            std::fs::write(dir.join("child"), []).expect("create child");
+        }
+        // SAFETY: system is an existing test directory, valid for the duration of the call.
+        unsafe { SetFileAttributesW(&HSTRING::from(system.as_path()), FILE_ATTRIBUTE_SYSTEM) }
+            .expect("mark directory as system");
+
+        let result = index(&[root.clone(), explicit.clone()], 10);
+        std::fs::remove_dir_all(&root).expect("remove test root");
+
+        assert_eq!(
+            result,
+            [
+                visible.clone(),
+                explicit.join("child"),
+                visible.join("child")
+            ]
+        );
+    }
+
+    #[test]
+    fn index_walks_breadth_first_skips_ignored_and_honours_limit() {
+        let root = temp_root("breadth");
         let sub = root.join("sub");
         let deep = sub.join("deep");
         let node_modules = root.join("node_modules");

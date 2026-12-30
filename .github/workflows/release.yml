@@ -30,6 +30,25 @@ jobs:
           rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
           rustup default stable
 
+      - name: Identify compiler
+        id: rust
+        run: echo "version=$(rustc -V | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Reuse Rust dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/debug/deps
+            target/debug/.fingerprint
+            target/debug/build
+            target/dist
+            target/x86_64-pc-windows-gnu/dist/deps
+            target/x86_64-pc-windows-gnu/dist/.fingerprint
+            target/x86_64-pc-windows-gnu/dist/build
+          key: rust-${{ runner.os }}-${{ runner.arch }}-gnu-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
+
       - name: Release
         run: packaging/release.sh ${{ inputs.publish && '--publish' || '' }}
         env:

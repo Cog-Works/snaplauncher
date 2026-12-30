@@ -56,23 +56,26 @@ struct Settings {
 
 fn build(cx: &mut WindowContext, app: Rc<App>) {
     let runtime = cx.ui.runtime.clone();
-    let config = app.config();
+    let engine = app.engine.borrow();
+    let config = &engine.sources.config;
     let appearance = runtime.signal(config.appearance);
     // The preview has a wallpaper of its own to show through.
     let see_through = runtime.signal(true);
     let look = theme::install(&runtime, cx.ui.theme(), see_through, appearance.clone());
     let settings = Rc::new(Settings {
-        app,
+        app: app.clone(),
         themes: cx.ui.theme().clone(),
         transparency: runtime.signal(f32::from(config.appearance.transparency)),
         appearance,
-        hotkey: runtime.signal(config.hotkey),
+        hotkey: runtime.signal(config.hotkey.clone()),
         recording: runtime.signal(false),
         login: runtime.signal(config.launch_at_login),
         clipboard: runtime.signal(config.clipboard.enabled),
         clips: runtime.signal(config.clipboard.max_items),
         error: runtime.signal(None),
     });
+
+    drop(engine);
 
     let slide = settings.clone();
     let slide = runtime.effect(move || {
@@ -83,7 +86,9 @@ fn build(cx: &mut WindowContext, app: Rc<App>) {
     });
     // Left for another app's window, it no longer records: the hotkey works again.
     let left = settings.clone();
-    settings.app.on_left(Some(Box::new(move || left.stop_recording())));
+    settings
+        .app
+        .on_left(Some(Box::new(move || left.stop_recording())));
     // Opened from the launcher as it gives the keyboard back, Windows would
     // leave it behind the window that got it.
     let ready = cx.window_info.ready.clone();
@@ -141,20 +146,22 @@ impl Settings {
         let InputEvent::KeyDown { key, modifiers, .. } = &cx.event else {
             return;
         };
-        let (key, modifiers) = (key.clone(), *modifiers);
+        let cancel = *key == Key::Escape && *modifiers == Modifiers::default();
+        let shortcut = (!cancel).then(|| hotkey_text(key, *modifiers));
         cx.prevent_default();
         cx.stop_propagation();
-        if key == Key::Escape && modifiers == Modifiers::default() {
+        let Some(shortcut) = shortcut else {
             self.stop_recording();
             return;
-        }
-        match hotkey_text(&key, modifiers) {
+        };
+        match shortcut {
             Ok(hotkey) => {
                 self.recording.set(false);
                 let chosen = if self.hotkey.with_untracked(|old| *old == hotkey) {
                     self.app.resume_hotkey()
                 } else {
-                    self.app.change_config(|config| config.hotkey = hotkey.clone())
+                    self.app
+                        .change_config(|config| config.hotkey = hotkey.clone())
                 };
                 if self.accept(chosen) {
                     self.hotkey.set(hotkey);
@@ -256,21 +263,21 @@ fn root(settings: Rc<Settings>, offset: Signal<f32>) -> View {
                 .min_h(0.)
                 .child(rule().absolute().left(0.).top(0.))
                 .child(
-                        scroll(offset)
-                            .w_full()
-                            .h_full()
-                            .scrollbar_style(rail())
-                            .child(
-                                column()
-                                    .w_full()
-                                    .px(EDGE)
-                                    .pt(16.)
-                                    .pb(EDGE)
-                                    .gap(EDGE)
-                                    .child(section("Shortcut", vec![shortcut_row(settings.clone())]))
-                                    .child(appearance_section(settings.clone()))
-                                    .child(general_section(settings)),
-                            ),
+                    scroll(offset)
+                        .w_full()
+                        .h_full()
+                        .scrollbar_style(rail())
+                        .child(
+                            column()
+                                .w_full()
+                                .px(EDGE)
+                                .pt(16.)
+                                .pb(EDGE)
+                                .gap(EDGE)
+                                .child(section("Shortcut", vec![shortcut_row(settings.clone())]))
+                                .child(appearance_section(settings.clone()))
+                                .child(general_section(settings)),
+                        ),
                 )
                 .child(veil()),
         )
@@ -324,7 +331,12 @@ fn section(title: &str, rows: Vec<View>) -> View {
     column()
         .w_full()
         .gap(8.)
-        .child(text(title.to_owned()).heading(2).text_size(14.).font_weight(600))
+        .child(
+            text(title.to_owned())
+                .heading(2)
+                .text_size(14.)
+                .font_weight(600),
+        )
         .child(card)
 }
 
@@ -358,9 +370,13 @@ fn setting(label: &str, hint: &str, control: View) -> View {
 }
 
 fn shortcut_row(settings: Rc<Settings>) -> View {
-    let (style, keys, press, listen) =
-        (settings.clone(), settings.clone(), settings.clone(), settings.clone());
-    let spoken = settings.clone();
+    let (style, keys, press, listen) = (
+        settings.clone(),
+        settings.clone(),
+        settings.clone(),
+        settings.clone(),
+    );
+    let spoken = settings;
     let recorder = button()
         .accessible_label_when(move || {
             if spoken.recording.get() {
@@ -384,7 +400,9 @@ fn shortcut_row(settings: Rc<Settings>) -> View {
         .hover(|s| s.bg(theme::wash()))
         .reactive_style(move || {
             if style.recording.get() {
-                Styles::new().bg(tok::SELECTION_ITEM).border_color(tok::ACCENT)
+                Styles::new()
+                    .bg(tok::SELECTION_ITEM)
+                    .border_color(tok::ACCENT)
             } else {
                 Styles::new().bg(CLEAR).border_color(tok::BORDER_STRONG)
             }
@@ -398,7 +416,13 @@ fn shortcut_row(settings: Rc<Settings>) -> View {
             }
         })
         .child(zgx::compose::switch(
-            move || keys.recording.get().then_some(String::new()).unwrap_or_else(|| keys.hotkey.get()),
+            move || {
+                if keys.recording.get() {
+                    String::new()
+                } else {
+                    keys.hotkey.get()
+                }
+            },
             |hotkey, _| {
                 if hotkey.is_empty() {
                     return text("Press a shortcut…");
@@ -435,7 +459,10 @@ fn appearance_section(settings: Rc<Settings>) -> View {
         let (read, write) = (settings.clone(), settings.clone());
         segmented(
             "Background",
-            vec![(Background::Glass, "Glass".into()), (Background::Solid, "Solid".into())],
+            vec![
+                (Background::Glass, "Glass".into()),
+                (Background::Solid, "Solid".into()),
+            ],
             move || read.appearance.get().background,
             move |background| write.restyle(|a| a.background = background),
         )
@@ -490,7 +517,11 @@ fn appearance_section(settings: Rc<Settings>) -> View {
         "Appearance",
         vec![
             preview(),
-            setting("Theme", "System follows Windows' light or dark mode.", theme),
+            setting(
+                "Theme",
+                "System follows Windows' light or dark mode.",
+                theme,
+            ),
             setting("Accent", "", accents(settings)),
             see_through,
             setting("Corner glow", "", glow),
@@ -501,7 +532,10 @@ fn appearance_section(settings: Rc<Settings>) -> View {
 /// The launcher in small, in the look being chosen, over a wallpaper.
 fn preview() -> View {
     const PANEL: f32 = 380.;
-    let stop = |offset: f32, color: u32| GradientStop { offset, color: rgb(color) };
+    let stop = |offset: f32, color: u32| GradientStop {
+        offset,
+        color: rgb(color),
+    };
     let line = |icon: Glyph, title: &'static str, kind: &'static str| {
         row()
             .relative()
@@ -524,7 +558,12 @@ fn preview() -> View {
         .justify_center()
         .bg_gradient(
             2.2,
-            vec![stop(0., 0x8fb4d9), stop(0.45, 0x3a5a86), stop(0.75, 0xb2705c), stop(1., 0xe9b27c)],
+            vec![
+                stop(0., 0x8fb4d9),
+                stop(0.45, 0x3a5a86),
+                stop(0.75, 0xb2705c),
+                stop(1., 0xe9b27c),
+            ],
         )
         .child(
             column()
@@ -536,7 +575,8 @@ fn preview() -> View {
                 .bg(theme::glass())
                 .overflow_hidden()
                 .child(
-                    svg("", icons::ember_svg(app::WIDTH))
+                    icons::ember_svg(app::WIDTH)
+                        .map_or_else(div, |source| svg("", source))
                         .absolute()
                         .left(0.)
                         .bottom(0.)
@@ -559,14 +599,25 @@ fn preview() -> View {
                 .child(
                     line(Glyph::Clipboard, "Clipboard History", "Command")
                         .bg(tok::SELECTION_ITEM)
-                        .child(div().absolute().left(0.).top(0.).bottom(0.).w(3.).bg(tok::ACCENT)),
+                        .child(
+                            div()
+                                .absolute()
+                                .left(0.)
+                                .top(0.)
+                                .bottom(0.)
+                                .w(3.)
+                                .bg(tok::ACCENT),
+                        ),
                 )
                 .child(line(Glyph::Window, "Switch Windows", "Command")),
         )
 }
 
 fn accents(settings: Rc<Settings>) -> View {
-    let mut swatches = row().role(Role::RadioGroup).accessible_label("Accent").gap(4.);
+    let mut swatches = row()
+        .role(Role::RadioGroup)
+        .accessible_label("Accent")
+        .gap(4.);
     for (accent, name) in [
         (Accent::Orange, "Orange"),
         (Accent::Blue, "Blue"),
@@ -616,7 +667,9 @@ fn general_section(settings: Rc<Settings>) -> View {
             "Open at login",
             move || read.login.get(),
             move |on| {
-                let changed = write.app.change_config(|config| config.launch_at_login = on);
+                let changed = write
+                    .app
+                    .change_config(|config| config.launch_at_login = on);
                 if write.accept(changed) {
                     write.login.set(on);
                 }
@@ -629,7 +682,9 @@ fn general_section(settings: Rc<Settings>) -> View {
             "Clipboard history",
             move || read.clipboard.get(),
             move |on| {
-                let changed = write.app.change_config(|config| config.clipboard.enabled = on);
+                let changed = write
+                    .app
+                    .change_config(|config| config.clipboard.enabled = on);
                 if write.accept(changed) {
                     write.clipboard.set(on);
                 }
@@ -644,10 +699,15 @@ fn general_section(settings: Rc<Settings>) -> View {
         sizes.dedup();
         segmented(
             "Clips to keep",
-            sizes.into_iter().map(|size| (size, size.to_string())).collect(),
+            sizes
+                .into_iter()
+                .map(|size| (size, size.to_string()))
+                .collect(),
             move || read.clips.get(),
             move |size| {
-                let changed = write.app.change_config(|config| config.clipboard.max_items = size);
+                let changed = write
+                    .app
+                    .change_config(|config| config.clipboard.max_items = size);
                 if write.accept(changed) {
                     write.clips.set(size);
                 }
@@ -668,15 +728,31 @@ fn general_section(settings: Rc<Settings>) -> View {
     section(
         "General",
         vec![
-            setting("Open at login", "SnapLauncher starts with Windows and waits out of sight.", login),
-            setting("Clipboard history", "Keeps the text you copy, on this PC only.", clipboard),
-            setting("Clips to keep", "Pinned clips stay whatever the number.", clips),
+            setting(
+                "Open at login",
+                "SnapLauncher starts with Windows and waits out of sight.",
+                login,
+            ),
+            setting(
+                "Clipboard history",
+                "Keeps the text you copy, on this PC only.",
+                clipboard,
+            ),
+            setting(
+                "Clips to keep",
+                "Pinned clips stay whatever the number.",
+                clips,
+            ),
             setting(
                 "Snippets, quicklinks and search folders",
                 "They live in the config file. Run Reload in SnapLauncher after editing it.",
                 config,
             ),
-            setting("Scripts", "Scripts in this folder show up as commands.", scripts),
+            setting(
+                "Scripts",
+                "Scripts in this folder show up as commands.",
+                scripts,
+            ),
         ],
     )
 }
@@ -764,7 +840,11 @@ fn toggle(
         .rounded(12.)
         .border(0.)
         .reactive_style(move || {
-            Styles::new().bg(if track() { tok::ACCENT } else { tok::BORDER_STRONG })
+            Styles::new().bg(if track() {
+                tok::ACCENT
+            } else {
+                tok::BORDER_STRONG
+            })
         })
         .on_click(move || set(!value()))
         .child(
@@ -783,7 +863,12 @@ mod tests {
     use super::*;
 
     fn held(control: bool, alt: bool, shift: bool, meta: bool) -> Modifiers {
-        Modifiers { control, alt, shift, meta, ..Default::default() }
+        Modifiers {
+            control,
+            alt,
+            shift,
+            meta,
+        }
     }
 
     #[test]
@@ -791,9 +876,17 @@ mod tests {
         let character = |c: &str| Key::Character(c.to_owned());
         for (key, modifiers, expected) in [
             (Key::Space, held(false, true, false, false), "Alt+Space"),
-            (character("j"), held(true, false, true, false), "Ctrl+Shift+J"),
+            (
+                character("j"),
+                held(true, false, true, false),
+                "Ctrl+Shift+J",
+            ),
             (character("+"), held(true, false, false, false), "Ctrl++"),
-            (character("!"), held(true, false, true, false), "Ctrl+Shift+!"),
+            (
+                character("!"),
+                held(true, false, true, false),
+                "Ctrl+Shift+!",
+            ),
             (Key::ArrowUp, held(false, false, false, true), "Win+Up"),
             (Key::Function(9), Modifiers::default(), "F9"),
         ] {

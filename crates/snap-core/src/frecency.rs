@@ -1,6 +1,6 @@
 //! What the user runs, weighted by how often and how lately.
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 const HALF_LIFE: f64 = 7.0 * 86_400.0;
 const PRUNE_BELOW: f64 = 0.01;
@@ -8,7 +8,7 @@ const PRUNE_BELOW: f64 = 0.01;
 /// Exponentially decayed use counts with a 7-day half-life.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Frecency {
-    entries: HashMap<String, Entry>,
+    entries: Arc<HashMap<String, Entry>>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Entry {
@@ -17,8 +17,19 @@ struct Entry {
     at: u64,
 }
 impl Frecency {
+    /// Count a use of `id` at `now` (Unix seconds).
     pub fn record(&mut self, id: &str, now: u64) {
-        let entry = self.entries.entry(id.to_owned()).or_insert(Entry { score: 0.0, at: now });
+        let entries = Arc::make_mut(&mut self.entries);
+        let Some(entry) = entries.get_mut(id) else {
+            entries.insert(
+                id.to_owned(),
+                Entry {
+                    score: 1.0,
+                    at: now,
+                },
+            );
+            return;
+        };
         if now > entry.at {
             entry.score = decay(entry.score, now - entry.at);
             entry.at = now;
@@ -35,7 +46,7 @@ impl Frecency {
     }
     /// Drops entries decayed below 0.01, so the file stays bounded.
     pub fn prune(&mut self, now: u64) {
-        self.entries.retain(|_, entry| {
+        Arc::make_mut(&mut self.entries).retain(|_, entry| {
             if now > entry.at {
                 entry.score = decay(entry.score, now - entry.at);
                 entry.at = now;

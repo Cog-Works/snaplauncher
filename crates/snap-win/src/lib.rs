@@ -1,5 +1,8 @@
 //! Win32 behind safe functions. The only crate with `unsafe`.
 #![cfg(windows)]
+#![deny(missing_docs)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
 pub mod apps;
 mod backdrop;
 pub use backdrop::Pane;

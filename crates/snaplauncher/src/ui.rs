@@ -68,7 +68,8 @@ fn panel(app: Rc<App>) -> View {
         .relative()
         .h(PANEL_HEIGHT)
         .child(
-            svg("", icons::ember_svg(width))
+            icons::ember_svg(width)
+                .map_or_else(div, |source| svg("", source))
                 .absolute()
                 .left(0.)
                 .bottom(0.)
@@ -98,7 +99,8 @@ pub fn rule() -> View {
 }
 
 pub fn mark(mark: Mark, size: f32) -> View {
-    svg("", icons::mark_svg(mark))
+    icons::mark_svg(mark)
+        .map_or_else(div, |source| svg("", source))
         .size(size, size)
         .shrink_0()
         .pointer_events(false)
@@ -221,21 +223,25 @@ fn search_field(app: Rc<App>) -> View {
 
 fn results(app: Rc<App>) -> View {
     let select_app = app.clone();
-    div().relative().grow().min_w(0.).child(
-        switch(
-            move || select_app.rows.with(Vec::is_empty),
-            move |empty, _| {
-                if empty {
-                    no_results(app.clone())
-                } else {
-                    result_list(app.clone())
-                }
-            },
+    div()
+        .relative()
+        .grow()
+        .min_w(0.)
+        .child(
+            switch(
+                move || select_app.rows.with(Vec::is_empty),
+                move |empty, _| {
+                    if empty {
+                        no_results(app.clone())
+                    } else {
+                        result_list(app.clone())
+                    }
+                },
+            )
+            .w_full()
+            .h_full(),
         )
-        .w_full()
-        .h_full(),
-    )
-    .child(veil())
+        .child(veil())
 }
 
 fn no_results(app: Rc<App>) -> View {
@@ -263,8 +269,6 @@ fn no_results(app: Rc<App>) -> View {
         )
         .child(
             text_signal(move || {
-                let query = app.query.get();
-                let query = query.trim();
                 let (what, empty) = match app.view.get() {
                     ModelView::Root => ("results", "Type to search."),
                     ModelView::Clipboard => ("clips", "Text you copy shows up here."),
@@ -272,11 +276,10 @@ fn no_results(app: Rc<App>) -> View {
                     ModelView::Windows => ("windows", "No other windows are open."),
                     ModelView::Snippets => ("snippets", "Add snippets in Settings."),
                 };
-                if query.is_empty() {
-                    empty.to_owned()
-                } else {
-                    format!("No {what} match “{query}”.")
-                }
+                app.query.with(|query| match query.trim() {
+                    "" => empty.to_owned(),
+                    query => format!("No {what} match “{query}”."),
+                })
             })
             .max_w(420.)
             .truncate()
@@ -359,10 +362,11 @@ pub fn rail() -> ScrollbarStyle {
 fn section_row(app: Rc<App>, index: Signal<usize>) -> View {
     caption_line(16.).child(caption(text_signal(move || {
         let row_index = index.get();
-        app.rows.with(|rows| match rows.get(row_index).map(|row| &row.kind) {
-            Some(RowKind::Header(title)) => title.to_uppercase(),
-            _ => String::new(),
-        })
+        app.rows
+            .with(|rows| match rows.get(row_index).map(|row| &row.kind) {
+                Some(RowKind::Header(title)) => title.to_uppercase(),
+                _ => String::new(),
+            })
     })))
 }
 
@@ -456,7 +460,11 @@ fn item_row(app: Rc<App>, index: Signal<usize>) -> View {
     let (icon_app, icon_index) = (app.clone(), index.clone());
     let build_app = app.clone();
     let icon_view = switch(
-        move || item_at(&icon_app, &icon_index, |item| (item.icon.clone(), item.kind)),
+        move || {
+            item_at(&icon_app, &icon_index, |item| {
+                (item.icon.clone(), item.kind)
+            })
+        },
         move |icon, _| match icon {
             Some((icon, kind)) => item_icon(&build_app, icon, kind),
             None => div(),
@@ -495,10 +503,12 @@ fn item_row(app: Rc<App>, index: Signal<usize>) -> View {
         )
         .child_when(
             move || {
-                item_at(&pin_app, &pin_index, |item| pin_app.clip(item))
-                    .flatten()
-                    .is_some_and(|clip| clip.pinned)
-                    .then_some(())
+                item_at(&pin_app, &pin_index, |item| {
+                    pin_app.with_clip(item, |clip| clip.pinned)
+                })
+                .flatten()
+                .unwrap_or(false)
+                .then_some(())
             },
             |(), _| mark(Mark::Pin, 14.).text_color(tok::ACCENT),
         )
@@ -549,7 +559,12 @@ fn answer_row(app: Rc<App>, index: Signal<usize>) -> View {
     option_row(app, index)
         .h(ANSWER_HEIGHT)
         .child(expression)
-        .child(div().size(1., ANSWER_HEIGHT).shrink_0().bg(tok::BORDER_SUBTLE))
+        .child(
+            div()
+                .size(1., ANSWER_HEIGHT)
+                .shrink_0()
+                .bg(tok::BORDER_SUBTLE),
+        )
         .child(result)
 }
 
@@ -636,8 +651,9 @@ fn preview(app: Rc<App>) -> View {
             shows.then_some(view)
         },
         move |view, _| match view {
-            Some(ModelView::Clipboard) => preview_panel(app.clone(), "Clipboard", true)
-                .child(clip_details(app.clone())),
+            Some(ModelView::Clipboard) => {
+                preview_panel(app.clone(), "Clipboard", true).child(clip_details(app.clone()))
+            }
             Some(_) => preview_panel(app.clone(), "Snippet", false),
             None => div().w(0.),
         },
@@ -701,9 +717,8 @@ fn clip_details(app: Rc<App>) -> View {
                 .child(text(label).text_color(tok::TEXT_SECONDARY))
                 .child(
                     text_signal(move || {
-                        app.with_selected(|item| app.clip(item))
+                        app.with_selected(|item| app.with_clip(item, value))
                             .flatten()
-                            .map(|clip| value(&clip))
                             .unwrap_or_default()
                     })
                     .font_weight(600),
@@ -716,7 +731,9 @@ fn clip_details(app: Rc<App>) -> View {
         .pb(6.)
         .shrink_0()
         .child(detail("Copied", |clip| relative_age(clip.at, now_secs())))
-        .child(detail("Characters", |clip| clip.text.chars().count().to_string()))
+        .child(detail("Characters", |clip| {
+            clip.text.chars().count().to_string()
+        }))
         .child(detail("Pinned", |clip| {
             if clip.pinned { "Yes" } else { "No" }.to_owned()
         }))
@@ -792,20 +809,22 @@ fn actions_menu(app: Rc<App>) -> View {
 fn destroys(effect: &Effect) -> bool {
     matches!(
         effect,
-        Effect::DeleteClip(_)
-            | Effect::ClearClips
-            | Effect::System(SystemCommand::EmptyRecycleBin)
+        Effect::DeleteClip(_) | Effect::ClearClips | Effect::System(SystemCommand::EmptyRecycleBin)
     )
 }
 
-fn action_list(app: Rc<App>, actions: Vec<Action>, whole: bool) -> View {
+fn action_list(app: Rc<App>, actions: Rc<[Action]>, whole: bool) -> View {
     if actions.is_empty() {
         return row()
             .w_full()
             .h(ACTION_HEIGHT)
             .px(16.)
             .items_center()
-            .child(text("No results").text_size(13.).text_color(tok::TEXT_SECONDARY));
+            .child(
+                text("No results")
+                    .text_size(13.)
+                    .text_color(tok::TEXT_SECONDARY),
+            );
     }
     // Only the whole list has them last; a search orders by how well they match.
     let split = whole
@@ -813,7 +832,7 @@ fn action_list(app: Rc<App>, actions: Vec<Action>, whole: bool) -> View {
         .flatten()
         .filter(|index| *index > 0);
     let mut list = column().role(Role::ListBox).w_full().px(6.);
-    for (index, action) in actions.into_iter().enumerate() {
+    for (index, action) in actions.iter().enumerate() {
         if split == Some(index) {
             list = list.child(rule().my(6.));
         }
@@ -822,7 +841,7 @@ fn action_list(app: Rc<App>, actions: Vec<Action>, whole: bool) -> View {
     list
 }
 
-fn action_row(app: Rc<App>, index: usize, action: Action) -> View {
+fn action_row(app: Rc<App>, index: usize, action: &Action) -> View {
     let selected = {
         let app = app.clone();
         move || app.panel_selection.get() == index
@@ -873,7 +892,7 @@ fn action_row(app: Rc<App>, index: usize, action: Action) -> View {
         })
         .child(mark(icons::effect_mark(&action.effect, &action.title), 16.))
         .child(
-            text(action.title)
+            text(action.title.clone())
                 .grow()
                 .flex_basis(0.)
                 .min_w(0.)
@@ -947,9 +966,7 @@ fn bar_icon(app: Rc<App>) -> View {
             }
         },
         move |icon, _| match icon {
-            BarIcon::Error => {
-                tile(Tone::Neutral, mark(Mark::Alert, 16.)).text_color(tok::DANGER)
-            }
+            BarIcon::Error => tile(Tone::Neutral, mark(Mark::Alert, 16.)).text_color(tok::DANGER),
             BarIcon::Item(icon, kind) => item_icon(&app, icon, kind),
             BarIcon::View(view) => glyph_tile(match view {
                 ModelView::Root | ModelView::Files => Glyph::Search,
@@ -1069,7 +1086,9 @@ fn bar_actions(app: Rc<App>) -> View {
                         Styles::new().hidden()
                     }
                 })
-                .child(text_signal(move || title_app.enter_title().unwrap_or_default()))
+                .child(text_signal(move || {
+                    title_app.enter_title().unwrap_or_default()
+                }))
                 .child(
                     key_cap(mark(Mark::Enter, 12.))
                         .text_color(tok::ACCENT_TEXT)

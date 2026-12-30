@@ -35,23 +35,38 @@ pub fn load<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
 /// Writes a sibling temporary file, then renames it over `path`, creating
 /// the folder: a crash never leaves half a file. Pretty-printed.
 pub fn save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    let mut bytes = serde_json::to_vec_pretty(value)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    bytes.push(b'\n');
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    write_atomic(path, |writer| serde_json::to_writer_pretty(writer, value))
+}
+
+/// Save machine-managed history without indentation, using the same atomic replacement as [`save`].
+pub fn save_snapshot<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    write_atomic(path, |writer| serde_json::to_writer(writer, value))
+}
+
+fn write_atomic(
+    path: &Path,
+    encode: impl FnOnce(&mut io::BufWriter<fs::File>) -> serde_json::Result<()>,
+) -> io::Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
     }
     let file_name = path.file_name().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, format!("{} has no file name", path.display()))
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has no file name", path.display()),
+        )
     })?;
-    let (temp, mut file) = create_temp(path, file_name)?;
+    let (temp, file) = create_temp(path, file_name)?;
     let write_result = (|| -> io::Result<()> {
-        file.write_all(&bytes)?;
-        file.sync_all()
+        let mut writer = io::BufWriter::new(file);
+        encode(&mut writer).map_err(io::Error::from)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+        writer.get_ref().sync_all()
     })();
-    drop(file);
     if let Err(error) = write_result {
         return Err(with_cleanup(error, &temp));
     }
@@ -61,7 +76,10 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     Ok(())
 }
 
-fn create_temp(path: &Path, file_name: &std::ffi::OsStr) -> io::Result<(std::path::PathBuf, fs::File)> {
+fn create_temp(
+    path: &Path,
+    file_name: &std::ffi::OsStr,
+) -> io::Result<(std::path::PathBuf, fs::File)> {
     for _ in 0..64 {
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let mut name = OsString::from(file_name);
@@ -73,7 +91,13 @@ fn create_temp(path: &Path, file_name: &std::ffi::OsStr) -> io::Result<(std::pat
             Err(error) => return Err(error),
         }
     }
-    Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("could not create a temporary file beside {}", path.display())))
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "could not create a temporary file beside {}",
+            path.display()
+        ),
+    ))
 }
 
 fn with_cleanup(error: io::Error, temp: &Path) -> io::Error {
@@ -82,7 +106,10 @@ fn with_cleanup(error: io::Error, temp: &Path) -> io::Error {
         Err(cleanup) if cleanup.kind() == io::ErrorKind::NotFound => error,
         Err(cleanup) => io::Error::new(
             error.kind(),
-            format!("{error}; could not remove temporary file {}: {cleanup}", temp.display()),
+            format!(
+                "{error}; could not remove temporary file {}: {cleanup}",
+                temp.display()
+            ),
         ),
     }
 }
@@ -110,14 +137,35 @@ mod tests {
         let raw = fs::read_to_string(&path).unwrap();
         assert!(raw.contains("\n  \"hotkey\""));
         assert_eq!(load::<Config>(&path).unwrap().unwrap(), config);
-        let entries: Vec<_> = fs::read_dir(path.parent().unwrap()).unwrap().collect();
-        assert_eq!(entries.len(), 1, "temporary file was left behind");
+        let entries = fs::read_dir(path.parent().unwrap()).unwrap();
+        assert_eq!(entries.count(), 1, "temporary file was left behind");
 
-        let mut updated = config.clone();
+        let mut updated = config;
         updated.hotkey = "Ctrl+Shift+K".to_owned();
         save(&path, &updated).unwrap();
         assert_eq!(load::<Config>(&path).unwrap().unwrap(), updated);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compact_snapshots_accept_existing_history_and_preserve_unicode_and_pins() {
+        use crate::clipboard::History;
+        let root = temp_root();
+        let path = root.join("clipboard.json");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            &path,
+            r#"{"clips":[{"id":3,"text":"café","at":42,"pinned":true}],"next_id":3}"#,
+        )
+        .unwrap();
+        let history = load::<History>(&path).unwrap().unwrap();
+        save_snapshot(&path, &history).unwrap();
+        let restored = load::<History>(&path).unwrap().unwrap();
+        assert_eq!(
+            restored.iter().collect::<Vec<_>>(),
+            history.iter().collect::<Vec<_>>()
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

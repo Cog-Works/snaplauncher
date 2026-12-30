@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod file_search;
 mod icons;
 mod settings;
+mod snapshot;
 mod theme;
 mod ui;
 
@@ -48,26 +50,39 @@ fn main() -> Result<(), Box<dyn Error>> {
     application
         .window(options)
         .quit_on_last_window_close(false)
-        .run(|cx| build(cx))
+        .run(build)
 }
 
 fn build(cx: &mut WindowContext) {
     let runtime = cx.ui.runtime.clone();
 
     let (tx, rx) = mpsc::channel::<app::Incoming>();
-    let app_cell: Rc<RefCell<Option<Weak<app::App>>>> = Rc::new(RefCell::new(None));
+    let app_cell = Rc::new(RefCell::new(Weak::<app::App>::new()));
     let wake_cell = app_cell.clone();
     let wake = cx.windows.remote_wake(move || {
         while let Ok(event) = rx.try_recv() {
-            let app = {
-                let cell = wake_cell.borrow();
-                cell.as_ref().and_then(Weak::upgrade)
-            };
+            let app = wake_cell.borrow().upgrade();
             if let Some(app) = app {
                 app.on_incoming(event);
             }
         }
     });
+
+    // A second launch only toggles the first. Don't load history, build an
+    // index or start disk writers before we know this instance owns the host.
+    let host_tx = tx.clone();
+    let host_wake = wake.clone();
+    let host = match Host::start(move |event| {
+        let _ = host_tx.send(app::Incoming::Host(event));
+        host_wake.wake();
+    }) {
+        Ok(None) => {
+            cx.render(column());
+            cx.windows.quit();
+            return;
+        }
+        result => result,
+    };
 
     let icon_tx = tx.clone();
     let icon_wake = wake.clone();
@@ -88,8 +103,7 @@ fn build(cx: &mut WindowContext) {
         errors.push(format!("{}: {e}", paths.scripts.display()));
     }
 
-    let fallback = Config::default();
-    let (config, config_error) = app::load_config(&paths.config, &fallback);
+    let (config, config_error) = app::load_config(&paths.config, Config::default);
     if let Some(error) = config_error {
         errors.push(error);
     }
@@ -117,7 +131,7 @@ fn build(cx: &mut WindowContext) {
 
     let scripts = script::discover(&paths.scripts);
     let sources = Sources {
-        config: config.clone(),
+        config,
         apps: Vec::new(),
         scripts,
         files: Vec::new(),
@@ -125,8 +139,7 @@ fn build(cx: &mut WindowContext) {
         history,
         frecency,
     };
-    let mut engine = Engine::new(sources);
-    engine.rebuild();
+    let engine = Engine::new(sources);
 
     let displays = cx.window_info.displays.clone();
     let app = app::App::new(app::AppInit {
@@ -134,8 +147,8 @@ fn build(cx: &mut WindowContext) {
         windows: cx.windows.clone(),
         tasks: cx.tasks.clone(),
         runtime,
-        tx: tx.clone(),
-        wake: wake.clone(),
+        tx,
+        wake,
         displays,
         engine,
         paths,
@@ -147,35 +160,24 @@ fn build(cx: &mut WindowContext) {
         create_frecency,
     });
     app.keep(look);
-    *app_cell.borrow_mut() = Some(Rc::downgrade(&app));
+    *app_cell.borrow_mut() = Rc::downgrade(&app);
 
-    let host_result = Host::start({
-        let tx = tx.clone();
-        let wake = wake.clone();
-        move |event| {
-            let _ = tx.send(app::Incoming::Host(event));
-            wake.wake();
-        }
-    });
-    match host_result {
-        Ok(Some(host)) => {
-            *app.host.borrow_mut() = Some(host);
-        }
-        Ok(None) => {
-            cx.render(column());
-            cx.windows.quit();
-            return;
-        }
+    match host {
+        Ok(host) => *app.host.borrow_mut() = host,
         Err(e) => app.add_startup_error(format!("Background host: {e}")),
     }
 
-    if let Some(host) = app.host.borrow().as_ref() {
-        if let Err(e) = host.set_hotkey(&config.hotkey) {
+    {
+        let engine = app.engine.borrow();
+        let config = &engine.sources.config;
+        if let Some(host) = app.host.borrow().as_ref()
+            && let Err(e) = host.set_hotkey(&config.hotkey)
+        {
             app.add_startup_error(format!("Hotkey {:?}: {e}", config.hotkey));
         }
-    }
-    if let Err(e) = shell::set_launch_at_login(config.launch_at_login) {
-        app.add_startup_error(format!("Launch at login: {e}"));
+        if let Err(e) = shell::set_launch_at_login(config.launch_at_login) {
+            app.add_startup_error(format!("Launch at login: {e}"));
+        }
     }
 
     app.start_background();

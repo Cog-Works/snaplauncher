@@ -1,13 +1,18 @@
-use std::{cell::RefCell, collections::{HashMap, HashSet}, rc::Rc, sync::mpsc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    sync::mpsc,
+};
 
 use snap_core::model::{Effect, Glyph, SystemCommand};
 use snap_win::icon::Rgba;
+use std::sync::Arc;
 use zgx::{
     image::ImageData,
     reactive::{Runtime, Signal},
     svg::SvgData,
 };
-use std::sync::Arc;
 
 use crate::theme::Tone;
 
@@ -68,13 +73,11 @@ impl IconCache {
 
     /// Store a worker result, including a missing icon, and repaint readers.
     pub fn store(&self, name: String, rgba: Option<Rgba>) {
-        let image = rgba
-            .filter(usable)
-            .and_then(|rgba| {
-                ImageData::new(rgba.size, rgba.size, rgba.pixels)
-                    .ok()
-                    .map(Arc::new)
-            });
+        let image = rgba.filter(usable).and_then(|rgba| {
+            ImageData::new(rgba.size, rgba.size, rgba.pixels)
+                .ok()
+                .map(Arc::new)
+        });
         {
             let mut inner = self.inner.borrow_mut();
             inner.requested.remove(&name);
@@ -104,11 +107,11 @@ fn usable(rgba: &Rgba) -> bool {
     if rgba.size == 0 || rgba.pixels.len() != expected {
         return false;
     }
-    let mut pixels = rgba.pixels.chunks_exact(4);
-    let Some(first) = pixels.next() else {
+    let (pixels, _) = rgba.pixels.as_chunks::<4>();
+    let Some((first, rest)) = pixels.split_first() else {
         return false;
     };
-    pixels.any(|pixel| pixel != first)
+    rest.iter().any(|pixel| pixel != first)
 }
 
 /// A glyph tile's colours.
@@ -137,31 +140,71 @@ pub fn glyph_svg(glyph: Glyph) -> Option<Arc<SvgData>> {
         let mut cache = cache.borrow_mut();
         cache
             .entry(glyph)
-            .or_insert_with(|| SvgData::new(glyph_source(glyph).as_bytes()).ok().map(|svg| Arc::new(svg.current_color())))
+            .or_insert_with(|| {
+                SvgData::new(glyph_source(glyph).as_bytes())
+                    .ok()
+                    .map(|svg| Arc::new(svg.current_color()))
+            })
             .clone()
     })
 }
 
 fn glyph_source(glyph: Glyph) -> &'static str {
     match glyph {
-        Glyph::Calculator => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="2.5" width="16" height="19" rx="2"/><path d="M8 7h8M8 12h2M14 12h2M8 16h2M14 16h2M8 19h2"/></svg>"##,
-        Glyph::Clipboard => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="4" width="14" height="17" rx="2"/><rect x="9" y="2.5" width="6" height="3" rx="1"/><path d="M9 10h6M9 14h6M9 18h4"/></svg>"##,
-        Glyph::Command => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 9V6a2.5 2.5 0 1 0-2.5 2.5H9zm0 0h6m-6 0v6m6-6V6a2.5 2.5 0 1 1 2.5 2.5H15zm0 0v6m0 0v3a2.5 2.5 0 1 0 2.5-2.5H15zm0 0H9m0 0v3a2.5 2.5 0 1 1-2.5-2.5H9z"/></svg>"##,
-        Glyph::File => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2.5h8l4 4v15H6z"/><path d="M14 2.5v4h4"/></svg>"##,
-        Glyph::Folder => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6.5h7l2 2h9v11H3z"/></svg>"##,
-        Glyph::Globe => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></svg>"##,
-        Glyph::Image => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9" r="1.5"/><path d="M4 17l5-5 4 4 2-2 5 5"/></svg>"##,
-        Glyph::Link => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14l4-4M8.5 11.5l-2 2a3.5 3.5 0 0 0 5 5l2-2M15.5 12.5l2-2a3.5 3.5 0 0 0-5-5l-2 2"/></svg>"##,
-        Glyph::Lock => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/><path d="M12 14v3"/></svg>"##,
-        Glyph::Power => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v9"/><path d="M6.5 6.5a8 8 0 1 0 11 0"/></svg>"##,
-        Glyph::Quit => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4H4v16h6M9 12h11M16 8l4 4-4 4"/></svg>"##,
-        Glyph::Search => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/></svg>"##,
-        Glyph::Settings => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>"##,
-        Glyph::Snippet => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4H6v16h2M16 4h2v16h-2M10 9h4M10 13h4M10 17h2"/></svg>"##,
-        Glyph::Terminal => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg>"##,
-        Glyph::Trash => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14M10 11v6M14 11v6"/></svg>"##,
-        Glyph::Volume => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16 9a4 4 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11"/></svg>"##,
-        Glyph::Window => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 8h18"/></svg>"##,
+        Glyph::Calculator => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="2.5" width="16" height="19" rx="2"/><path d="M8 7h8M8 12h2M14 12h2M8 16h2M14 16h2M8 19h2"/></svg>"##
+        }
+        Glyph::Clipboard => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="4" width="14" height="17" rx="2"/><rect x="9" y="2.5" width="6" height="3" rx="1"/><path d="M9 10h6M9 14h6M9 18h4"/></svg>"##
+        }
+        Glyph::Command => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 9V6a2.5 2.5 0 1 0-2.5 2.5H9zm0 0h6m-6 0v6m6-6V6a2.5 2.5 0 1 1 2.5 2.5H15zm0 0v6m0 0v3a2.5 2.5 0 1 0 2.5-2.5H15zm0 0H9m0 0v3a2.5 2.5 0 1 1-2.5-2.5H9z"/></svg>"##
+        }
+        Glyph::File => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2.5h8l4 4v15H6z"/><path d="M14 2.5v4h4"/></svg>"##
+        }
+        Glyph::Folder => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6.5h7l2 2h9v11H3z"/></svg>"##
+        }
+        Glyph::Globe => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></svg>"##
+        }
+        Glyph::Image => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9" r="1.5"/><path d="M4 17l5-5 4 4 2-2 5 5"/></svg>"##
+        }
+        Glyph::Link => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14l4-4M8.5 11.5l-2 2a3.5 3.5 0 0 0 5 5l2-2M15.5 12.5l2-2a3.5 3.5 0 0 0-5-5l-2 2"/></svg>"##
+        }
+        Glyph::Lock => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/><path d="M12 14v3"/></svg>"##
+        }
+        Glyph::Power => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v9"/><path d="M6.5 6.5a8 8 0 1 0 11 0"/></svg>"##
+        }
+        Glyph::Quit => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4H4v16h6M9 12h11M16 8l4 4-4 4"/></svg>"##
+        }
+        Glyph::Search => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/></svg>"##
+        }
+        Glyph::Settings => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>"##
+        }
+        Glyph::Snippet => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4H6v16h2M16 4h2v16h-2M10 9h4M10 13h4M10 17h2"/></svg>"##
+        }
+        Glyph::Terminal => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg>"##
+        }
+        Glyph::Trash => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14M10 11v6M14 11v6"/></svg>"##
+        }
+        Glyph::Volume => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16 9a4 4 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11"/></svg>"##
+        }
+        Glyph::Window => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 8h18"/></svg>"##
+        }
     }
 }
 
@@ -213,9 +256,9 @@ pub fn effect_mark(effect: &Effect, title: &str) -> Mark {
 }
 
 /// The parsed SVG for a mark in the text colour, cached on the UI thread.
-pub fn mark_svg(mark: Mark) -> Arc<SvgData> {
+pub fn mark_svg(mark: Mark) -> Option<Arc<SvgData>> {
     thread_local! {
-        static CACHE: RefCell<HashMap<Mark, Arc<SvgData>>> = RefCell::new(HashMap::new());
+        static CACHE: RefCell<HashMap<Mark, Option<Arc<SvgData>>>> = RefCell::new(HashMap::new());
     }
     CACHE.with(|cache| {
         cache
@@ -226,7 +269,7 @@ pub fn mark_svg(mark: Mark) -> Arc<SvgData> {
                     r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{}</svg>"##,
                     mark_geometry(mark)
                 );
-                Arc::new(SvgData::new(source.into_bytes()).expect("built-in icon").current_color())
+                SvgData::new(source.into_bytes()).ok().map(|svg| Arc::new(svg.current_color()))
             })
             .clone()
     })
@@ -237,35 +280,61 @@ fn mark_geometry(mark: Mark) -> &'static str {
         Mark::Alert => r#"<path d="M12 3.5L2.5 20h19z"/><path d="M12 10v4M12 17h.01"/>"#,
         Mark::Back => r#"<path d="M15 18l-6-6 6-6"/>"#,
         Mark::Close => r#"<path d="M18 6L6 18M6 6l12 12"/>"#,
-        Mark::Copy => r#"<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M4 16a2 2 0 0 1-1-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 1"/>"#,
+        Mark::Copy => {
+            r#"<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M4 16a2 2 0 0 1-1-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 1"/>"#
+        }
         Mark::Enter => r#"<path d="M20 5v6a4 4 0 0 1-4 4H4M9 10l-5 5 5 5"/>"#,
-        Mark::Erase => r#"<path d="M7 21l-4.3-4.3a1.5 1.5 0 0 1 0-2.1L13.6 3.7a1.5 1.5 0 0 1 2.1 0l5.6 5.6a1.5 1.5 0 0 1 0 2.1L12 21M22 21H7M8.5 8.8l7.7 7.7"/>"#,
-        Mark::Focus => r#"<path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="12" r="3"/>"#,
-        Mark::Folder => r#"<path d="M6 14l1.5-3h13.8l-1.8 7.3a2 2 0 0 1-2 1.7H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h4l2.5 3H18a2 2 0 0 1 2 2v2"/>"#,
-        Mark::Globe => r#"<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/>"#,
-        Mark::Open => r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 4v5"/>"#,
-        Mark::Paste => r#"<path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2M15 5h2a2 2 0 0 1 2 2v3"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M11 14.5h10M18 11.5l3 3-3 3"/>"#,
+        Mark::Erase => {
+            r#"<path d="M7 21l-4.3-4.3a1.5 1.5 0 0 1 0-2.1L13.6 3.7a1.5 1.5 0 0 1 2.1 0l5.6 5.6a1.5 1.5 0 0 1 0 2.1L12 21M22 21H7M8.5 8.8l7.7 7.7"/>"#
+        }
+        Mark::Focus => {
+            r#"<path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="12" r="3"/>"#
+        }
+        Mark::Folder => {
+            r#"<path d="M6 14l1.5-3h13.8l-1.8 7.3a2 2 0 0 1-2 1.7H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h4l2.5 3H18a2 2 0 0 1 2 2v2"/>"#
+        }
+        Mark::Globe => {
+            r#"<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/>"#
+        }
+        Mark::Open => {
+            r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 4v5"/>"#
+        }
+        Mark::Paste => {
+            r#"<path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2M15 5h2a2 2 0 0 1 2 2v3"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M11 14.5h10M18 11.5l3 3-3 3"/>"#
+        }
         Mark::Pin => r#"<path d="M12 17v5M9 4v6.5L6 14v3h12v-3l-3-3.5V4M7.5 3.5h9"/>"#,
         Mark::Power => r#"<path d="M12 3v9M6.5 6.5a8 8 0 1 0 11 0"/>"#,
-        Mark::Reload => r#"<path d="M20 11a8 8 0 0 0-14.3-4L3 9.5M3 4v5.500h5.500M4 13a8 8 0 0 0 14.3 4l2.700-2.500M21 20v-5.500h-5.500"/>"#,
+        Mark::Reload => {
+            r#"<path d="M20 11a8 8 0 0 0-14.3-4L3 9.5M3 4v5.500h5.500M4 13a8 8 0 0 0 14.3 4l2.700-2.500M21 20v-5.500h-5.500"/>"#
+        }
         Mark::Run => r#"<path d="M7 4l12 8-12 8z"/>"#,
         Mark::Search => r#"<circle cx="11" cy="11" r="7.500"/><path d="M21 21l-4.600-4.600"/>"#,
-        Mark::Settings => r#"<path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/>"#,
-        Mark::Shield => r#"<path d="M12 3l7.500 2.500V12c0 4.500-3 7.500-7.500 9-4.500-1.500-7.500-4.500-7.500-9V5.500z"/>"#,
+        Mark::Settings => {
+            r#"<path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/>"#
+        }
+        Mark::Shield => {
+            r#"<path d="M12 3l7.500 2.500V12c0 4.500-3 7.500-7.500 9-4.500-1.500-7.500-4.500-7.500-9V5.500z"/>"#
+        }
         Mark::Trash => r#"<path d="M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14M10 11v6M14 11v6"/>"#,
-        Mark::Unpin => r#"<path d="M12 17v5M9 9v1.500L6 14v3h11M15 10V4M9.500 3.500h7M18 14l-1.500-1.700M3 3l18 18"/>"#,
+        Mark::Unpin => {
+            r#"<path d="M12 17v5M9 9v1.500L6 14v3h11M15 10V4M9.500 3.500h7M18 14l-1.500-1.700M3 3l18 18"/>"#
+        }
     }
 }
 
 /// The glow and halftone dots in the panel's bottom corners, `width` across,
 /// in the text colour: strongest in the corners, gone toward the middle, and
 /// thinner where rows put their icons and labels.
-pub fn ember_svg(width: f32) -> Arc<SvgData> {
+pub fn ember_svg(width: f32) -> Option<Arc<SvgData>> {
     use std::fmt::Write;
     const STEP: usize = 6;
     const REACH: (f32, f32) = (260., 140.);
-    const BAYER: [[f32; 4]; 4] =
-        [[0., 8., 2., 10.], [12., 4., 14., 6.], [3., 11., 1., 9.], [15., 7., 13., 5.]];
+    const BAYER: [[f32; 4]; 4] = [
+        [0., 8., 2., 10.],
+        [12., 4., 14., 6.],
+        [3., 11., 1., 9.],
+        [15., 7., 13., 5.],
+    ];
     let height = EMBER_HEIGHT;
     // Faint, middling and bright dots: one path each, not one node a dot.
     let mut paths = [String::new(), String::new(), String::new()];
@@ -295,7 +364,9 @@ pub fn ember_svg(width: f32) -> Arc<SvgData> {
     let source = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}"><defs><radialGradient id="g"><stop offset="0" stop-color="#fff" stop-opacity=".24"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient></defs><g fill="url(#g)"><ellipse cx="0" cy="{height}" rx="300" ry="{height}"/><ellipse cx="{width}" cy="{height}" rx="300" ry="{height}"/></g><g fill="#fff"><path d="{faint}" opacity=".1"/><path d="{middling}" opacity=".18"/><path d="{bright}" opacity=".32"/></g></svg>"##
     );
-    Arc::new(SvgData::new(source.into_bytes()).expect("built-in backdrop").current_color())
+    SvgData::new(source.into_bytes())
+        .ok()
+        .map(|svg| Arc::new(svg.current_color()))
 }
 
 pub const EMBER_HEIGHT: f32 = 170.;

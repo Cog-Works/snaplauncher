@@ -1,25 +1,27 @@
 //! Shell icons.
 use std::ffi::c_void;
 use std::mem::size_of;
-use windows::core::{HRESULT, HSTRING, Interface};
 use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK, SIZE};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BI_RGB, BITMAP, BITMAPINFO,
-    BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, RGBQUAD,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC, HGDIOBJ, RGBQUAD,
 };
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::System::Com::{
-    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::Shell::{
-    IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW, SHFILEINFOW,
-    SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SIIGBF_ICONONLY,
+    IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON,
+    SHGFI_LARGEICON, SHGFI_SMALLICON, SHGetFileInfoW, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
+use windows::core::{HRESULT, HSTRING, Interface};
 
 /// Straight (not premultiplied) RGBA8, `size * size * 4` bytes.
 pub struct Rgba {
+    /// Side length of the square icon in pixels.
     pub size: u32,
+    /// Top-down rows of red, green, blue and alpha bytes.
     pub pixels: Vec<u8>,
 }
 
@@ -59,10 +61,7 @@ fn load_via_factory(name: &str, size: u32) -> Option<Rgba> {
         true,
         size as usize,
     )?;
-    Some(Rgba {
-        size,
-        pixels: rgba,
-    })
+    Some(Rgba { size, pixels: rgba })
 }
 
 fn load_via_file_info(name: &str, size: u32) -> Option<Rgba> {
@@ -102,23 +101,22 @@ fn icon_to_rgba(icon: HICON, size: u32) -> Option<Rgba> {
     }
     let pixels = read_bitmap_32bpp(color.0)?;
     let mut bgra = pixels.bgra;
-    let has_alpha = bgra.chunks_exact(4).any(|pixel| pixel[3] != 0);
-    if !has_alpha && !mask.0.is_invalid() {
-        if let Some(mask) = read_mask_1bpp(mask.0) {
-            if mask.width == pixels.width
-                && (mask.height == pixels.height || mask.height == pixels.height * 2)
-            {
-                for y in 0..pixels.height {
-                    let row = if pixels.top_down {
-                        y
-                    } else {
-                        pixels.height - 1 - y
-                    };
-                    for x in 0..pixels.width {
-                        let index = (row * pixels.width + x) * 4;
-                        bgra[index + 3] = if mask_bit(&mask, x, y) { 0 } else { 255 };
-                    }
-                }
+    let has_alpha = bgra.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0);
+    if !has_alpha
+        && !mask.0.is_invalid()
+        && let Some(mask) = read_mask_1bpp(mask.0)
+        && mask.width == pixels.width
+        && (mask.height == pixels.height || mask.height == pixels.height * 2)
+    {
+        for y in 0..pixels.height {
+            let row = if pixels.top_down {
+                y
+            } else {
+                pixels.height - 1 - y
+            };
+            for x in 0..pixels.width {
+                let index = (row * pixels.width + x) * 4;
+                bgra[index + 3] = if mask_bit(&mask, x, y) { 0 } else { 255 };
             }
         }
     }
@@ -130,10 +128,7 @@ fn icon_to_rgba(icon: HICON, size: u32) -> Option<Rgba> {
         false,
         size as usize,
     )?;
-    Some(Rgba {
-        size,
-        pixels: rgba,
-    })
+    Some(Rgba { size, pixels: rgba })
 }
 
 struct BitmapPixels {
@@ -163,19 +158,17 @@ fn read_bitmap_32bpp(bitmap: HBITMAP) -> Option<BitmapPixels> {
     let (width, height) = bitmap_dimensions(bitmap)?;
     let width = width as usize;
     let height = height as usize;
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: width as i32,
-        biHeight: -(height as i32),
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
-        biSizeImage: 0,
-        biXPelsPerMeter: 0,
-        biYPelsPerMeter: 0,
-        biClrUsed: 0,
-        biClrImportant: 0,
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
     };
     let mut bgra = vec![0u8; width.checked_mul(height)?.checked_mul(4)?];
     let dc = DcGuard::new()?;
@@ -214,7 +207,7 @@ fn read_mask_1bpp(bitmap: HBITMAP) -> Option<MaskBits> {
     let (width, height) = bitmap_dimensions(bitmap)?;
     let width = width as usize;
     let height = height as usize;
-    let stride = ((width + 31) / 32) * 4;
+    let stride = width.div_ceil(32) * 4;
     let mut bits = vec![0u8; stride.checked_mul(height)?];
     #[repr(C)]
     struct MaskInfo {
@@ -299,7 +292,7 @@ fn pixels_to_rgba(
     if width == 0 || height == 0 || out_size == 0 || src.len() < width * height * 4 {
         return None;
     }
-    let has_alpha = src.chunks_exact(4).any(|pixel| pixel[3] != 0);
+    let has_alpha = src.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0);
     let mut work = vec![[0u8; 4]; width * height];
     for y in 0..height {
         let source_y = if bottom_up { height - 1 - y } else { y };
@@ -308,7 +301,11 @@ fn pixels_to_rgba(
             let b = src[index] as u32;
             let g = src[index + 1] as u32;
             let r = src[index + 2] as u32;
-            let a = if has_alpha { src[index + 3] as u32 } else { 255 };
+            let a = if has_alpha {
+                src[index + 3] as u32
+            } else {
+                255
+            };
             let (pb, pg, pr) = if premultiplied || !has_alpha {
                 (b, g, r)
             } else {
@@ -367,9 +364,8 @@ fn push_rgba(out: &mut Vec<u8>, b: u8, g: u8, r: u8, a: u8) {
         out.extend_from_slice(&[0, 0, 0, 0]);
         return;
     }
-    let unpremultiply = |channel: u8| {
-        ((channel as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8
-    };
+    let unpremultiply =
+        |channel: u8| ((channel as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
     out.extend_from_slice(&[unpremultiply(r), unpremultiply(g), unpremultiply(b), a]);
 }
 
@@ -450,9 +446,12 @@ mod tests {
         let icon = load(r"C:\windows\system32\notepad.exe", 32).expect("notepad icon");
         assert_eq!(icon.size, 32);
         assert_eq!(icon.pixels.len(), 32 * 32 * 4);
-        assert!(icon
-            .pixels
-            .chunks_exact(4)
-            .any(|pixel| pixel[3] == 255));
+        assert!(
+            icon.pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] == 255)
+        );
     }
 }

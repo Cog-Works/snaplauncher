@@ -1,5 +1,8 @@
 //! Fuzzy matching.
 
+use std::borrow::Cow;
+use std::str::Chars;
+
 const EXACT: u32 = 10_000;
 const PREFIX: u32 = 8_000;
 const WORD_PREFIX: u32 = 6_500;
@@ -13,43 +16,184 @@ const BONUS_SPAN: u32 = 999;
 /// acronym ("vsc" for "Visual Studio Code") > substring > subsequence.
 /// An empty query is Some(0). Allocates nothing per call for ASCII.
 pub fn score(query: &str, text: &str) -> Option<u32> {
-    if query.is_empty() {
-        return Some(0);
-    }
-    if query.is_ascii() && text.is_ascii() {
-        return score_ascii(query.as_bytes(), text.as_bytes());
-    }
-    let q = normalize(query);
-    let t = normalize(text);
-    score_chars(&q.chars, &t.chars, &t.starts)
+    Query::new(query).score(text)
 }
 
 /// Whether `text` holds `query` as it is typed, by `score`'s folding: for long
 /// text, where nearly any query is a subsequence.
 pub fn contains(query: &str, text: &str) -> bool {
-    if query.is_ascii() && text.is_ascii() {
-        let (q, t) = (query.as_bytes(), text.as_bytes());
-        let Some(&first) = q.first() else { return true };
-        let (lower, upper) = (first.to_ascii_lowercase(), first.to_ascii_uppercase());
-        return t.len() >= q.len()
-            && (0..=t.len() - q.len()).any(|i| {
-                (t[i] == lower || t[i] == upper) && t[i..i + q.len()].eq_ignore_ascii_case(q)
-            });
+    Query::new(query).contains(text)
+}
+
+/// A query prepared once for matching many candidates. ASCII stays borrowed;
+/// other queries may fold to ASCII and use the same byte comparisons.
+pub(crate) struct Query<'a> {
+    needle: Cow<'a, str>,
+    len: usize,
+    raw_empty: bool,
+}
+
+impl<'a> Query<'a> {
+    pub(crate) fn new(raw: &'a str) -> Self {
+        if raw.is_ascii() {
+            return Self {
+                needle: Cow::Borrowed(raw),
+                len: raw.len(),
+                raw_empty: raw.is_empty(),
+            };
+        }
+        let mut needle = String::with_capacity(raw.len());
+        let mut len = 0;
+        for c in raw.chars().filter_map(fold_char) {
+            needle.push(c);
+            len += 1;
+        }
+        Self {
+            needle: Cow::Owned(needle),
+            len,
+            raw_empty: false,
+        }
     }
-    let (q, t) = (normalize(query), normalize(text));
-    q.chars.is_empty() || t.chars.windows(q.chars.len()).any(|w| w == q.chars)
+
+    pub(crate) fn score(&self, text: &str) -> Option<u32> {
+        if self.raw_empty {
+            return Some(0);
+        }
+        // A nonempty query of combining marks used to compare as a folded
+        // empty slice: exact against another empty slice, prefix otherwise.
+        if self.len == 0 {
+            return Some(if text.chars().all(is_combining_mark) {
+                EXACT
+            } else {
+                PREFIX
+            });
+        }
+        if self.len > text.len() {
+            return None;
+        }
+        if text.is_ascii() {
+            // A remaining multibyte character cannot match ASCII text.
+            if self.len != self.needle.len() {
+                return None;
+            }
+            return score_ascii(self.needle.as_bytes(), text.as_bytes());
+        }
+        self.score_unicode(text)
+    }
+
+    pub(crate) fn contains(&self, text: &str) -> bool {
+        if self.len == 0 {
+            return true;
+        }
+        if self.len > text.len() {
+            return false;
+        }
+        if text.is_ascii() {
+            if self.len != self.needle.len() {
+                return false;
+            }
+            let q = self.needle.as_bytes();
+            return text
+                .as_bytes()
+                .windows(q.len())
+                .any(|w| w[0].eq_ignore_ascii_case(&q[0]) && w[1..].eq_ignore_ascii_case(&q[1..]));
+        }
+
+        let mut q = self.needle.chars();
+        let Some(first) = q.next() else { return true };
+        let mut t = text.chars();
+        while let Some(raw) = t.next() {
+            if fold_char(raw) == Some(first.to_ascii_lowercase())
+                && matches_tail(q.clone(), t.clone())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn score_unicode(&self, text: &str) -> Option<u32> {
+        let mut tail = self.needle.chars();
+        let first = tail.next()?.to_ascii_lowercase();
+        let mut subsequence = self.needle.chars().peekable();
+        let mut acronym = subsequence.clone();
+        let mut span_start = None;
+        let mut span_end = 0;
+        let mut substring = false;
+        let mut words = 0;
+        let mut len = 0;
+        let mut prev_raw: Option<char> = None;
+        let mut after_sep = true;
+        let mut t = text.chars();
+        while let Some(raw) = t.next() {
+            let Some(c) = fold_char(raw) else {
+                continue;
+            };
+            let start =
+                after_sep || prev_raw.is_some_and(|p| p.is_lowercase() && raw.is_uppercase());
+            prev_raw = Some(raw);
+            after_sep = !c.is_alphanumeric();
+
+            if subsequence
+                .next_if(|q| q.eq_ignore_ascii_case(&c))
+                .is_some()
+            {
+                span_start.get_or_insert(len);
+                span_end = len + 1;
+            }
+            if start {
+                words += 1;
+                acronym.next_if(|q| q.eq_ignore_ascii_case(&c));
+            }
+            if (start || !substring) && c == first && matches_tail(tail.clone(), t.clone()) {
+                if start {
+                    // Only the folded length is needed once the best tier is known.
+                    let total = len + 1 + t.filter_map(fold_char).count();
+                    if self.len == total {
+                        return Some(EXACT);
+                    }
+                    let tier = if len == 0 { PREFIX } else { WORD_PREFIX };
+                    return Some(tier + bonus(self.len, total));
+                }
+                substring = true;
+            }
+            len += 1;
+        }
+        if subsequence.next().is_some() {
+            return None;
+        }
+        if acronym.next().is_none() {
+            return Some(ACRONYM + bonus(self.len, words));
+        }
+        if substring {
+            return Some(SUBSTRING + bonus(self.len, len));
+        }
+        Some(subsequence_score(span_end - span_start? - self.len, len))
+    }
+}
+
+// Probe a contiguous match without materializing the text or advancing the
+// search cursor: a failed match may overlap the next one.
+fn matches_tail(mut query: Chars<'_>, text: Chars<'_>) -> bool {
+    let mut folded = text.filter_map(fold_char);
+    query.all(|q| folded.next() == Some(q.to_ascii_lowercase()))
+}
+
+fn bonus(matched: usize, total: usize) -> u32 {
+    BONUS_SPAN * matched as u32 / total as u32
+}
+
+fn subsequence_score(gaps: usize, len: usize) -> u32 {
+    SUBSEQUENCE + BONUS_SPAN - bonus(gaps, len).min(BONUS_SPAN)
 }
 
 fn score_ascii(q: &[u8], t: &[u8]) -> Option<u32> {
-    if q.len() > t.len() {
-        return None;
-    }
     // Every tier below is also a subsequence, so most candidates end here.
     let mut qi = 0;
     let mut first = 0usize;
     let mut last = 0usize;
     for (i, &b) in t.iter().enumerate() {
-        if qi < q.len() && b.eq_ignore_ascii_case(&q[qi]) {
+        if b.eq_ignore_ascii_case(&q[qi]) {
             if qi == 0 {
                 first = i;
             }
@@ -63,43 +207,45 @@ fn score_ascii(q: &[u8], t: &[u8]) -> Option<u32> {
     if qi != q.len() {
         return None;
     }
-    if q.len() == t.len() && t.eq_ignore_ascii_case(q) {
+    // Greedy matching found the earliest possible end of a full match.
+    if q.len() == t.len() {
         return Some(EXACT);
     }
-    if t[..q.len()].eq_ignore_ascii_case(q) {
-        return Some(PREFIX + BONUS_SPAN * q.len() as u32 / t.len() as u32);
+    let earliest = last + 1 - q.len();
+    if earliest == 0 {
+        return Some(PREFIX + bonus(q.len(), t.len()));
     }
-    if t.len() > q.len() {
-        for i in 1..=t.len() - q.len() {
-            if is_word_start_ascii(t, i) && t[i..i + q.len()].eq_ignore_ascii_case(q) {
-                return Some(WORD_PREFIX + BONUS_SPAN * q.len() as u32 / t.len() as u32);
+
+    let mut initials = 0;
+    let mut words = 0;
+    let mut substring = false;
+    for (i, &b) in t.iter().enumerate() {
+        let start = is_word_start_ascii(t, i);
+        if start {
+            words += 1;
+            if initials < q.len() && b.eq_ignore_ascii_case(&q[initials]) {
+                initials += 1;
             }
         }
-    }
-
-    let mut qi = 0;
-    let mut words = 0u32;
-    for i in 0..t.len() {
-        if !is_word_start_ascii(t, i) {
-            continue;
+        if (start || !substring)
+            && i >= earliest
+            && i <= t.len() - q.len()
+            && b.eq_ignore_ascii_case(&q[0])
+            && t[i + 1..i + q.len()].eq_ignore_ascii_case(&q[1..])
+        {
+            if start {
+                return Some(WORD_PREFIX + bonus(q.len(), t.len()));
+            }
+            substring = true;
         }
-        words += 1;
-        if qi < q.len() && t[i].eq_ignore_ascii_case(&q[qi]) {
-            qi += 1;
-        }
     }
-    if qi == q.len() {
-        return Some(ACRONYM + BONUS_SPAN * q.len() as u32 / words.max(1));
+    if initials == q.len() {
+        return Some(ACRONYM + bonus(q.len(), words));
     }
-
-    if t.windows(q.len()).any(|w| w.eq_ignore_ascii_case(q)) {
-        return Some(SUBSTRING + BONUS_SPAN * q.len() as u32 / t.len() as u32);
+    if substring {
+        return Some(SUBSTRING + bonus(q.len(), t.len()));
     }
-
-    let span = last - first + 1;
-    let gaps = span - q.len();
-    let penalty = (BONUS_SPAN * gaps as u32 / t.len() as u32).min(BONUS_SPAN);
-    Some(SUBSEQUENCE + BONUS_SPAN - penalty)
+    Some(subsequence_score(earliest - first, t.len()))
 }
 
 fn is_word_start_ascii(t: &[u8], i: usize) -> bool {
@@ -108,92 +254,10 @@ fn is_word_start_ascii(t: &[u8], i: usize) -> bool {
         || (t[i - 1].is_ascii_lowercase() && t[i].is_ascii_uppercase())
 }
 
-fn score_chars(q: &[char], t: &[char], starts: &[bool]) -> Option<u32> {
-    if q.len() > t.len() {
-        return None;
-    }
-    if q.len() == t.len() && q == t {
-        return Some(EXACT);
-    }
-    if t.starts_with(q) {
-        return Some(PREFIX + BONUS_SPAN * q.len() as u32 / t.len() as u32);
-    }
-    if t.len() > q.len() {
-        for i in 1..=t.len() - q.len() {
-            if starts[i] && t[i..i + q.len()] == *q {
-                return Some(WORD_PREFIX + BONUS_SPAN * q.len() as u32 / t.len() as u32);
-            }
-        }
-    }
-
-    let mut qi = 0;
-    let mut words = 0u32;
-    for (i, &start) in starts.iter().enumerate() {
-        if !start {
-            continue;
-        }
-        words += 1;
-        if qi < q.len() && t[i] == q[qi] {
-            qi += 1;
-        }
-    }
-    if qi == q.len() {
-        return Some(ACRONYM + BONUS_SPAN * q.len() as u32 / words.max(1));
-    }
-
-    if t.windows(q.len()).any(|w| w == q) {
-        return Some(SUBSTRING + BONUS_SPAN * q.len() as u32 / t.len() as u32);
-    }
-
-    let mut qi = 0;
-    let mut first = 0usize;
-    let mut last = 0usize;
-    for (i, &c) in t.iter().enumerate() {
-        if qi < q.len() && c == q[qi] {
-            if qi == 0 {
-                first = i;
-            }
-            last = i;
-            qi += 1;
-            if qi == q.len() {
-                break;
-            }
-        }
-    }
-    if qi != q.len() {
-        return None;
-    }
-    let span = last - first + 1;
-    let gaps = span - q.len();
-    let penalty = (BONUS_SPAN * gaps as u32 / t.len() as u32).min(BONUS_SPAN);
-    Some(SUBSEQUENCE + BONUS_SPAN - penalty)
-}
-
-struct Normalized {
-    chars: Vec<char>,
-    starts: Vec<bool>,
-}
-
-fn normalize(s: &str) -> Normalized {
-    let mut chars = Vec::with_capacity(s.len());
-    let mut starts = Vec::with_capacity(s.len());
-    let mut prev_raw: Option<char> = None;
-    let mut after_sep = true;
-    for raw in s.chars() {
-        let Some(folded) = fold_char(raw) else {
-            continue;
-        };
-        let camel = prev_raw.is_some_and(|p| p.is_lowercase() && raw.is_uppercase());
-        let start = chars.is_empty() || after_sep || camel;
-        chars.push(folded);
-        starts.push(start);
-        after_sep = !folded.is_alphanumeric();
-        prev_raw = Some(raw);
-    }
-    Normalized { chars, starts }
-}
-
 fn fold_char(c: char) -> Option<char> {
+    if c.is_ascii() {
+        return Some(c.to_ascii_lowercase());
+    }
     if is_combining_mark(c) {
         return None;
     }
@@ -250,11 +314,69 @@ mod tests {
     }
 
     #[test]
+    fn prepared_queries_keep_the_same_tiers_across_ascii_and_unicode() {
+        for raw in ["AB", "Áb", "a\u{301}b"] {
+            let query = Query::new(raw);
+            for (text, expected, contiguous) in [
+                ("ab", Some(EXACT), true),
+                ("A\u{301}B", Some(EXACT), true),
+                ("Ábc", Some(PREFIX + 666), true),
+                ("xab Ab", Some(WORD_PREFIX + 333), true),
+                ("xa\u{301}b Áb", Some(WORD_PREFIX + 333), true),
+                ("axBy ab", Some(WORD_PREFIX + 285), true),
+                ("aabB", Some(ACRONYM + 999), true),
+                ("áa\u{301}bB", Some(ACRONYM + 999), true),
+                ("á\u{301}By", Some(PREFIX + 666), true),
+                ("áx\u{301}By c", Some(ACRONYM + 666), false),
+                ("xaab", Some(SUBSTRING + 499), true),
+                ("xááb", Some(SUBSTRING + 499), true),
+                ("axaabx", Some(SUBSTRING + 333), true),
+                ("xaxxb", Some(SUBSEQUENCE + 600), false),
+                ("xáxxb", Some(SUBSEQUENCE + 600), false),
+                ("á\u{301}", None, false),
+                ("", None, false),
+            ] {
+                assert_eq!(query.score(text), expected, "{raw:?} in {text:?}");
+                assert_eq!(query.contains(text), contiguous, "{raw:?} in {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_and_combining_only_queries_have_distinct_scores() {
+        let empty = Query::new("");
+        let marks = Query::new("\u{301}\u{20dd}");
+        for (text, expected) in [
+            ("", EXACT),
+            ("\u{300}", EXACT),
+            ("a", PREFIX),
+            ("é", PREFIX),
+        ] {
+            assert_eq!(empty.score(text), Some(0));
+            assert_eq!(marks.score(text), Some(expected));
+            assert!(empty.contains(text));
+            assert!(marks.contains(text));
+        }
+    }
+
+    #[test]
+    fn non_ascii_query_can_overlap_a_failed_match() {
+        let query = Query::new("Жя");
+        assert_eq!(query.score("жж\u{301}Я"), Some(ACRONYM + 999));
+        assert!(query.contains("жж\u{301}Я"));
+        assert_eq!(query.score("zhya"), None);
+        assert!(!query.contains("zhya"));
+    }
+
+    #[test]
     fn case_and_diacritics_ignored() {
         assert_eq!(score("cafe", "Café"), Some(EXACT));
         assert_eq!(score("RESUME", "Résumé"), Some(EXACT));
         assert_eq!(score("cafe", "cafe\u{0301}"), Some(EXACT));
-        assert_eq!(score("VSC", "Visual Studio Code").unwrap(), score("vsc", "Visual Studio Code").unwrap());
+        assert_eq!(
+            score("VSC", "Visual Studio Code").unwrap(),
+            score("vsc", "Visual Studio Code").unwrap()
+        );
         assert!(score("github", "GitHub Desktop").is_some());
         assert!(score("desktop", "GitHub Desktop").is_some());
     }

@@ -2,7 +2,11 @@ use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
-    sync::mpsc::Sender,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc::Sender,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -12,21 +16,24 @@ use snap_core::{
     engine::Engine,
     frecency::Frecency,
     fuzzy,
-    model::{Action, App as AppEntry, Effect, Item, View},
+    model::{Action, App as AppEntry, Effect, Item, Section, View},
     script, storage,
 };
 use snap_win::{
-    Pane, apps, files, gpu, host::{self, Host, HostEvent}, icon::Rgba, input, launcher::Launcher, shell, system, window,
+    Pane, apps, files, gpu,
+    host::{self, Host, HostEvent},
+    icon::Rgba,
+    input,
+    launcher::Launcher,
+    shell, system, window,
 };
 use zgx::{
     compose::{NodeHandle, RowAlign, VariableHeights},
     reactive::{Effect as ReactiveEffect, Runtime, Signal},
 };
-use zgx_desktop::{
-    DisplayInfo, RemoteWake, TaskSpawner, WindowFactory, WindowHandle,
-};
+use zgx_desktop::{DisplayInfo, RemoteWake, TaskSpawner, WindowFactory, WindowHandle};
 
-use crate::icons::IconCache;
+use crate::{file_search::Searches, icons::IconCache, snapshot::SnapshotSaver};
 
 pub const WIDTH: f32 = 750.;
 pub const HEIGHT: f32 = 480.;
@@ -56,8 +63,18 @@ pub struct Paths {
 pub enum Incoming {
     Host(HostEvent),
     Apps(Vec<AppEntry>),
-    Files { generation: u64, files: Vec<PathBuf> },
-    Icon { name: String, rgba: Option<Rgba> },
+    Files {
+        generation: u64,
+        files: Vec<PathBuf>,
+    },
+    FileResults {
+        generation: u64,
+        sections: Vec<Section>,
+    },
+    Icon {
+        name: String,
+        rgba: Option<Rgba>,
+    },
     Paste(Result<(), String>),
     SaveError(String),
 }
@@ -119,7 +136,7 @@ pub struct App {
     pub rows: Signal<Vec<Row>>,
     pub selection: Signal<usize>,
     pub panel_open: Signal<bool>,
-    pub panel_actions: Signal<Vec<Action>>,
+    pub panel_actions: Signal<Rc<[Action]>>,
     pub panel_selection: Signal<usize>,
     pub status: Signal<Option<String>>,
     pub list_offset: Signal<f32>,
@@ -149,14 +166,17 @@ pub struct App {
     last_foreground: Cell<Option<isize>>,
     scanning_apps: Cell<bool>,
     last_scan: Cell<Option<Instant>>,
-    files_generation: Cell<u64>,
+    files_generation: Arc<AtomicU64>,
+    searches: Searches,
+    file_search_pending: Cell<bool>,
+    deferred_action: Cell<Option<usize>>,
     last_pointer: Cell<Option<(f32, f32)>>,
     pointer_moved: Cell<bool>,
     last_query: RefCell<String>,
     last_panel_query: RefCell<String>,
     effects: RefCell<Vec<ReactiveEffect>>,
-    history_saver: HistorySaver,
-    frecency_saver: FrecencySaver,
+    history_saver: SnapshotSaver<History>,
+    frecency_saver: SnapshotSaver<Frecency>,
 }
 
 impl App {
@@ -178,8 +198,37 @@ impl App {
             create_clipboard,
             create_frecency,
         } = init;
-        let history_saver = HistorySaver::spawn(paths.clipboard.clone(), tx.clone(), wake.clone());
-        let frecency_saver = FrecencySaver::spawn(paths.frecency.clone(), tx.clone(), wake.clone());
+        let clipboard = paths.clipboard.clone();
+        let frecency = paths.frecency.clone();
+        let report_save_error = {
+            let tx = tx.clone();
+            let wake = wake.clone();
+            move |error| {
+                let _ = tx.send(Incoming::SaveError(error));
+                wake.wake();
+            }
+        };
+        let history_saver = SnapshotSaver::spawn(
+            "clipboard",
+            move |value| storage::save_snapshot(&clipboard, value),
+            report_save_error.clone(),
+        );
+        let frecency_saver = SnapshotSaver::spawn(
+            "frecency",
+            move |value| storage::save_snapshot(&frecency, value),
+            report_save_error,
+        );
+        let searches = {
+            let tx = tx.clone();
+            let wake = wake.clone();
+            Searches::spawn(move |generation, sections| {
+                let _ = tx.send(Incoming::FileResults {
+                    generation,
+                    sections,
+                });
+                wake.wake();
+            })
+        };
         let status = if startup_errors.is_empty() {
             None
         } else {
@@ -196,7 +245,7 @@ impl App {
             rows: runtime.signal(Vec::new()),
             selection: runtime.signal(0_usize),
             panel_open: runtime.signal(false),
-            panel_actions: runtime.signal(Vec::new()),
+            panel_actions: runtime.signal(Rc::default()),
             panel_selection: runtime.signal(0_usize),
             status: runtime.signal(status),
             list_offset: runtime.signal(0.0_f32),
@@ -226,7 +275,10 @@ impl App {
             last_foreground: Cell::new(None),
             scanning_apps: Cell::new(false),
             last_scan: Cell::new(None),
-            files_generation: Cell::new(0),
+            files_generation: Arc::new(AtomicU64::new(0)),
+            searches,
+            file_search_pending: Cell::new(false),
+            deferred_action: Cell::new(None),
             last_pointer: Cell::new(None),
             pointer_moved: Cell::new(false),
             last_query: RefCell::new(String::new()),
@@ -261,7 +313,7 @@ impl App {
         let weak = Rc::downgrade(self);
         let effect = self.runtime.effect(move || {
             if let Some(app) = weak.upgrade() {
-                let _ = app.query.get();
+                app.query.with(|_| ());
                 app.sync_query();
             }
         });
@@ -269,7 +321,7 @@ impl App {
         let weak = Rc::downgrade(self);
         let effect = self.runtime.effect(move || {
             if let Some(app) = weak.upgrade() {
-                let _ = app.panel_query.get();
+                app.panel_query.with(|_| ());
                 app.sync_panel_query();
             }
         });
@@ -443,10 +495,9 @@ impl App {
         let handle = field.borrow().clone();
         if let Some(handle) = handle {
             handle.focus();
-            let delayed = handle.clone();
             self.tasks.spawn(async move {
                 zgx::timer::sleep(Duration::from_millis(35)).await;
-                delayed.focus();
+                handle.focus();
             });
         }
     }
@@ -458,15 +509,36 @@ impl App {
                 self.scanning_apps.set(false);
                 self.last_scan.set(Some(Instant::now()));
                 let mut engine = self.engine.borrow_mut();
-                engine.sources.apps = apps;
-                engine.rebuild();
-                drop(engine);
-                self.refresh(false);
+                if engine.sources.apps != apps {
+                    engine.sources.apps = apps;
+                    engine.rebuild();
+                    drop(engine);
+                    if self.current_view() == View::Root {
+                        self.refresh(false);
+                    }
+                }
             }
             Incoming::Files { generation, files } => {
-                if generation == self.files_generation.get() {
-                    self.engine.borrow_mut().sources.files = files;
+                if generation != self.files_generation.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Err(error) = self.searches.replace(files) {
+                    self.report_error(error);
+                } else if self.current_view() == View::Files {
                     self.refresh(false);
+                }
+            }
+            Incoming::FileResults {
+                generation,
+                sections,
+            } => {
+                if self.current_view() != View::Files || !self.searches.is_current(generation) {
+                    return;
+                }
+                self.file_search_pending.set(false);
+                self.apply_sections(sections, false);
+                if let Some(index) = self.deferred_action.take() {
+                    self.run_action(index);
                 }
             }
             Incoming::Icon { name, rgba } => {
@@ -514,10 +586,7 @@ impl App {
         }
         let changed = {
             let mut engine = self.engine.borrow_mut();
-            engine
-                .sources
-                .history
-                .push(&text, now_secs(), max)
+            engine.sources.history.push(&text, now_secs(), max)
         };
         if changed {
             self.save_history();
@@ -532,48 +601,63 @@ impl App {
     }
 
     fn sync_panel_query(&self) {
-        let query = self.panel_query.with_untracked(Clone::clone);
-        if *self.last_panel_query.borrow() != query {
-            *self.last_panel_query.borrow_mut() = query;
+        if query_changed(&self.panel_query, &self.last_panel_query) {
             self.refresh_panel(true);
         }
     }
 
     fn sync_query(&self) {
-        let query = self.query.with_untracked(Clone::clone);
-        let changed = {
-            let mut last = self.last_query.borrow_mut();
-            if *last == query {
-                false
-            } else {
-                *last = query;
-                true
-            }
-        };
-        if changed {
+        if query_changed(&self.query, &self.last_query) {
             self.selection.set(0);
-            self.list_offset.set(0.0);
             self.refresh(true);
         }
     }
 
     fn refresh(&self, reset_scroll: bool) {
         let view = self.current_view();
-        let query = self.query.with_untracked(Clone::clone);
-        let sections = {
-            let engine = self.engine.borrow();
-            engine.search(view, &query, now_secs())
-        };
-        let mut items = Vec::new();
-        let mut rows = Vec::new();
+        if view == View::Files {
+            if reset_scroll {
+                self.list_offset.set(0.0);
+                self.deferred_action.set(None);
+            }
+            let query = self.query.with_untracked(Clone::clone);
+            let usage = self.engine.borrow().sources.frecency.clone();
+            self.file_search_pending.set(true);
+            if let Err(error) = self.searches.search(query, usage) {
+                self.file_search_pending.set(false);
+                self.apply_sections(Vec::new(), true);
+                self.report_error(error);
+            }
+            return;
+        }
+        let sections = self
+            .query
+            .with_untracked(|query| self.engine.borrow().search(view, query, now_secs()));
+        self.apply_sections(sections, reset_scroll);
+    }
+
+    fn apply_sections(&self, sections: Vec<Section>, reset_scroll: bool) {
+        let len = sections
+            .iter()
+            .map(|section| section.items.len())
+            .sum::<usize>();
+        let mut items = Vec::with_capacity(len);
+        let mut rows = Vec::with_capacity(len + sections.len());
         for section in sections {
             if section.items.is_empty() {
                 continue;
             }
-            rows.push(Row { kind: RowKind::Header(section.title), item_index: None });
+            rows.push(Row {
+                kind: RowKind::Header(section.title),
+                item_index: None,
+            });
             for item in section.items {
                 rows.push(Row {
-                    kind: if item.kind == "Calculator" { RowKind::Answer } else { RowKind::Item },
+                    kind: if item.kind == "Calculator" {
+                        RowKind::Answer
+                    } else {
+                        RowKind::Item
+                    },
                     item_index: Some(items.len()),
                 });
                 items.push(item);
@@ -585,9 +669,8 @@ impl App {
         if let Err(e) = self.heights.replace(heights) {
             self.push_error(format!("Layout: {e}"));
         }
-        let len = self.items.with_untracked(Vec::len);
         let old = self.selection.with_untracked(|s| *s);
-        let next = if len == 0 { 0 } else { old.min(len - 1) };
+        let next = old.min(len.saturating_sub(1));
         if next != old {
             self.selection.set(next);
         }
@@ -601,51 +684,31 @@ impl App {
 
     fn refresh_panel(&self, reset_selection: bool) {
         if !self.panel_open.with_untracked(|open| *open) {
-            self.panel_actions.set(Vec::new());
-            self.panel_selection.set(0);
             return;
         }
-        let Some(item) = self.selected_item_untracked() else {
-            self.panel_actions.set(Vec::new());
-            self.panel_selection.set(0);
-            return;
-        };
-        let query = self.panel_query.with_untracked(Clone::clone);
-        let trimmed = query.trim();
-        let mut scored: Vec<(u32, usize, Action)> = item
-            .actions
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, action)| {
-                if trimmed.is_empty() {
-                    Some((0, index, action))
-                } else {
-                    fuzzy::score(trimmed, &action.title).map(|score| (score, index, action))
-                }
+        let actions = self
+            .with_selected_untracked(|item| {
+                self.panel_query
+                    .with_untracked(|query| filtered_actions(&item.actions, query.trim()))
             })
-            .collect();
-        if !trimmed.is_empty() {
-            scored.sort_by_key(|(score, index, _)| (std::cmp::Reverse(*score), *index));
-        }
-        let actions: Vec<Action> = scored.into_iter().map(|(_, _, action)| action).collect();
+            .unwrap_or_default();
         let len = actions.len();
         self.panel_actions.set(actions);
         let old = self.panel_selection.with_untracked(|s| *s);
-        let next = if len == 0 {
-            0
-        } else if reset_selection {
+        let next = if reset_selection {
             0
         } else {
-            old.min(len - 1)
+            old.min(len.saturating_sub(1))
         };
         if next != old {
             self.panel_selection.set(next);
         }
     }
 
-    fn selected_item_untracked(&self) -> Option<Item> {
+    fn with_selected_untracked<R>(&self, read: impl FnOnce(&Item) -> R) -> Option<R> {
         let index = self.selection.with_untracked(|s| *s);
-        self.items.with_untracked(|items| items.get(index).cloned())
+        self.items
+            .with_untracked(|items| items.get(index).map(read))
     }
 
     /// `read` of the selected item, following it.
@@ -655,28 +718,24 @@ impl App {
     }
 
     pub fn preview_text(&self) -> String {
-        let Some(item) = self.with_selected(Item::clone) else {
-            return String::new();
-        };
-        let mut best: Option<String> = None;
-        for action in &item.actions {
-            let text = match &action.effect {
-                Effect::Copy(text) | Effect::Paste(text) => Some(text),
-                _ => None,
-            };
-            if let Some(text) = text
-                && best.as_ref().is_none_or(|b| text.len() > b.len())
-            {
-                best = Some(text.clone());
+        self.with_selected(|item| {
+            // max_by_key keeps the last tie; prefer the first action in menu order.
+            let best = item
+                .actions
+                .iter()
+                .rev()
+                .filter_map(|action| match &action.effect {
+                    Effect::Copy(text) | Effect::Paste(text) => Some(text),
+                    _ => None,
+                })
+                .max_by_key(|text| text.len());
+            match best {
+                Some(text) => text.to_string(),
+                None if item.subtitle.is_empty() => item.title.clone(),
+                None => format!("{}\n{}", item.title, item.subtitle),
             }
-        }
-        if let Some(text) = best {
-            text
-        } else if item.subtitle.is_empty() {
-            item.title
-        } else {
-            format!("{}\n{}", item.title, item.subtitle)
-        }
+        })
+        .unwrap_or_default()
     }
 
     /// What Enter runs now: the open menu's action, else the item's first.
@@ -695,21 +754,34 @@ impl App {
         if self.panel_open.with_untracked(|open| *open) {
             self.run_panel_action(self.panel_selection.with_untracked(|s| *s));
         } else {
-            self.run_primary();
+            self.run_action(0);
         }
     }
 
-    /// The clip a clipboard row stands for.
-    pub fn clip(&self, item: &Item) -> Option<Clip> {
+    /// Read a clipboard row's metadata without copying the saved text.
+    pub fn with_clip<R>(&self, item: &Item, read: impl FnOnce(&Clip) -> R) -> Option<R> {
         let id: u64 = item.id.strip_prefix("clip:")?.parse().ok()?;
-        self.engine.borrow().sources.history.iter().find(|clip| clip.id == id).cloned()
+        self.engine
+            .borrow()
+            .sources
+            .history
+            .iter()
+            .find(|clip| clip.id == id)
+            .map(read)
     }
 
     pub fn enter_view(&self, view: View) {
+        if self.file_search_pending.replace(false) {
+            self.searches.cancel();
+        }
+        self.deferred_action.set(None);
         self.panel_open.set(false);
-        self.panel_actions.set(Vec::new());
+        self.panel_actions.set(Rc::default());
         self.panel_selection.set(0);
         self.view.set(view);
+        if view == View::Files {
+            self.apply_sections(Vec::new(), true);
+        }
         self.last_query.borrow_mut().clear();
         self.query.set(String::new());
         self.selection.set(0);
@@ -729,23 +801,28 @@ impl App {
         if cx.phase == EventPhase::Bubble {
             return;
         }
-        let (key, modifiers, repeat) = match &cx.event {
-            InputEvent::KeyDown {
-                key,
-                modifiers,
-                repeat,
-            } => (key.clone(), *modifiers, *repeat),
-            _ => return,
+        let InputEvent::KeyDown {
+            key,
+            modifiers,
+            repeat,
+        } = &cx.event
+        else {
+            return;
         };
         self.sync_query();
         self.sync_panel_query();
-        if self.handle_key(&key, modifiers, repeat) {
+        if self.handle_key(key, *modifiers, *repeat) {
             cx.prevent_default();
             cx.stop_propagation();
         }
     }
 
-    fn handle_key(&self, key: &zgx::input::Key, modifiers: zgx::input::Modifiers, repeat: bool) -> bool {
+    fn handle_key(
+        &self,
+        key: &zgx::input::Key,
+        modifiers: zgx::input::Modifiers,
+        repeat: bool,
+    ) -> bool {
         use zgx::input::Key;
         let ctrl = modifiers.control;
         if self.panel_open.with_untracked(|open| *open) {
@@ -798,11 +875,7 @@ impl App {
             }
             Key::Enter => {
                 if !repeat {
-                    if ctrl {
-                        self.run_secondary();
-                    } else {
-                        self.run_primary();
-                    }
+                    self.run_action(usize::from(ctrl));
                 }
                 true
             }
@@ -847,14 +920,17 @@ impl App {
     }
 
     pub fn toggle_panel(&self) {
+        if self.file_search_pending.get() {
+            return;
+        }
         if self.panel_open.with_untracked(|open| *open) {
             self.close_panel();
             return;
         }
-        let Some(item) = self.selected_item_untracked() else {
-            return;
-        };
-        if item.actions.is_empty() {
+        if self
+            .with_selected_untracked(|item| item.actions.is_empty())
+            .unwrap_or(true)
+        {
             return;
         }
         self.panel_query.set(String::new());
@@ -868,7 +944,7 @@ impl App {
             return;
         }
         self.panel_open.set(false);
-        self.panel_actions.set(Vec::new());
+        self.panel_actions.set(Rc::default());
         self.panel_selection.set(0);
         self.focus_field();
     }
@@ -906,7 +982,7 @@ impl App {
     }
 
     fn move_panel_selection(&self, delta: isize) {
-        let len = self.panel_actions.with_untracked(Vec::len);
+        let len = self.panel_actions.with_untracked(|actions| actions.len());
         if len == 0 {
             return;
         }
@@ -921,10 +997,9 @@ impl App {
 
     fn scroll_to_selected(&self) {
         let selected = self.selection.with_untracked(|s| *s);
-        let row = self.rows.with_untracked(|rows| {
-            rows.iter()
-                .position(|row| row.item_index == Some(selected))
-        });
+        let row = self
+            .rows
+            .with_untracked(|rows| rows.iter().position(|row| row.item_index == Some(selected)));
         if let Some(row) = row
             && let Some(handle) = self.main_list.borrow().as_ref()
             && handle.is_mounted()
@@ -933,47 +1008,47 @@ impl App {
         }
     }
 
-    fn run_primary(&self) {
-        let Some(item) = self.selected_item_untracked() else {
+    fn run_action(&self, index: usize) {
+        // Enter may arrive before the worker. Never dispatch an earlier query's row.
+        if self.file_search_pending.get() {
+            self.deferred_action.set(Some(index));
             return;
-        };
-        let Some(action) = item.actions.first().cloned() else {
-            return;
-        };
-        self.run_item_action(item.id, action, self.current_view());
-    }
-
-    fn run_secondary(&self) {
-        let Some(item) = self.selected_item_untracked() else {
-            return;
-        };
-        let Some(action) = item.actions.get(1).cloned() else {
-            return;
-        };
-        self.run_item_action(item.id, action, self.current_view());
+        }
+        let selected = self.with_selected_untracked(|item| {
+            item.actions
+                .get(index)
+                .map(|action| (item.id.clone(), action.effect.clone()))
+        });
+        if let Some(Some((id, effect))) = selected {
+            self.run_item_action(id, effect, self.current_view());
+        }
     }
 
     fn run_panel_action(&self, index: usize) {
-        let Some(action) = self
+        if self.file_search_pending.get() {
+            return;
+        }
+        let Some(effect) = self
             .panel_actions
-            .with_untracked(|actions| actions.get(index).cloned())
+            .with_untracked(|actions| actions.get(index).map(|action| action.effect.clone()))
         else {
             return;
         };
-        let Some(item) = self.selected_item_untracked() else {
+        let Some(id) = self.with_selected_untracked(|item| item.id.clone()) else {
             return;
         };
         let view = self.current_view();
         self.close_panel();
-        self.run_item_action(item.id, action, view);
+        self.run_item_action(id, effect, view);
     }
 
-    fn run_item_action(&self, item_id: String, action: Action, from_view: View) {
+    fn run_item_action(&self, item_id: String, effect: Effect, from_view: View) {
         self.status.set(None);
         self.record_use(&item_id);
         // "Search Files" offered for what was typed: it goes along.
-        let carried = (item_id == "web:search-files").then(|| self.query.with_untracked(Clone::clone));
-        self.run_effect(action.effect, from_view);
+        let carried =
+            (item_id == "web:search-files").then(|| self.query.with_untracked(Clone::clone));
+        self.run_effect(effect, from_view);
         if let Some(query) = carried {
             self.query.set(query);
             self.sync_query();
@@ -1024,13 +1099,19 @@ impl App {
                 }
             }
             Effect::Paste(text) => {
-                let expanded = if from_view == View::Snippets {
-                    let clipboard = input::clipboard_text().unwrap_or_default();
-                    expand_snippet(&text, &clipboard, shell::local_time())
+                let expanded;
+                let content = if from_view == View::Snippets && text.contains('{') {
+                    let clipboard = if text.contains("{clipboard}") {
+                        input::clipboard_text().unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    expanded = expand_snippet(&text, &clipboard, shell::local_time());
+                    expanded.as_str()
                 } else {
-                    text
+                    text.as_ref()
                 };
-                if let Err(e) = input::set_clipboard_text(&expanded) {
+                if let Err(e) = input::set_clipboard_text(content) {
                     self.report_error(format!("Clipboard failed: {e}"));
                     return;
                 }
@@ -1096,14 +1177,20 @@ impl App {
             }
             Effect::OpenSettings => self.open_settings(),
             Effect::EditConfig => {
-                let path = self.paths.config.clone();
-                if let Err(e) = shell::open(&path.to_string_lossy()) {
+                if let Err(e) = shell::open(&self.paths.config.to_string_lossy()) {
                     self.report_error(format!("Open config failed: {e}"));
                 }
             }
             Effect::Reload => self.reload(),
             Effect::Quit => {
                 self.host.borrow_mut().take();
+                self.files_generation.fetch_add(1, Ordering::Relaxed);
+                self.searches.cancel();
+                for result in [self.history_saver.close(), self.frecency_saver.close()] {
+                    if let Err(message) = result {
+                        shell::error_box(&message);
+                    }
+                }
                 self.windows.quit();
             }
         }
@@ -1157,13 +1244,17 @@ impl App {
     }
 
     fn spawn_files_index(&self) {
-        let generation = self.files_generation.get().wrapping_add(1);
-        self.files_generation.set(generation);
+        let current = self.files_generation.clone();
+        let generation = current.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         let roots = self.engine.borrow().sources.config.file_roots.clone();
         let tx = self.tx.clone();
         let wake = self.wake.clone();
         std::thread::spawn(move || {
-            let files = files::index(&roots, FILE_INDEX_LIMIT);
+            let Some(files) = files::index_cancellable(&roots, FILE_INDEX_LIMIT, || {
+                current.load(Ordering::Relaxed) != generation
+            }) else {
+                return;
+            };
             let _ = tx.send(Incoming::Files { generation, files });
             wake.wake();
         });
@@ -1171,7 +1262,12 @@ impl App {
 
     /// The settings window, in front: the one open already, if any.
     fn open_settings(&self) {
-        let open = self.settings.borrow().as_ref().filter(|window| !window.is_closed()).cloned();
+        let open = self
+            .settings
+            .borrow()
+            .as_ref()
+            .filter(|window| !window.is_closed())
+            .cloned();
         if open.is_none()
             && let Some(app) = self.this.upgrade()
         {
@@ -1190,36 +1286,62 @@ impl App {
     /// changed, says what is in the way.
     pub fn change_config(&self, change: impl FnOnce(&mut Config)) -> Result<(), String> {
         // What the file says by now: it may have been edited by hand since.
-        let old = match storage::load::<Config>(&self.paths.config) {
+        let mut config = match storage::load::<Config>(&self.paths.config) {
             Ok(config) => config.unwrap_or_else(|| self.config()),
-            Err(e) => return Err(format!("Can't read your settings file, so nothing was changed. {e}")),
+            Err(e) => {
+                return Err(format!(
+                    "Can't read your settings file, so nothing was changed. {e}"
+                ));
+            }
         };
-        let mut config = old.clone();
+        let old_hotkey = config.hotkey.clone();
+        let old_login = config.launch_at_login;
         change(&mut config);
-        if config.hotkey != old.hotkey {
+        let hotkey_changed = config.hotkey != old_hotkey;
+        let login_changed = config.launch_at_login != old_login;
+        if hotkey_changed {
             self.use_hotkey(&config.hotkey)?;
         }
-        if config.launch_at_login != old.launch_at_login {
-            shell::set_launch_at_login(config.launch_at_login)
-                .map_err(|e| format!("Windows refused to change its startup apps: {e}"))?;
+        if login_changed && let Err(e) = shell::set_launch_at_login(config.launch_at_login) {
+            if hotkey_changed {
+                let _ = self.use_hotkey(&old_hotkey);
+            }
+            return Err(format!("Windows refused to change its startup apps: {e}"));
         }
         if let Err(e) = storage::save(&self.paths.config, &config) {
-            // As it was: what is in use is what the file says.
-            if config.hotkey != old.hotkey {
-                let _ = self.use_hotkey(&old.hotkey);
+            if hotkey_changed {
+                let _ = self.use_hotkey(&old_hotkey);
             }
-            if config.launch_at_login != old.launch_at_login {
-                let _ = shell::set_launch_at_login(old.launch_at_login);
+            if login_changed {
+                let _ = shell::set_launch_at_login(old_login);
             }
             return Err(format!("Couldn't save your settings: {e}"));
         }
         self.appearance.set(config.appearance);
-        {
-            let mut engine = self.engine.borrow_mut();
-            engine.sources.config = config;
+        let mut engine = self.engine.borrow_mut();
+        let old = &engine.sources.config;
+        let links_changed = old.quicklinks != config.quicklinks;
+        let roots_changed = old.file_roots != config.file_roots;
+        let refresh = match self.current_view() {
+            View::Root => {
+                links_changed
+                    || old.aliases != config.aliases
+                    || old.web_searches != config.web_searches
+            }
+            View::Snippets => old.snippets != config.snippets,
+            _ => false,
+        };
+        engine.sources.config = config;
+        if links_changed {
             engine.rebuild();
         }
-        self.refresh(false);
+        drop(engine);
+        if refresh {
+            self.refresh(false);
+        }
+        if roots_changed {
+            self.spawn_files_index();
+        }
         Ok(())
     }
 
@@ -1245,7 +1367,9 @@ impl App {
 
     fn use_hotkey(&self, hotkey: &str) -> Result<(), String> {
         let host = self.host.borrow();
-        let host = host.as_ref().ok_or("SnapLauncher's background part isn't running. Restart it.")?;
+        let host = host
+            .as_ref()
+            .ok_or("SnapLauncher's background part isn't running. Restart it.")?;
         host.set_hotkey(hotkey).map_err(|e| {
             if host::is_taken(&e) {
                 format!("Another app already uses {hotkey}. Try a different shortcut.")
@@ -1269,16 +1393,16 @@ impl App {
 
     /// Puts back the hotkey `pause_hotkey` let go of.
     pub fn resume_hotkey(&self) -> Result<(), String> {
-        self.use_hotkey(&self.config().hotkey)
+        self.use_hotkey(&self.engine.borrow().sources.config.hotkey)
     }
 
     pub fn open_path(&self, path: &Path) -> Result<(), String> {
-        shell::open(&path.to_string_lossy()).map_err(|e| format!("Couldn't open {}: {e}", path.display()))
+        shell::open(&path.to_string_lossy())
+            .map_err(|e| format!("Couldn't open {}: {e}", path.display()))
     }
 
     fn reload(&self) {
-        let current = self.engine.borrow().sources.config.clone();
-        let (config, error) = load_config(&self.paths.config, &current);
+        let (config, error) = load_config(&self.paths.config, || self.config());
         let mut errors = Vec::new();
         if let Some(error) = error {
             errors.push(error);
@@ -1287,14 +1411,6 @@ impl App {
             errors.push(format!("{}: {e}", self.paths.scripts.display()));
         }
         let scripts = script::discover(&self.paths.scripts);
-        {
-            let mut engine = self.engine.borrow_mut();
-            engine.sources.config = config.clone();
-            engine.sources.scripts = scripts;
-            engine.rebuild();
-        }
-        self.appearance.set(config.appearance);
-        self.refresh(false);
         if let Some(host) = self.host.borrow().as_ref() {
             if let Err(e) = host.set_hotkey(&config.hotkey) {
                 errors.push(format!("Hotkey {:?}: {e}", config.hotkey));
@@ -1304,6 +1420,17 @@ impl App {
         }
         if let Err(e) = shell::set_launch_at_login(config.launch_at_login) {
             errors.push(format!("Launch at login: {e}"));
+        }
+        let appearance = config.appearance;
+        {
+            let mut engine = self.engine.borrow_mut();
+            engine.sources.config = config;
+            engine.sources.scripts = scripts;
+            engine.rebuild();
+        }
+        self.appearance.set(appearance);
+        if matches!(self.current_view(), View::Root | View::Snippets) {
+            self.refresh(false);
         }
         self.spawn_files_index();
         if errors.is_empty() {
@@ -1323,11 +1450,11 @@ impl App {
     }
 
     pub fn click_item(&self, index: usize) {
-        if index >= self.items.with_untracked(Vec::len) {
+        if self.file_search_pending.get() || index >= self.items.with_untracked(Vec::len) {
             return;
         }
         self.selection.set(index);
-        self.run_primary();
+        self.run_action(0);
     }
 
     pub fn select_panel_hover(&self, index: usize) {
@@ -1341,9 +1468,35 @@ impl App {
     }
 }
 
+fn query_changed(query: &Signal<String>, last: &RefCell<String>) -> bool {
+    query.with_untracked(|query| {
+        let mut last = last.borrow_mut();
+        if *last == *query {
+            return false;
+        }
+        last.clone_from(query);
+        true
+    })
+}
+
+fn filtered_actions(actions: &[Action], query: &str) -> Rc<[Action]> {
+    if query.is_empty() {
+        return Rc::from(actions);
+    }
+    let mut matches: Vec<_> = actions
+        .iter()
+        .filter_map(|action| fuzzy::score(query, &action.title).map(|score| (score, action)))
+        .collect();
+    matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    matches
+        .into_iter()
+        .map(|(_, action)| action.clone())
+        .collect()
+}
+
 /// Read and validate config.json, writing defaults when it is missing.
 /// A malformed file falls back without being overwritten.
-pub fn load_config(path: &Path, fallback: &Config) -> (Config, Option<String>) {
+pub fn load_config(path: &Path, fallback: impl FnOnce() -> Config) -> (Config, Option<String>) {
     match storage::load::<Config>(path) {
         Ok(Some(config)) => (config, None),
         Ok(None) => {
@@ -1353,7 +1506,7 @@ pub fn load_config(path: &Path, fallback: &Config) -> (Config, Option<String>) {
                 .map(|e| format!("Save config: {e}"));
             (config, error)
         }
-        Err(e) => (fallback.clone(), Some(e.to_string())),
+        Err(e) => (fallback(), Some(e.to_string())),
     }
 }
 
@@ -1374,58 +1527,27 @@ pub fn view_name(view: View) -> &'static str {
     }
 }
 
-struct HistorySaver {
-    tx: Sender<History>,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl HistorySaver {
-    fn spawn(path: PathBuf, tx: Sender<Incoming>, wake: RemoteWake) -> Self {
-        let (send, recv) = std::sync::mpsc::channel::<History>();
-        std::thread::spawn(move || {
-            while let Ok(mut latest) = recv.recv() {
-                while let Ok(next) = recv.try_recv() {
-                    latest = next;
-                }
-                if let Err(e) = storage::save(&path, &latest) {
-                    let _ = tx.send(Incoming::SaveError(format!(
-                        "Save clipboard: {e}"
-                    )));
-                    wake.wake();
-                }
-            }
-        });
-        Self { tx: send }
-    }
-
-    fn save(&self, history: History) -> Result<(), String> {
-        self.tx.send(history).map_err(|e| e.to_string())
-    }
-}
-
-struct FrecencySaver {
-    tx: Sender<Frecency>,
-}
-
-impl FrecencySaver {
-    fn spawn(path: PathBuf, tx: Sender<Incoming>, wake: RemoteWake) -> Self {
-        let (send, recv) = std::sync::mpsc::channel::<Frecency>();
-        std::thread::spawn(move || {
-            while let Ok(mut latest) = recv.recv() {
-                while let Ok(next) = recv.try_recv() {
-                    latest = next;
-                }
-                if let Err(e) = storage::save(&path, &latest) {
-                    let _ = tx.send(Incoming::SaveError(format!(
-                        "Save frecency: {e}"
-                    )));
-                    wake.wake();
-                }
-            }
-        });
-        Self { tx: send }
-    }
-
-    fn save(&self, frecency: Frecency) -> Result<(), String> {
-        self.tx.send(frecency).map_err(|e| e.to_string())
+    #[test]
+    fn filtering_tied_actions_preserves_their_targets_and_order() {
+        let actions = [
+            Action {
+                title: "Open".into(),
+                effect: Effect::Open("first".into()),
+            },
+            Action {
+                title: "Delete".into(),
+                effect: Effect::DeleteClip(42),
+            },
+            Action {
+                title: "Open".into(),
+                effect: Effect::Open("second".into()),
+            },
+        ];
+        let matches = filtered_actions(&actions, "open");
+        assert_eq!(matches.as_ref(), &[actions[0].clone(), actions[2].clone()]);
     }
 }

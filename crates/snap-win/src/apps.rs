@@ -3,17 +3,16 @@ use snap_core::model::App;
 use std::collections::HashSet;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use windows::core::{GUID, HRESULT, Interface, PWSTR};
 use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::Storage::EnhancedStorage::PKEY_Link_TargetParsingPath;
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
 };
 use windows::Win32::System::Com::StructuredStorage::{
-    PropVariantClear, PropVariantToStringAlloc, PROPVARIANT,
+    PROPVARIANT, PropVariantClear, PropVariantToStringAlloc,
 };
 use windows::Win32::System::Com::{
-    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{GPS_DEFAULT, IPropertyStore};
 use windows::Win32::UI::Shell::{
@@ -22,6 +21,7 @@ use windows::Win32::UI::Shell::{
     SHGetKnownFolderPath, SIGDN, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
     SIGDN_PARENTRELATIVEPARSING,
 };
+use windows::core::{GUID, HRESULT, Interface, PWSTR};
 
 /// Everything in `shell:AppsFolder` (desktop and packaged apps, as Start
 /// lists them), plus both Start Menu folders' .lnk files where that finds
@@ -40,14 +40,16 @@ fn apps_from_folder() -> Option<Vec<App>> {
     let _com = ComGuard::init().ok()?;
     // SAFETY: the AppsFolder GUID is static and no token handle is supplied.
     let root: IShellItem = unsafe {
-        SHGetKnownFolderItem(std::ptr::from_ref(&FOLDERID_AppsFolder), KF_FLAG_DEFAULT, None)
+        SHGetKnownFolderItem(
+            std::ptr::from_ref(&FOLDERID_AppsFolder),
+            KF_FLAG_DEFAULT,
+            None,
+        )
     }
     .ok()?;
     // SAFETY: root is a valid shell item and BHID_EnumItems names its item enumerator.
-    let enumerator: IEnumShellItems = unsafe {
-        root.BindToHandler(None, std::ptr::from_ref(&BHID_EnumItems))
-    }
-    .ok()?;
+    let enumerator: IEnumShellItems =
+        unsafe { root.BindToHandler(None, std::ptr::from_ref(&BHID_EnumItems)) }.ok()?;
     let mut apps = Vec::new();
     loop {
         let mut items = [None::<IShellItem>];
@@ -68,7 +70,9 @@ fn apps_from_folder() -> Option<Vec<App>> {
 }
 
 fn app_from_item(item: &IShellItem) -> Option<App> {
-    let name = display_name_raw(item, SIGDN_NORMALDISPLAY)?.trim().to_string();
+    let name = display_name_raw(item, SIGDN_NORMALDISPLAY)?
+        .trim()
+        .to_string();
     if name.is_empty() || !keep_name(&name) {
         return None;
     }
@@ -79,11 +83,7 @@ fn app_from_item(item: &IShellItem) -> Option<App> {
     }
     let target = format!("shell:AppsFolder\\{parsing}");
     let path = link_target(item).or_else(|| filesystem_path(item));
-    Some(App {
-        name,
-        target,
-        path,
-    })
+    Some(App { name, target, path })
 }
 
 fn display_name_raw(item: &IShellItem, sig: SIGDN) -> Option<String> {
@@ -165,9 +165,7 @@ fn walk_lnks(dir: &Path, out: &mut Vec<App>) {
         };
         let attrs = meta.file_attributes();
         if attrs
-            & (FILE_ATTRIBUTE_HIDDEN.0
-                | FILE_ATTRIBUTE_SYSTEM.0
-                | FILE_ATTRIBUTE_REPARSE_POINT.0)
+            & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0 | FILE_ATTRIBUTE_REPARSE_POINT.0)
             != 0
         {
             continue;

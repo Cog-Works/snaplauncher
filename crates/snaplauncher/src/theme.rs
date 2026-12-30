@@ -83,20 +83,20 @@ pub fn install(
     appearance: Signal<Appearance>,
 ) -> Effect {
     for (token, default) in [
-        (glass(), "{background}"),
-        (ember(), "{background}"),
-        (wash(), "{surface.base}"),
-        (edge(), "{border}"),
-        (Tone::Blue.fill(), "{surface.base}"),
-        (Tone::Blue.ink(), "{text.primary}"),
-        (Tone::Lavender.fill(), "{surface.base}"),
-        (Tone::Lavender.ink(), "{text.primary}"),
-        (Tone::Green.fill(), "{surface.base}"),
-        (Tone::Green.ink(), "{text.primary}"),
-        (Tone::Peach.fill(), "{surface.base}"),
-        (Tone::Peach.ink(), "{text.primary}"),
+        (glass(), tok::BACKGROUND),
+        (ember(), tok::BACKGROUND),
+        (wash(), tok::SURFACE_BASE),
+        (edge(), tok::BORDER),
+        (Tone::Blue.fill(), tok::SURFACE_BASE),
+        (Tone::Blue.ink(), tok::TEXT_PRIMARY),
+        (Tone::Lavender.fill(), tok::SURFACE_BASE),
+        (Tone::Lavender.ink(), tok::TEXT_PRIMARY),
+        (Tone::Green.fill(), tok::SURFACE_BASE),
+        (Tone::Green.ink(), tok::TEXT_PRIMARY),
+        (Tone::Peach.fill(), tok::SURFACE_BASE),
+        (Tone::Peach.ink(), tok::TEXT_PRIMARY),
     ] {
-        themes.declare_expr(token, default).expect("a theme expression");
+        themes.declare(token, default);
     }
     let themes = themes.clone();
     let mut registered = None;
@@ -139,8 +139,20 @@ pub fn accent_colors(accent: Accent) -> (Color, Color) {
 fn palettes(appearance: Appearance, solid: bool) -> [Theme; 2] {
     let (dark_accent, light_accent) = accent_colors(appearance.accent);
     let through = f32::from(appearance.transparency.min(Appearance::MAX_TRANSPARENCY)) / 100.;
-    let tint = |through: f32| if solid { 255 } else { (255. * (1. - through)).round() as u8 };
-    let ember_color = |color: Color| if appearance.glow { color } else { alpha(color, 0.) };
+    let tint = |through: f32| {
+        if solid {
+            255
+        } else {
+            (255. * (1. - through)).round() as u8
+        }
+    };
+    let ember_color = |color: Color| {
+        if appearance.glow {
+            color
+        } else {
+            alpha(color, 0.)
+        }
+    };
     let orange = appearance.accent == Accent::Orange;
     let dark = Theme::new(DARK, ThemeKind::Dark)
         .extending(zgx::theme::DARK)
@@ -188,7 +200,11 @@ fn palettes(appearance: Appearance, solid: bool) -> [Theme; 2] {
         // The light orange is a brown: washed out it needs its own peach.
         .with(
             tok::SELECTION_ITEM,
-            if orange { Color(255, 190, 160, 128) } else { alpha(light_accent, 0.17) },
+            if orange {
+                Color(255, 190, 160, 128)
+            } else {
+                alpha(light_accent, 0.17)
+            },
         )
         .with(tok::DANGER, hex(0xc42121))
         .with(tok::SCROLLBAR_THUMB, Color(10, 18, 32, 72))

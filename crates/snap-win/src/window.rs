@@ -1,29 +1,30 @@
 //! Other apps' windows, and the launcher's own.
 use core::ffi::c_void;
 use snap_core::model::{OpenWindow, Placement};
+use std::collections::{HashMap, hash_map::Entry};
 use std::io;
 use std::path::PathBuf;
 
-use windows::core::{BOOL, PWSTR};
-use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
-};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
-    };
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, EnumDisplayMonitors, HDC, HMONITOR,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
-    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsHungAppWindow,         BringWindowToTop, EnumWindows, GetCursorPos, GetForegroundWindow,     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOOLWINDOW, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow,     SetWindowPos, ShowWindow, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_MAXIMIZE,
-    SW_RESTORE, WM_CLOSE, };
+    BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    PostMessageW, SW_MAXIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
+    SetWindowPos, ShowWindow, WM_CLOSE, WS_EX_TOOLWINDOW,
+};
+use windows::core::{BOOL, PWSTR};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Rect {
@@ -35,11 +36,21 @@ struct Rect {
 
 impl Rect {
     fn from_rect(rect: RECT) -> Self {
-        Self { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom }
+        Self {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        }
     }
 
     fn xywh(x: i32, y: i32, width: i32, height: i32) -> Self {
-        Self { left: x, top: y, right: x + width, bottom: y + height }
+        Self {
+            left: x,
+            top: y,
+            right: x + width,
+            bottom: y + height,
+        }
     }
 
     fn width(self) -> i32 {
@@ -150,27 +161,29 @@ impl Drop for OwnedHandle {
     }
 }
 
-fn window_title(hwnd: HWND) -> Option<String> {
+fn window_title(hwnd: HWND, buffer: &mut Vec<u16>) -> Option<String> {
     // SAFETY: hwnd is a live window handle supplied by the caller or EnumWindows.
     let length = unsafe { GetWindowTextLengthW(hwnd) };
     if length <= 0 {
         return None;
     }
-    let mut buffer = vec![0u16; length as usize + 1];
+    let capacity = length as usize + 1;
+    if buffer.len() < capacity {
+        buffer.resize(capacity, 0);
+    }
     // SAFETY: buffer has room for the title plus NUL terminator.
-    let copied = unsafe { GetWindowTextW(hwnd, &mut buffer) };
+    let copied = unsafe { GetWindowTextW(hwnd, &mut buffer[..capacity]) };
     if copied <= 0 {
         return None;
     }
-    buffer.truncate(copied as usize);
-    Some(String::from_utf16_lossy(&buffer))
+    Some(String::from_utf16_lossy(&buffer[..copied as usize]))
 }
 
-fn process_exe(pid: u32) -> Option<PathBuf> {
+fn process_exe(pid: u32, buffer: &mut Vec<u16>) -> Option<PathBuf> {
     // SAFETY: OpenProcess only queries the process id; failure returns Err.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let _guard = OwnedHandle(handle.0 as isize);
-    let mut buffer = vec![0u16; 32768];
+    buffer.resize(32768, 0);
     let mut length = buffer.len() as u32;
     // SAFETY: handle is a valid process handle; buffer and length are valid for writing.
     if unsafe {
@@ -185,13 +198,16 @@ fn process_exe(pid: u32) -> Option<PathBuf> {
     {
         return None;
     }
-    buffer.truncate(length as usize);
-    Some(PathBuf::from(String::from_utf16_lossy(&buffer)))
+    Some(PathBuf::from(String::from_utf16_lossy(
+        &buffer[..length as usize],
+    )))
 }
 
 struct ListContext {
     own_pid: u32,
     windows: Vec<OpenWindow>,
+    first_by_pid: HashMap<u32, usize>,
+    buffer: Vec<u16>,
 }
 
 unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -221,7 +237,7 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     {
         return BOOL(1);
     }
-    let Some(title) = window_title(hwnd) else {
+    let Some(title) = window_title(hwnd, &mut context.buffer) else {
         return BOOL(1);
     };
     let mut pid = 0u32;
@@ -232,10 +248,18 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if pid == 0 || pid == context.own_pid {
         return BOOL(1);
     }
+    // The first window owns the cached path, including an empty path on failure.
+    let exe = match context.first_by_pid.entry(pid) {
+        Entry::Occupied(first) => context.windows[*first.get()].exe.clone(),
+        Entry::Vacant(first) => {
+            first.insert(context.windows.len());
+            process_exe(pid, &mut context.buffer).unwrap_or_default()
+        }
+    };
     context.windows.push(OpenWindow {
         hwnd: hwnd.0 as isize,
         title,
-        exe: process_exe(pid).unwrap_or_default(),
+        exe,
     });
     BOOL(1)
 }
@@ -245,7 +269,12 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
 pub fn list() -> Vec<OpenWindow> {
     // SAFETY: GetCurrentProcessId has no preconditions.
     let own_pid = unsafe { GetCurrentProcessId() };
-    let mut context = ListContext { own_pid, windows: Vec::new() };
+    let mut context = ListContext {
+        own_pid,
+        windows: Vec::new(),
+        first_by_pid: HashMap::new(),
+        buffer: Vec::new(),
+    };
     // SAFETY: context stays alive for the duration of EnumWindows.
     let _ = unsafe {
         EnumWindows(
@@ -375,7 +404,10 @@ pub fn focus(hwnd: isize) -> io::Result<()> {
     let target = HWND(hwnd as *mut c_void);
     // SAFETY: IsWindow validates the caller-provided handle.
     if !unsafe { IsWindow(Some(target)) }.as_bool() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "window does not exist"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "window does not exist",
+        ));
     }
     // SAFETY: target is a live window.
     if unsafe { IsIconic(target) }.as_bool() {
@@ -388,12 +420,9 @@ pub fn focus(hwnd: isize) -> io::Result<()> {
     if unsafe { GetForegroundWindow() } == target {
         return Ok(());
     }
-    // SAFETY: target is a live window handle.
-    if unsafe { SetForegroundWindow(target) }.as_bool() {
-        // SAFETY: GetForegroundWindow has no preconditions.
-        if unsafe { GetForegroundWindow() } == target {
-            return Ok(());
-        }
+    // SAFETY: target is a live window; GetForegroundWindow has no preconditions.
+    if unsafe { SetForegroundWindow(target).as_bool() && GetForegroundWindow() == target } {
+        return Ok(());
     }
     // SAFETY: GetForegroundWindow has no preconditions.
     let foreground = unsafe { GetForegroundWindow() };
@@ -429,7 +458,7 @@ pub fn focus(hwnd: isize) -> io::Result<()> {
     if now_front {
         Ok(())
     } else {
-        Err(io::Error::new(io::ErrorKind::Other, "could not bring window to the foreground"))
+        Err(io::Error::other("could not bring window to the foreground"))
     }
 }
 
@@ -448,7 +477,10 @@ pub fn place(hwnd: isize, placement: Placement) -> io::Result<()> {
     let target = HWND(hwnd as *mut c_void);
     // SAFETY: IsWindow validates the caller-provided handle.
     if !unsafe { IsWindow(Some(target)) }.as_bool() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "window does not exist"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "window does not exist",
+        ));
     }
     // SAFETY: target is a live window; SW_RESTORE leaves maximized windows in their normal size.
     if unsafe { IsZoomed(target) }.as_bool() {
@@ -479,7 +511,7 @@ pub fn place(hwnd: isize, placement: Placement) -> io::Result<()> {
     // SAFETY: target is a live window; the nearest monitor is returned even off-screen.
     let monitor = unsafe { MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST) };
     let work = monitor_work_area(monitor)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "monitor work area unavailable"))?;
+        .ok_or_else(|| io::Error::other("monitor work area unavailable"))?;
     let next = if placement == Placement::NextDisplay {
         next_monitor_work(monitor)
     } else {
@@ -507,6 +539,7 @@ struct OwnContext<'a> {
     own_pid: u32,
     title: &'a str,
     found: Option<isize>,
+    buffer: Vec<u16>,
 }
 
 unsafe extern "system" fn own_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -517,12 +550,11 @@ unsafe extern "system" fn own_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
     }
-    if pid == context.own_pid && context.found.is_none() {
-        if let Some(title) = window_title(hwnd) {
-            if title == context.title {
-                context.found = Some(hwnd.0 as isize);
-            }
-        }
+    if pid == context.own_pid
+        && context.found.is_none()
+        && window_title(hwnd, &mut context.buffer).as_deref() == Some(context.title)
+    {
+        context.found = Some(hwnd.0 as isize);
     }
     BOOL(1)
 }
@@ -531,7 +563,12 @@ unsafe extern "system" fn own_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
 pub fn own(title: &str) -> Option<isize> {
     // SAFETY: GetCurrentProcessId has no preconditions.
     let own_pid = unsafe { GetCurrentProcessId() };
-    let mut context = OwnContext { own_pid, title, found: None };
+    let mut context = OwnContext {
+        own_pid,
+        title,
+        found: None,
+        buffer: Vec::new(),
+    };
     // SAFETY: context stays alive for the duration of EnumWindows.
     let _ = unsafe {
         EnumWindows(
@@ -577,35 +614,170 @@ mod tests {
     use super::*;
 
     fn work() -> Rect {
-        Rect { left: 0, top: 0, right: 1200, bottom: 800 }
+        Rect {
+            left: 0,
+            top: 0,
+            right: 1200,
+            bottom: 800,
+        }
     }
 
     fn current() -> Rect {
-        Rect { left: 100, top: 100, right: 600, bottom: 500 }
+        Rect {
+            left: 100,
+            top: 100,
+            right: 600,
+            bottom: 500,
+        }
     }
 
     fn next_work() -> Rect {
-        Rect { left: 1200, top: 0, right: 2200, bottom: 800 }
+        Rect {
+            left: 1200,
+            top: 0,
+            right: 2200,
+            bottom: 800,
+        }
     }
 
     #[test]
     fn placement_rectangles_cover_every_placement() {
         let cases = [
-            (Placement::LeftHalf, Rect { left: 0, top: 0, right: 600, bottom: 800 }),
-            (Placement::RightHalf, Rect { left: 600, top: 0, right: 1200, bottom: 800 }),
-            (Placement::TopHalf, Rect { left: 0, top: 0, right: 1200, bottom: 400 }),
-            (Placement::BottomHalf, Rect { left: 0, top: 400, right: 1200, bottom: 800 }),
-            (Placement::TopLeft, Rect { left: 0, top: 0, right: 600, bottom: 400 }),
-            (Placement::TopRight, Rect { left: 600, top: 0, right: 1200, bottom: 400 }),
-            (Placement::BottomLeft, Rect { left: 0, top: 400, right: 600, bottom: 800 }),
-            (Placement::BottomRight, Rect { left: 600, top: 400, right: 1200, bottom: 800 }),
-            (Placement::LeftThird, Rect { left: 0, top: 0, right: 400, bottom: 800 }),
-            (Placement::CenterThird, Rect { left: 400, top: 0, right: 800, bottom: 800 }),
-            (Placement::RightThird, Rect { left: 800, top: 0, right: 1200, bottom: 800 }),
-            (Placement::Maximize, Rect { left: 0, top: 0, right: 1200, bottom: 800 }),
-            (Placement::Center, Rect { left: 350, top: 200, right: 850, bottom: 600 }),
-            (Placement::Restore, Rect { left: 100, top: 100, right: 600, bottom: 500 }),
-            (Placement::NextDisplay, Rect { left: 1300, top: 100, right: 1800, bottom: 500 }),
+            (
+                Placement::LeftHalf,
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: 600,
+                    bottom: 800,
+                },
+            ),
+            (
+                Placement::RightHalf,
+                Rect {
+                    left: 600,
+                    top: 0,
+                    right: 1200,
+                    bottom: 800,
+                },
+            ),
+            (
+                Placement::TopHalf,
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: 1200,
+                    bottom: 400,
+                },
+            ),
+            (
+                Placement::BottomHalf,
+                Rect {
+                    left: 0,
+                    top: 400,
+                    right: 1200,
+                    bottom: 800,
+                },
+            ),
+            (
+                Placement::TopLeft,
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: 600,
+                    bottom: 400,
+                },
+            ),
+            (
+                Placement::TopRight,
+                Rect {
+                    left: 600,
+                    top: 0,
+                    right: 1200,
+                    bottom: 400,
+                },
+            ),
+            (
+                Placement::BottomLeft,
+                Rect {
+                    left: 0,
+                    top: 400,
+                    right: 600,
+                    bottom: 800,
+                },
+            ),
+            (
+                Placement::BottomRight,
+                Rect {
+                    left: 600,
+                    top: 400,
+                    right: 1200,
+                    bottom: 800,
+                },
+            ),
+            (
+                Placement::LeftThird,
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: 400,
+                    bottom: 800,
+                },
+            ),
+            (
+                Placement::CenterThird,
+                Rect {
+                    left: 400,
+                    top: 0,
+                    right: 800,
+                    bottom: 800,
+                },
+            ),
+            (
+                Placement::RightThird,
+                Rect {
+                    left: 800,
+                    top: 0,
+                    right: 1200,
+                    bottom: 800,
+                },
+            ),
+            (
+                Placement::Maximize,
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: 1200,
+                    bottom: 800,
+                },
+            ),
+            (
+                Placement::Center,
+                Rect {
+                    left: 350,
+                    top: 200,
+                    right: 850,
+                    bottom: 600,
+                },
+            ),
+            (
+                Placement::Restore,
+                Rect {
+                    left: 100,
+                    top: 100,
+                    right: 600,
+                    bottom: 500,
+                },
+            ),
+            (
+                Placement::NextDisplay,
+                Rect {
+                    left: 1300,
+                    top: 100,
+                    right: 1800,
+                    bottom: 500,
+                },
+            ),
         ];
         for (placement, expected) in cases {
             let actual = placement_rect(current(), work(), placement, Some(next_work()));
@@ -615,11 +787,34 @@ mod tests {
 
     #[test]
     fn frame_insets_expand_visible_target_back_to_window_rect() {
-        let raw = Rect { left: 10, top: 20, right: 610, bottom: 520 };
-        let visible = Rect { left: 17, top: 20, right: 603, bottom: 513 };
+        let raw = Rect {
+            left: 10,
+            top: 20,
+            right: 610,
+            bottom: 520,
+        };
+        let visible = Rect {
+            left: 17,
+            top: 20,
+            right: 603,
+            bottom: 513,
+        };
         let insets = frame_insets(raw, visible);
-        let target = Rect { left: 100, top: 150, right: 700, bottom: 650 };
-        assert_eq!(expand_for_frame(target, insets), Rect { left: 93, top: 150, right: 707, bottom: 657 });
+        let target = Rect {
+            left: 100,
+            top: 150,
+            right: 700,
+            bottom: 650,
+        };
+        assert_eq!(
+            expand_for_frame(target, insets),
+            Rect {
+                left: 93,
+                top: 150,
+                right: 707,
+                bottom: 657
+            }
+        );
         assert_eq!(expand_for_frame(raw, frame_insets(raw, raw)), raw);
     }
 }
