@@ -1,0 +1,15 @@
+name: Blacksmith runner diagnostic
+on:
+  push:
+    branches: [scout/blacksmith-runner-diagnostic]
+permissions: {}
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [blacksmith-2vcpu-ubuntu-2404, blacksmith-4vcpu-ubuntu-2404]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 2
+    steps:
+      - run: echo 'Runner assigned successfully'
