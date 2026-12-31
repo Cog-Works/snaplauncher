@@ -27,6 +27,8 @@ pub enum Icon {
     Shell(Arc<str>),
     /// Symbol rendered without a Windows shell lookup.
     Glyph(Glyph),
+    /// A short text glyph rendered as itself, such as an emoji.
+    Text(Arc<str>),
 }
 
 /// Built-in symbols for results and commands.
@@ -38,6 +40,8 @@ pub enum Glyph {
     Clipboard,
     /// Generic command.
     Command,
+    /// Emoji and symbol picker.
+    Emoji,
     /// File without a shell icon.
     File,
     /// Directory or reveal action.
@@ -92,8 +96,12 @@ pub enum Effect {
     OpenUrl(String),
     /// Replace the clipboard with plain text.
     Copy(Arc<str>),
+    /// Copy a saved clipboard image file into the clipboard.
+    CopyImage(Arc<str>),
     /// Copy, hide, then Ctrl+V into the window that was in front.
     Paste(Arc<str>),
+    /// Copy a saved clipboard image file, hide, then Ctrl+V into the window that was in front.
+    PasteImage(Arc<str>),
     /// Launch a discovered script without waiting for completion.
     RunScript(PathBuf),
     /// Invoke a Windows command.
@@ -102,6 +110,8 @@ pub enum Effect {
     FocusWindow(isize),
     /// Ask the given native window to close.
     CloseWindow(isize),
+    /// Terminate the process that owns the given native window.
+    EndTask(isize),
     /// Places the window that was in front before the launcher.
     Place(Placement),
     /// Goes to another view, keeping the launcher open.
@@ -114,6 +124,13 @@ pub enum Effect {
     ClearClips,
     /// Show the launcher's settings window.
     OpenSettings,
+    /// Opens the settings window to record a shortcut for one item.
+    SetHotkey {
+        /// The item's stable ID.
+        id: Arc<str>,
+        /// The item's display title.
+        title: Arc<str>,
+    },
     /// Opens config.json in the default editor.
     EditConfig,
     /// Reload configuration, scripts and search sources.
@@ -136,6 +153,10 @@ pub enum View {
     Windows,
     /// Configured text templates.
     Snippets,
+    /// Emoji and typographic symbols.
+    Emoji,
+    /// A script's arguments, progress or output.
+    Script,
 }
 
 /// System operations supported by the launcher.

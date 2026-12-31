@@ -7,8 +7,17 @@ use std::path::{Path, PathBuf};
 
 const HEADER_BYTES: u64 = 4096;
 
+/// One input a script asks for before it runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Argument {
+    /// Shown in the search field while this argument is being typed.
+    pub placeholder: String,
+    /// Whether an empty value may be submitted.
+    pub optional: bool,
+}
+
 /// A runnable command discovered in the scripts directory.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Script {
     /// Script or executable to launch.
     pub path: PathBuf,
@@ -16,6 +25,10 @@ pub struct Script {
     pub title: String,
     /// Optional header description, empty when omitted.
     pub description: String,
+    /// Header arguments `@raycast.argument1..3` / `@snap.argument1..3`, in order.
+    pub arguments: Vec<Argument>,
+    /// Whether the script's output is shown instead of run silently.
+    pub output: bool,
 }
 /// .ps1 .bat .cmd .py .js .exe directly in `dir`, sorted by title. A missing
 /// folder is empty; an unreadable file is skipped. Reads only each file's
@@ -48,8 +61,8 @@ pub fn discover(dir: &Path) -> Vec<Script> {
         if !is_file {
             continue;
         }
-        let (title, description) = if executable {
-            (None, None)
+        let header = if executable {
+            Header::default()
         } else {
             let Ok(file) = File::open(&path) else {
                 continue;
@@ -61,7 +74,7 @@ pub fn discover(dir: &Path) -> Vec<Script> {
             }
             parse_header(&decode_text(&bytes))
         };
-        let title = title.unwrap_or_else(|| {
+        let title = header.title.unwrap_or_else(|| {
             path.file_stem()
                 .unwrap_or_default()
                 .to_string_lossy()
@@ -72,7 +85,9 @@ pub fn discover(dir: &Path) -> Vec<Script> {
             Script {
                 path,
                 title,
-                description: description.unwrap_or_default(),
+                description: header.description.unwrap_or_default(),
+                arguments: header.arguments,
+                output: header.output,
             },
         ));
     }
@@ -110,9 +125,25 @@ fn decode_text(bytes: &[u8]) -> Cow<'_, str> {
     )
 }
 
-fn parse_header(text: &str) -> (Option<String>, Option<String>) {
+#[derive(Default)]
+struct Header {
+    title: Option<String>,
+    description: Option<String>,
+    arguments: Vec<Argument>,
+    output: bool,
+}
+
+const ARGUMENT_KEYS: [[&str; 2]; 3] = [
+    ["@raycast.argument1", "@snap.argument1"],
+    ["@raycast.argument2", "@snap.argument2"],
+    ["@raycast.argument3", "@snap.argument3"],
+];
+
+fn parse_header(text: &str) -> Header {
     let mut title = None;
     let mut description = None;
+    let mut arguments: [Option<Argument>; 3] = [None, None, None];
+    let mut mode = None;
     for line in text.lines() {
         let Some(comment) = comment_body(line) else {
             break;
@@ -124,11 +155,63 @@ fn parse_header(text: &str) -> (Option<String>, Option<String>) {
             description = metadata_value(comment, &["@raycast.description", "@snap.description"])
                 .map(str::to_owned);
         }
-        if title.is_some() && description.is_some() {
-            break;
+        for (index, slot) in arguments.iter_mut().enumerate() {
+            if slot.is_none()
+                && let Some(value) = metadata_value(comment, &ARGUMENT_KEYS[index])
+            {
+                *slot = Some(parse_argument(value, index + 1));
+            }
+        }
+        if mode.is_none() {
+            mode = metadata_value(comment, &["@raycast.mode", "@snap.mode"]).map(str::to_owned);
         }
     }
-    (title, description)
+    Header {
+        title,
+        description,
+        arguments: arguments.into_iter().flatten().collect(),
+        output: mode.is_some_and(|mode| {
+            let mode = mode.trim();
+            mode.eq_ignore_ascii_case("fullOutput")
+                || mode.eq_ignore_ascii_case("compact")
+                || mode.eq_ignore_ascii_case("inline")
+        }),
+    }
+}
+
+fn parse_argument(value: &str, number: usize) -> Argument {
+    let fallback = format!("Argument {number}");
+    if let Some(map) = serde_json::from_str::<serde_json::Value>(value)
+        .ok()
+        .and_then(|value| match value {
+            serde_json::Value::Object(map) => Some(map),
+            _ => None,
+        })
+    {
+        let placeholder = map
+            .get("placeholder")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|placeholder| !placeholder.is_empty())
+            .map_or(fallback, str::to_owned);
+        let optional = map
+            .get("optional")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        return Argument {
+            placeholder,
+            optional,
+        };
+    }
+    let placeholder = value.trim();
+    Argument {
+        placeholder: if placeholder.is_empty() {
+            fallback
+        } else {
+            placeholder.to_owned()
+        },
+        optional: false,
+    }
 }
 
 fn comment_body(line: &str) -> Option<&str> {
@@ -271,5 +354,51 @@ mod tests {
         assert_eq!(by_title("noheader").description, "");
         assert!(discover(&dir.join("missing")).is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn header_arguments_and_mode_are_read_after_title_and_description() {
+        let header = parse_header(
+            "# @snap.title Run\n\
+             # @snap.description Does things\n\
+             # @raycast.argument1 {\"placeholder\": \"Project\", \"optional\": true}\n\
+             # @raycast.argument2 plain text\n\
+             # @snap.argument3 {\"placeholder\": \"\"}\n\
+             # @raycast.mode fullOutput\n",
+        );
+        assert_eq!(header.title.as_deref(), Some("Run"));
+        assert_eq!(header.description.as_deref(), Some("Does things"));
+        assert_eq!(
+            header.arguments,
+            vec![
+                Argument {
+                    placeholder: "Project".to_owned(),
+                    optional: true,
+                },
+                Argument {
+                    placeholder: "plain text".to_owned(),
+                    optional: false,
+                },
+                Argument {
+                    placeholder: "Argument 3".to_owned(),
+                    optional: false,
+                },
+            ]
+        );
+        assert!(header.output);
+
+        let header = parse_header("# @snap.title Quiet\n# @snap.mode silent\n");
+        assert_eq!(header.title.as_deref(), Some("Quiet"));
+        assert!(header.arguments.is_empty());
+        assert!(!header.output);
+    }
+
+    #[test]
+    fn header_without_arguments_or_mode_keeps_the_old_shape() {
+        let header = parse_header("# @snap.title Plain\n# @snap.description Just a script\n");
+        assert_eq!(header.title.as_deref(), Some("Plain"));
+        assert_eq!(header.description.as_deref(), Some("Just a script"));
+        assert!(header.arguments.is_empty());
+        assert!(!header.output);
     }
 }

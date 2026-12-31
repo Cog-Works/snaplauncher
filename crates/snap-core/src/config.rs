@@ -22,8 +22,30 @@ pub struct Config {
     pub web_searches: Vec<Quicklink>,
     /// Exact matches promoted above fuzzy results.
     pub aliases: Vec<Alias>,
+    /// Shortcuts that open a single item without the launcher.
+    pub hotkeys: Vec<ItemHotkey>,
     /// Colours and window material.
     pub appearance: Appearance,
+    /// Online features; both on by default.
+    pub online: OnlineConfig,
+}
+
+/// Online features the launcher may contact the network for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OnlineConfig {
+    /// Ask GitHub for a newer release once a day.
+    pub updates: bool,
+    /// Fetch exchange rates after a conversion is typed.
+    pub currency: bool,
+}
+impl Default for OnlineConfig {
+    fn default() -> Self {
+        Self {
+            updates: true,
+            currency: true,
+        }
+    }
 }
 
 /// Visual preferences shared by the launcher and settings preview.
@@ -170,12 +192,15 @@ pub struct ClipboardConfig {
     pub enabled: bool,
     /// Target history size; pinned entries survive even above this limit.
     pub max_items: usize,
+    /// Capture copied pictures and screenshots.
+    pub images: bool,
 }
 impl Default for ClipboardConfig {
     fn default() -> Self {
         Self {
             enabled: true,
             max_items: 200,
+            images: true,
         }
     }
 }
@@ -205,6 +230,84 @@ pub struct Alias {
     /// Display title of the target result.
     pub title: String,
 }
+
+/// A shortcut bound to one app, command, script or quicklink.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemHotkey {
+    /// Keys as config.json has them, such as "Ctrl+Shift+K".
+    pub hotkey: String,
+    /// The item's stable ID, such as "cmd:view.clipboard".
+    pub id: String,
+    /// The item's display title, for messages and the settings list.
+    pub title: String,
+}
+
+fn canonical_hotkey(hotkey: &str) -> Option<String> {
+    let trimmed = hotkey.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (body, trailing_plus) = match trimmed.strip_suffix("++") {
+        Some(body) => (body, true),
+        None => (trimmed, false),
+    };
+    let (mut alt, mut ctrl, mut shift, mut win) = (false, false, false, false);
+    let mut key: Option<String> = None;
+    for raw in body.split('+').chain(trailing_plus.then_some("+")) {
+        let token = raw.trim();
+        if token.is_empty() {
+            return None;
+        }
+        match token.to_ascii_uppercase().as_str() {
+            "ALT" => alt = true,
+            "CTRL" | "CONTROL" => ctrl = true,
+            "SHIFT" => shift = true,
+            "WIN" | "SUPER" => win = true,
+            _ => {
+                if key.is_some() {
+                    return None;
+                }
+                key = Some(token.to_ascii_uppercase());
+            }
+        }
+    }
+    let mut out = String::new();
+    for (held, name) in [(ctrl, "CTRL"), (alt, "ALT"), (shift, "SHIFT"), (win, "WIN")] {
+        if held {
+            out.push_str(name);
+            out.push('+');
+        }
+    }
+    out.push_str(&key?);
+    Some(out)
+}
+
+fn same_hotkey(a: &str, b: &str) -> bool {
+    match (canonical_hotkey(a), canonical_hotkey(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a.trim().eq_ignore_ascii_case(b.trim()),
+    }
+}
+
+impl Config {
+    /// The item shortcut `hotkey` would clash with, by its title. `skip_id`
+    /// leaves out the item whose own shortcut is being changed.
+    pub fn item_hotkey_conflict(&self, hotkey: &str, skip_id: Option<&str>) -> Option<&str> {
+        self.hotkeys
+            .iter()
+            .find(|entry| Some(entry.id.as_str()) != skip_id && same_hotkey(&entry.hotkey, hotkey))
+            .map(|entry| entry.title.as_str())
+    }
+
+    /// What already opens `hotkey` in the launcher, by title: "SnapLauncher"
+    /// for the main shortcut, else an item's title.
+    pub fn hotkey_conflict(&self, hotkey: &str, skip_id: Option<&str>) -> Option<&str> {
+        if same_hotkey(&self.hotkey, hotkey) {
+            return Some("SnapLauncher");
+        }
+        self.item_hotkey_conflict(hotkey, skip_id)
+    }
+}
 impl Default for Config {
     /// Alt+Space, clipboard on with 200 items, Google and DuckDuckGo and
     /// GitHub web searches, nothing else.
@@ -231,7 +334,9 @@ impl Default for Config {
                 },
             ],
             aliases: Vec::new(),
+            hotkeys: Vec::new(),
             appearance: Appearance::default(),
+            online: OnlineConfig::default(),
         }
     }
 }
@@ -333,6 +438,7 @@ mod tests {
         assert!(!defaults.launch_at_login);
         assert!(defaults.clipboard.enabled);
         assert_eq!(defaults.clipboard.max_items, 200);
+        assert!(defaults.clipboard.images);
         assert!(defaults.file_roots.is_empty());
         assert!(defaults.quicklinks.is_empty());
         assert!(defaults.snippets.is_empty());
@@ -349,6 +455,7 @@ mod tests {
                 .all(|link| link.target.contains("{query}"))
         );
         assert!(defaults.aliases.is_empty());
+        assert!(defaults.hotkeys.is_empty());
 
         let parsed: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(parsed, defaults);
@@ -360,6 +467,16 @@ mod tests {
         assert_eq!(partial.clipboard.max_items, 7);
         assert_eq!(partial.web_searches, defaults.web_searches);
         assert!(!partial.launch_at_login);
+    }
+
+    #[test]
+    fn an_old_config_without_online_keeps_both_features_on() {
+        let config: Config = serde_json::from_str(r#"{"hotkey":"Alt+Space"}"#).unwrap();
+        assert!(config.online.updates);
+        assert!(config.online.currency);
+        let config: Config = serde_json::from_str(r#"{"online":{"updates":false}}"#).unwrap();
+        assert!(!config.online.updates);
+        assert!(config.online.currency);
     }
 
     #[test]
@@ -407,5 +524,58 @@ mod tests {
         );
         assert_eq!(percent_encode("café"), "caf%C3%A9");
         assert_eq!(percent_encode("A_Z9"), "A_Z9");
+    }
+
+    #[test]
+    fn item_hotkeys_round_trip_and_old_configs_have_none() {
+        let old: Config = serde_json::from_str(r#"{"hotkey":"Alt+Space"}"#).unwrap();
+        assert!(old.hotkeys.is_empty());
+
+        let mut config = Config::default();
+        config.hotkeys.push(ItemHotkey {
+            hotkey: "Ctrl+Shift+C".to_owned(),
+            id: "cmd:view.clipboard".to_owned(),
+            title: "Clipboard History".to_owned(),
+        });
+        let text = serde_json::to_string(&config).unwrap();
+        assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), config);
+    }
+
+    #[test]
+    fn a_shortcut_in_use_says_what_it_opens() {
+        let config = Config {
+            hotkey: "Alt+Space".to_owned(),
+            hotkeys: vec![
+                ItemHotkey {
+                    hotkey: "Ctrl+Shift+C".to_owned(),
+                    id: "cmd:view.clipboard".to_owned(),
+                    title: "Clipboard History".to_owned(),
+                },
+                ItemHotkey {
+                    hotkey: "Ctrl+Alt+K".to_owned(),
+                    id: "app:notepad".to_owned(),
+                    title: "Notepad".to_owned(),
+                },
+            ],
+            ..Config::default()
+        };
+        assert_eq!(
+            config.hotkey_conflict("alt+space", None),
+            Some("SnapLauncher")
+        );
+        assert_eq!(
+            config.hotkey_conflict("control+shift+c", None),
+            Some("Clipboard History")
+        );
+        assert_eq!(
+            config.item_hotkey_conflict("Ctrl+Shift+C", None),
+            Some("Clipboard History")
+        );
+        assert_eq!(
+            config.hotkey_conflict("Ctrl+Shift+C", Some("cmd:view.clipboard")),
+            None
+        );
+        assert_eq!(config.item_hotkey_conflict("Alt+Space", None), None);
+        assert_eq!(config.hotkey_conflict("Ctrl+Shift+K", None), None);
     }
 }

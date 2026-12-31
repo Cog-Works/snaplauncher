@@ -1,4 +1,4 @@
-//! Clipboard history: text only, newest first, pinned entries kept.
+//! Clipboard history: text and images, newest first, pinned entries kept.
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
 
@@ -6,13 +6,28 @@ use crate::fuzzy;
 
 /// Maximum UTF-8 byte length admitted to clipboard history.
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
+/// Total size of unpinned images kept in clipboard history.
+pub const MAX_IMAGE_BYTES: u64 = 200 * 1024 * 1024;
 // Larger clips use the streaming matcher rather than retaining a second large string.
 const MAX_FOLD_BYTES: usize = 64 * 1024;
 
-/// One saved piece of plain text.
+/// A saved clipboard image stored as a file beside the history.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipImage {
+    /// File name inside the clips folder.
+    pub file: String,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// File size in bytes.
+    pub bytes: u64,
+}
+
+/// One saved piece of plain text, or an image whose text is empty.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Clip {
-    /// Identifier retained when the same text is copied again.
+    /// Identifier retained when the same content is copied again.
     pub id: u64,
     text: Arc<str>,
     #[serde(skip)]
@@ -23,6 +38,8 @@ pub struct Clip {
     pub at: u64,
     /// Protected from automatic trimming and bulk clearing.
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image: Option<ClipImage>,
 }
 
 #[derive(Clone, Debug)]
@@ -33,8 +50,8 @@ struct Summary {
 
 impl PartialEq for Clip {
     fn eq(&self, other: &Self) -> bool {
-        (self.id, self.at, self.pinned, &self.text)
-            == (other.id, other.at, other.pinned, &other.text)
+        (self.id, self.at, self.pinned, &self.text, &self.image)
+            == (other.id, other.at, other.pinned, &other.text, &other.image)
     }
 }
 
@@ -42,6 +59,11 @@ impl Clip {
     /// Original, unmodified text for preview and paste.
     pub fn text(&self) -> &Arc<str> {
         &self.text
+    }
+
+    /// The image this clip holds, if any.
+    pub fn image(&self) -> Option<&ClipImage> {
+        self.image.as_ref()
     }
 
     fn summary(&self) -> &Summary {
@@ -73,6 +95,10 @@ impl Clip {
     pub(crate) fn matches(&self, query: &fuzzy::Query<'_>, folded: &str) -> bool {
         if folded.is_empty() {
             return true;
+        }
+        if let Some(image) = &self.image {
+            let text = format!("image picture screenshot {}x{}", image.width, image.height);
+            return query.contains_ascii(&text);
         }
         if !(128..=MAX_FOLD_BYTES).contains(&self.text.len()) {
             return query.contains(&self.text);
@@ -115,7 +141,7 @@ impl History {
         if let Some(pos) = self
             .clips
             .iter()
-            .position(|clip| clip.text.as_ref() == text)
+            .position(|clip| clip.image.is_none() && clip.text.as_ref() == text)
         {
             let moved = pos != 0 || self.clips[0].at != at;
             if moved {
@@ -123,13 +149,16 @@ impl History {
                 clips[..=pos].rotate_right(1);
                 clips[0].at = at;
             }
-            return self.trim_to(max) || moved;
+            let trimmed = self.trim_to(max);
+            let images = self.trim_images();
+            return trimmed || images || moved;
         }
         if self.clips.len() >= max {
             // Make room before inserting so a full buffer never doubles its capacity.
-            let changed = self.trim_to(max.saturating_sub(1));
+            let trimmed = self.trim_to(max.saturating_sub(1));
+            let images = self.trim_images();
             if self.clips.len() >= max {
-                return changed;
+                return trimmed || images;
             }
         }
         self.next_id += 1;
@@ -143,9 +172,58 @@ impl History {
                 folded: OnceLock::new(),
                 at,
                 pinned: false,
+                image: None,
             },
         );
+        self.trim_images();
         true
+    }
+    /// Add an image clip, moving a clip with the same file to the front with
+    /// its id and pin. Unpinned entries past `max` and unpinned images over
+    /// 200 MiB are dropped, oldest first. True if anything changed.
+    pub fn push_image(&mut self, image: ClipImage, at: u64, max: usize) -> bool {
+        if let Some(pos) = self.clips.iter().position(|clip| {
+            clip.image
+                .as_ref()
+                .is_some_and(|existing| existing.file == image.file)
+        }) {
+            let moved = pos != 0 || self.clips[0].at != at;
+            if moved {
+                let clips = Arc::make_mut(&mut self.clips);
+                clips[..=pos].rotate_right(1);
+                clips[0].at = at;
+            }
+            let trimmed = self.trim_to(max);
+            let images = self.trim_images();
+            return trimmed || images || moved;
+        }
+        if self.clips.len() >= max {
+            let trimmed = self.trim_to(max.saturating_sub(1));
+            let images = self.trim_images();
+            if self.clips.len() >= max {
+                return trimmed || images;
+            }
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        Arc::make_mut(&mut self.clips).insert(
+            0,
+            Clip {
+                id,
+                text: Arc::from(""),
+                summary: OnceLock::new(),
+                folded: OnceLock::new(),
+                at,
+                pinned: false,
+                image: Some(image),
+            },
+        );
+        self.trim_images();
+        true
+    }
+    /// Image clips in the same order as [`History::iter`].
+    pub fn images(&self) -> impl Iterator<Item = &Clip> {
+        self.iter().filter(|clip| clip.image.is_some())
     }
     /// Delete an entry by ID, regardless of pin status.
     pub fn remove(&mut self, id: u64) {
@@ -174,6 +252,34 @@ impl History {
             .iter()
             .filter(|clip| clip.pinned)
             .chain(self.clips.iter().filter(|clip| !clip.pinned))
+    }
+
+    fn trim_images(&mut self) -> bool {
+        let mut total: u64 = self
+            .clips
+            .iter()
+            .filter(|clip| !clip.pinned)
+            .filter_map(|clip| clip.image.as_ref())
+            .map(|image| image.bytes)
+            .sum();
+        if total <= MAX_IMAGE_BYTES {
+            return false;
+        }
+        let clips = Arc::make_mut(&mut self.clips);
+        let mut removed = false;
+        while total > MAX_IMAGE_BYTES {
+            let Some(pos) = clips
+                .iter()
+                .rposition(|clip| !clip.pinned && clip.image.is_some())
+            else {
+                break;
+            };
+            let bytes = clips[pos].image.as_ref().map_or(0, |image| image.bytes);
+            total = total.saturating_sub(bytes);
+            clips.remove(pos);
+            removed = true;
+        }
+        removed
     }
 
     fn trim_to(&mut self, max: usize) -> bool {
@@ -333,5 +439,75 @@ mod tests {
         let id = history.iter().next().unwrap().id;
         history.remove(id);
         assert_eq!(history.iter().count(), 0);
+    }
+
+    fn image(file: &str, width: u32, height: u32, bytes: u64) -> ClipImage {
+        ClipImage {
+            file: file.to_owned(),
+            width,
+            height,
+            bytes,
+        }
+    }
+
+    #[test]
+    fn the_same_image_twice_keeps_one_entry_and_matches_by_size() {
+        let mut history = History::default();
+        assert!(history.push_image(image("a.png", 1920, 1080, 10), 1, 10));
+        assert!(!history.push_image(image("a.png", 1920, 1080, 10), 1, 10));
+        assert!(history.push_image(image("a.png", 1920, 1080, 10), 2, 10));
+        assert_eq!(history.images().count(), 1);
+        assert_eq!(history.iter().next().unwrap().at, 2);
+        let clip = history.images().next().unwrap();
+        assert!(clip.text().is_empty());
+        for needle in ["image", "picture", "screenshot", "1920x1080"] {
+            let query = fuzzy::Query::new(needle);
+            assert!(clip.matches(&query, &query.folded()), "{needle}");
+        }
+        // Text pushes never match the image's empty text.
+        assert!(history.push("text", 3, 10));
+        assert_eq!(history.images().count(), 1);
+        assert_eq!(history.iter().count(), 2);
+    }
+
+    #[test]
+    fn history_compares_images_and_reads_old_files_without_one() {
+        let mut history = History::default();
+        history.push_image(image("a.png", 10, 20, 30), 1, 10);
+        let mut other = history.clone();
+        assert_eq!(history.clips, other.clips);
+        let mut different_image = history.clips[0].clone();
+        different_image.image = Some(image("b.png", 10, 20, 30));
+        assert_ne!(history.clips[0], different_image);
+        other.toggle_pin(history.clips[0].id);
+        assert_ne!(history.clips[0], other.clips[0]);
+        let old: History = serde_json::from_str(
+            r#"{"clips":[{"id":1,"text":"hi","at":1,"pinned":false}],"next_id":1}"#,
+        )
+        .unwrap();
+        assert_eq!(old.clips[0].text().as_ref(), "hi");
+        assert!(old.clips[0].image().is_none());
+    }
+
+    #[test]
+    fn unpinned_images_over_the_size_limit_drop_oldest_while_pins_stay() {
+        let mut history = History::default();
+        let big = MAX_IMAGE_BYTES / 2 + 1;
+        assert!(history.push_image(image("old.png", 1, 1, big), 1, 10));
+        assert!(history.push_image(image("mid.png", 1, 1, big), 2, 10));
+        assert_eq!(history.images().count(), 1);
+        assert_eq!(
+            history.images().next().unwrap().image().unwrap().file,
+            "mid.png"
+        );
+
+        let mid_id = history.clips[0].id;
+        history.toggle_pin(mid_id);
+        assert!(history.push_image(image("new.png", 1, 1, big), 3, 10));
+        let files: Vec<&str> = history
+            .images()
+            .map(|clip| clip.image().unwrap().file.as_str())
+            .collect();
+        assert_eq!(files, vec!["mid.png", "new.png"]);
     }
 }

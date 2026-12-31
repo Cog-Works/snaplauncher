@@ -823,6 +823,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edf234dd1594d6dd434a8fb8cada51ddbbc593e40e4a01556a0b31c62da2775b"
 
 [[package]]
+name = "emojis"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "589871e639330783bc20ad89d32ac1b049e02c273d96c907ca27478c8bc674a2"
+dependencies = [
+ "phf",
+]
+
+[[package]]
 name = "endi"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2808,8 +2817,9 @@ checksum = "eeb7109d23f319619d4cc0de5464613c8b7b1a09db2774a58101459cf6be2f10"
 
 [[package]]
 name = "snap-core"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
+ "emojis",
  "memchr",
  "serde",
  "serde_json",
@@ -2817,7 +2827,7 @@ dependencies = [
 
 [[package]]
 name = "snap-win"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "snap-core",
  "windows",
@@ -2828,8 +2838,9 @@ dependencies = [
 
 [[package]]
 name = "snaplauncher"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
+ "serde",
  "snap-core",
  "snap-win",
  "zgx",

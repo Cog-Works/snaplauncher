@@ -145,7 +145,7 @@ pub fn glyph_tone(glyph: Glyph) -> Tone {
         Glyph::Calculator | Glyph::Clipboard | Glyph::Globe | Glyph::Link => Tone::Blue,
         Glyph::Image | Glyph::Window => Tone::Lavender,
         Glyph::Snippet | Glyph::Terminal => Tone::Green,
-        Glyph::File | Glyph::Folder | Glyph::Search => Tone::Peach,
+        Glyph::Emoji | Glyph::File | Glyph::Folder | Glyph::Search => Tone::Peach,
         Glyph::Command
         | Glyph::Lock
         | Glyph::Power
@@ -181,6 +181,9 @@ fn glyph_source(glyph: Glyph) -> &'static str {
         }
         Glyph::Clipboard => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="4" width="14" height="17" rx="2"/><rect x="9" y="2.5" width="6" height="3" rx="1"/><path d="M9 10h6M9 14h6M9 18h4"/></svg>"##
+        }
+        Glyph::Emoji => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="9" cy="10" r="1" fill="#fff" stroke="none"/><circle cx="15" cy="10" r="1" fill="#fff" stroke="none"/><path d="M8 14.5a5 5 0 0 0 8 0"/></svg>"##
         }
         Glyph::Command => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 9V6a2.5 2.5 0 1 0-2.5 2.5H9zm0 0h6m-6 0v6m6-6V6a2.5 2.5 0 1 1 2.5 2.5H15zm0 0v6m0 0v3a2.5 2.5 0 1 0 2.5-2.5H15zm0 0H9m0 0v3a2.5 2.5 0 1 1-2.5-2.5H9z"/></svg>"##
@@ -267,17 +270,17 @@ pub fn effect_mark(effect: &Effect, title: &str) -> Mark {
         Effect::OpenAsAdmin(_) => Mark::Shield,
         Effect::Reveal(_) => Mark::Folder,
         Effect::OpenUrl(_) => Mark::Globe,
-        Effect::Copy(_) => Mark::Copy,
-        Effect::Paste(_) => Mark::Paste,
+        Effect::Copy(_) | Effect::CopyImage(_) => Mark::Copy,
+        Effect::Paste(_) | Effect::PasteImage(_) => Mark::Paste,
         Effect::RunScript(_) => Mark::Run,
         Effect::System(SystemCommand::EmptyRecycleBin) | Effect::DeleteClip(_) => Mark::Trash,
-        Effect::System(_) | Effect::Quit => Mark::Power,
+        Effect::System(_) | Effect::Quit | Effect::EndTask(_) => Mark::Power,
         Effect::FocusWindow(_) => Mark::Focus,
         Effect::CloseWindow(_) => Mark::Close,
         Effect::TogglePinClip(_) if title == "Unpin" => Mark::Unpin,
         Effect::TogglePinClip(_) => Mark::Pin,
         Effect::ClearClips => Mark::Erase,
-        Effect::OpenSettings | Effect::EditConfig => Mark::Settings,
+        Effect::OpenSettings | Effect::EditConfig | Effect::SetHotkey { .. } => Mark::Settings,
         Effect::Reload => Mark::Reload,
     }
 }

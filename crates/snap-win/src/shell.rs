@@ -1,25 +1,35 @@
 //! Opening things, and where the app keeps its own.
+use core::ffi::c_void;
 use snap_core::config::LocalTime;
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Read};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
-    ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
-    WIN32_ERROR,
+    CloseHandle, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, RPC_E_CHANGED_MODE,
+    S_FALSE, S_OK, WIN32_ERROR,
 };
+use windows::Win32::Globalization::{CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
     RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows::Win32::System::Threading::{
+    CREATE_NO_WINDOW, OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     FOLDERID_RoamingAppData, ILCreateFromPathW, ILFree, KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI,
@@ -55,10 +65,26 @@ pub fn reveal(path: &Path) -> io::Result<()> {
     shell_execute(None, "explorer.exe", Some(&params))
 }
 
+const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+const OUTPUT_CUT_MARKER: &str = "… output cut";
+const READ_BUFFER_BYTES: usize = 16 * 1024;
+const WAIT_POLL: Duration = Duration::from_millis(10);
+/// How long a finished script's output may still arrive. A program it left
+/// running can hold the pipes open for as long as it lives.
+const LATE_OUTPUT: Duration = Duration::from_millis(500);
+
 /// Runs a script command without a console window: .ps1 by powershell
 /// (-NoProfile -ExecutionPolicy Bypass -File), .py by py, .js by node,
 /// .bat/.cmd/.exe directly. Doesn't wait.
-pub fn run_script(path: &Path) -> io::Result<()> {
+pub fn run_script(path: &Path, args: &[String]) -> io::Result<()> {
+    script_command(path, args)?.spawn()?;
+    Ok(())
+}
+
+/// Builds the command for a script file. .bat/.cmd with arguments are launched
+/// directly so the standard library escapes them; without arguments they keep
+/// the explicit cmd.exe line, which accepts every path. Never opens a console.
+fn script_command(path: &Path, args: &[String]) -> io::Result<Command> {
     let extension = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -69,25 +95,36 @@ pub fn run_script(path: &Path) -> io::Result<()> {
             let mut command = Command::new("powershell.exe");
             command
                 .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-                .arg(path);
+                .arg(path)
+                .args(args);
             command
         }
         "py" => {
             let mut command = Command::new("py.exe");
-            command.arg(path);
+            command.arg(path).args(args);
+            command.env("PYTHONIOENCODING", "utf-8");
             command
         }
         "js" => {
             let mut command = Command::new("node.exe");
-            command.arg(path);
+            command.arg(path).args(args);
             command
         }
-        "bat" | "cmd" => {
+        "bat" | "cmd" if args.is_empty() => {
             let mut command = Command::new("cmd.exe");
             command.raw_arg(batch_command_line(path));
             command
         }
-        "exe" => Command::new(path),
+        "bat" | "cmd" => {
+            let mut command = Command::new(path);
+            command.args(args);
+            command
+        }
+        "exe" => {
+            let mut command = Command::new(path);
+            command.args(args);
+            command
+        }
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -96,8 +133,7 @@ pub fn run_script(path: &Path) -> io::Result<()> {
         }
     };
     command.creation_flags(CREATE_NO_WINDOW.0);
-    command.spawn()?;
-    Ok(())
+    Ok(command)
 }
 
 fn batch_command_line(path: &Path) -> OsString {
@@ -105,6 +141,276 @@ fn batch_command_line(path: &Path) -> OsString {
     line.push(path.as_os_str());
     line.push("\"\"");
     line
+}
+
+/// Runs `path` with its output in UTF-8: into a pipe, Windows PowerShell
+/// writes the OEM code page, which has no "₹".
+fn powershell_utf8_command(path: &Path, args: &[String]) -> Command {
+    let mut line =
+        String::from("[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; & ");
+    push_powershell_literal(&mut line, &path.to_string_lossy());
+    for arg in args {
+        line.push(' ');
+        push_powershell_literal(&mut line, arg);
+    }
+    // Of the script's `exit`; none leaves it unset, which is success.
+    line.push_str("; exit $LASTEXITCODE");
+    let mut command = Command::new("powershell.exe");
+    command
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
+        .arg(line)
+        .creation_flags(CREATE_NO_WINDOW.0);
+    command
+}
+
+/// `text` as a single-quoted string, in which PowerShell expands nothing. It
+/// takes the typographic quotes for the plain one, so they are doubled too.
+fn push_powershell_literal(line: &mut String, text: &str) {
+    line.push('\'');
+    for ch in text.chars() {
+        line.push(ch);
+        if matches!(ch, '\'' | '\u{2018}'..='\u{201B}') {
+            line.push(ch);
+        }
+    }
+    line.push('\'');
+}
+
+/// The result of a finished script: combined output text and exit code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptOutput {
+    /// Standard output followed by standard error, at most 1 MiB plus a cut marker.
+    pub text: String,
+    /// The process exit code, when available.
+    pub code: Option<i32>,
+}
+
+#[derive(Default)]
+struct Capture {
+    bytes: Vec<u8>,
+    cut: bool,
+}
+
+/// A script running with piped output that can be waited on or killed.
+pub struct RunningScript {
+    child: Arc<Mutex<Child>>,
+    job: Option<Job>,
+    stdout_thread: Mutex<Option<thread::JoinHandle<()>>>,
+    stderr_thread: Mutex<Option<thread::JoinHandle<()>>>,
+    stdout: Arc<Mutex<Capture>>,
+    stderr: Arc<Mutex<Capture>>,
+}
+
+impl RunningScript {
+    /// Starts a script with the same command rules as `run_script`, piping output.
+    pub fn start(path: &Path, args: &[String]) -> io::Result<Self> {
+        let powershell = path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("ps1"));
+        let mut command = if powershell {
+            powershell_utf8_command(path, args)
+        } else {
+            script_command(path, args)?
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let job = create_job().ok();
+        let mut child = command.spawn()?;
+        let job = job.filter(|job| assign_to_job(job, child.id()).is_ok());
+        let stdout = match child.stdout.take() {
+            Some(pipe) => pipe,
+            None => {
+                let _ = child.kill();
+                return Err(io::Error::other("script stdout was not piped"));
+            }
+        };
+        let stderr = match child.stderr.take() {
+            Some(pipe) => pipe,
+            None => {
+                let _ = child.kill();
+                return Err(io::Error::other("script stderr was not piped"));
+            }
+        };
+        let stdout_capture = Arc::new(Mutex::new(Capture::default()));
+        let stderr_capture = Arc::new(Mutex::new(Capture::default()));
+        let stdout_reader = Arc::clone(&stdout_capture);
+        let stdout_thread = thread::spawn(move || drain(stdout, &stdout_reader));
+        let stderr_reader = Arc::clone(&stderr_capture);
+        let stderr_thread = thread::spawn(move || drain(stderr, &stderr_reader));
+        Ok(Self {
+            child: Arc::new(Mutex::new(child)),
+            job,
+            stdout_thread: Mutex::new(Some(stdout_thread)),
+            stderr_thread: Mutex::new(Some(stderr_thread)),
+            stdout: stdout_capture,
+            stderr: stderr_capture,
+        })
+    }
+
+    /// Waits for the script to exit and returns its combined output.
+    pub fn wait(&self) -> ScriptOutput {
+        let code = loop {
+            let exit = {
+                let mut child = lock(&self.child);
+                match child.try_wait() {
+                    Ok(Some(status)) => Some(status.code()),
+                    Ok(None) => None,
+                    Err(_) => Some(None),
+                }
+            };
+            if let Some(code) = exit {
+                break code;
+            }
+            thread::sleep(WAIT_POLL);
+        };
+        self.join_readers();
+        let stdout = lock(&self.stdout);
+        let stderr = lock(&self.stderr);
+        ScriptOutput {
+            text: combine_output(&stdout, &stderr),
+            code,
+        }
+    }
+
+    /// Terminates the script and any child processes it started.
+    pub fn kill(&self) {
+        if let Some(job) = &self.job {
+            // SAFETY: job owns a valid job handle; terminating it ends every process in the job.
+            let _ = unsafe { TerminateJobObject(job.handle(), 1) };
+        } else {
+            let mut child = lock(&self.child);
+            let _ = child.kill();
+        }
+    }
+
+    fn join_readers(&self) {
+        let deadline = Instant::now() + LATE_OUTPUT;
+        for slot in [&self.stdout_thread, &self.stderr_thread] {
+            let Some(handle) = lock(slot).take() else {
+                continue;
+            };
+            while !handle.is_finished() && Instant::now() < deadline {
+                thread::sleep(WAIT_POLL);
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+struct Job(isize);
+
+impl Job {
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.0 as *mut c_void)
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // SAFETY: the handle is owned by this job and closed once. Without
+        // KILL_ON_JOB_CLOSE, programs the script opened stay open.
+        let _ = unsafe { CloseHandle(self.handle()) };
+    }
+}
+
+fn create_job() -> io::Result<Job> {
+    // SAFETY: no attributes or name are supplied; the returned handle is owned by Job.
+    let handle = unsafe { CreateJobObjectW(None, PCWSTR::null()) }?;
+    Ok(Job(handle.0 as isize))
+}
+
+fn assign_to_job(job: &Job, pid: u32) -> io::Result<()> {
+    // SAFETY: pid comes from a live child process; the process handle is closed below.
+    let process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) }?;
+    // SAFETY: both handles are valid and open for the duration of the call.
+    let result = unsafe { AssignProcessToJobObject(job.handle(), process) };
+    // SAFETY: process was opened above and is closed once here.
+    let _ = unsafe { CloseHandle(process) };
+    result.map_err(io::Error::from)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn drain(mut reader: impl Read, capture: &Mutex<Capture>) {
+    let mut buffer = [0u8; READ_BUFFER_BYTES];
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let mut capture = lock(capture);
+        let remaining = MAX_OUTPUT_BYTES.saturating_sub(capture.bytes.len());
+        if read > remaining {
+            capture.bytes.extend_from_slice(&buffer[..remaining]);
+            capture.cut = true;
+        } else {
+            capture.bytes.extend_from_slice(&buffer[..read]);
+        }
+    }
+}
+
+fn combine_output(stdout: &Capture, stderr: &Capture) -> String {
+    let mut text = decode_output(&stdout.bytes);
+    text.push_str(&decode_output(&stderr.bytes));
+    let mut cut = stdout.cut || stderr.cut;
+    if text.len() > MAX_OUTPUT_BYTES {
+        let mut end = MAX_OUTPUT_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        cut = true;
+    }
+    if cut {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(OUTPUT_CUT_MARKER);
+    }
+    text
+}
+
+fn decode_output(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => decode_oem(bytes),
+    }
+}
+
+fn decode_oem(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    // SAFETY: the input slice stays alive; a null output buffer asks for the required length.
+    let len =
+        unsafe { MultiByteToWideChar(CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None) };
+    if len <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut wide = vec![0u16; len as usize];
+    // SAFETY: wide has exactly len units; the input slice is unchanged.
+    let written = unsafe {
+        MultiByteToWideChar(
+            CP_OEMCP,
+            MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+            bytes,
+            Some(&mut wide),
+        )
+    };
+    if written <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    String::from_utf16_lossy(&wide[..written as usize])
 }
 
 fn shell_execute(verb: Option<&str>, target: &str, params: Option<&str>) -> io::Result<()> {
@@ -275,12 +581,12 @@ pub fn error_box(message: &str) {
     let _ = unsafe { MessageBoxW(None, &text, &caption, MB_OK | MB_ICONERROR) };
 }
 
-struct ComGuard {
+pub(crate) struct ComGuard {
     uninit: bool,
 }
 
 impl ComGuard {
-    fn init() -> Result<Self, HRESULT> {
+    pub(crate) fn init() -> Result<Self, HRESULT> {
         // SAFETY: no pointer arguments; initializes COM for the calling thread.
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
         if hr == S_OK || hr == S_FALSE {
@@ -344,5 +650,82 @@ mod tests {
             dir.file_name().and_then(|name| name.to_str()),
             Some("SnapLauncher")
         );
+    }
+
+    fn temp_script(name: &str, body: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("snaplauncher-test-{}-{name}", std::process::id()));
+        std::fs::write(&path, body).expect("write temp script");
+        path
+    }
+
+    #[test]
+    fn running_script_reports_output_and_exit_code() {
+        let path = temp_script(
+            "exit3.bat",
+            "@echo off\r\necho hello from script\r\nexit /b 3\r\n",
+        );
+        let script = RunningScript::start(&path, &[]).expect("start script");
+        let output = script.wait();
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            output.text.contains("hello from script"),
+            "{:?}",
+            output.text
+        );
+        assert_eq!(output.code, Some(3));
+    }
+
+    #[test]
+    fn powershell_script_keeps_unicode_and_quotes_of_its_argument() {
+        // The BOM is what makes Windows PowerShell read the file as UTF-8.
+        let path = temp_script(
+            "it's.ps1",
+            "\u{feff}param([string]$Text)\r\n\"$Text|é₹\"\r\nexit 3\r\n",
+        );
+        let text = "-é₹ 'a' ’b’ \"c\" $env:PATH; exit 9";
+        let script = RunningScript::start(&path, &[text.to_owned()]).expect("start script");
+        let output = script.wait();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(output.text.trim(), format!("{text}|é₹"));
+        assert_eq!(output.code, Some(3));
+    }
+
+    #[test]
+    fn batch_argument_cannot_start_a_second_command() {
+        let path = temp_script("arg.bat", "@echo off\r\necho got %1\r\n");
+        let script = RunningScript::start(&path, &["a & echo injected".to_owned()]);
+        let output = script.expect("start script").wait();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(output.text.trim(), "got \"a & echo injected\"");
+    }
+
+    #[test]
+    fn wait_returns_while_a_program_the_script_left_running_holds_the_pipes() {
+        let path = temp_script(
+            "leave.bat",
+            "@echo off\r\necho done\r\nstart /b ping -n 8 127.0.0.1\r\n",
+        );
+        let script = RunningScript::start(&path, &[]).expect("start script");
+        let started = Instant::now();
+        let output = script.wait();
+        let elapsed = started.elapsed();
+        script.kill();
+        let _ = std::fs::remove_file(&path);
+        assert!(output.text.contains("done"), "{:?}", output.text);
+        assert!(elapsed < Duration::from_secs(5), "wait took {elapsed:?}");
+    }
+
+    #[test]
+    fn kill_ends_a_sleeping_script_promptly() {
+        let path = temp_script("sleep.bat", "@echo off\r\nping -n 31 127.0.0.1 >nul\r\n");
+        let script = RunningScript::start(&path, &[]).expect("start script");
+        thread::sleep(Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        script.kill();
+        let _ = script.wait();
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_file(&path);
+        assert!(elapsed < Duration::from_secs(5), "kill took {elapsed:?}");
     }
 }

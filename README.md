@@ -6,14 +6,16 @@ A keyboard launcher for Windows. Press `Alt+Space`, type a few letters, press `E
 
 ## What it does
 
-- **Apps, commands and windows:** finds them as you type and ranks what you use most first.
+- **Apps, commands and windows:** finds them as you type and ranks what you use most first. Windows Settings pages show up too, and a window's actions include **End Task** for an app that has frozen.
 - **Files:** searches Desktop, Documents, Downloads, Pictures, Music and Videos, or the folders you choose.
-- **Calculator:** math, percentages and unit conversions, such as `15% of 80` or `10 km to mi`.
-- **Clipboard history:** search, pin and paste the text you copied. It stays on your PC, and skips what password managers mark as private.
+- **Calculator:** math, percentages, units, dates and currencies, such as `15% of 80`, `10 km to mi`, `days until 25 dec`, `today + 45 days` or `50 usd to inr`.
+- **Clipboard history:** search, pin and paste the text and images you copied. It stays on your PC, and skips what password managers mark as private. Images take up to 200 MB, plus pinned ones.
+- **Emoji and symbols:** search by name and paste.
 - **Snippets:** paste saved text, with `{date}`, `{time}`, `{datetime}` and `{clipboard}` filled in.
 - **Window placement:** halves, thirds, corners, maximize, center and next display.
 - **Web searches and quicklinks:** Google, DuckDuckGo and GitHub to start with, plus your own.
-- **Scripts:** `.ps1`, `.bat`, `.cmd`, `.py`, `.js` and `.exe` files in the scripts folder show up as commands.
+- **Scripts:** `.ps1`, `.bat`, `.cmd`, `.py`, `.js` and `.exe` files in the scripts folder show up as commands. They can ask for input and show their output.
+- **Your own shortcuts:** select an app, command, script or quicklink, press `Ctrl+K` and choose **Set Shortcut…**.
 
 ![A calculation with its result](docs/calculator.png)
 
@@ -38,11 +40,11 @@ If another app already uses `Alt+Space`, open Settings from the tray icon and ch
 
 ## Settings
 
-Run **Open Settings**, or use the tray icon. You can change the shortcut, theme, accent (including Windows' own accent or any color), frosted glass, transparency, the corner dots and glow and their color, launch at login and clipboard history. Changes apply right away.
+Run **Open Settings**, or use the tray icon. You can change the shortcut, theme, accent (including Windows' own accent or any color), frosted glass, transparency, the corner dots and glow and their color, launch at login and clipboard history, and edit snippets, quicklinks and aliases. Changes apply right away.
 
 ![The settings window](docs/settings.png)
 
-Snippets, quicklinks, web searches, aliases and search folders are in `%APPDATA%\SnapLauncher\config.json`. Run **Edit Config File** to open it, and **Reload** after changing it:
+Web searches and search folders are only in `%APPDATA%\SnapLauncher\config.json`, with everything else. Run **Edit Config File** to open it, and **Reload** after changing it:
 
 ```json
 {
@@ -52,6 +54,28 @@ Snippets, quicklinks, web searches, aliases and search folders are in `%APPDATA%
   "file_roots": ["D:\\Projects"]
 }
 ```
+
+### Scripts with input and output
+
+Comments at the top of a script say what it's called, what it asks for (up to three arguments) and whether to show its output:
+
+```powershell
+# @snap.title Look Up Host
+# @snap.argument1 {"placeholder": "Host name"}
+# @snap.argument2 {"placeholder": "Server", "optional": true}
+# @snap.mode fullOutput
+param([string]$Name, [string]$Server)
+Resolve-DnsName $Name
+```
+
+Raycast's `@raycast.` names work too. Without `fullOutput`, `compact` or `inline`, a script runs without showing anything.
+
+## What goes online
+
+Both of these can be turned off in Settings, under **Online**:
+
+- **Updates:** once a day it asks GitHub for the latest version, sending its own version number. It only tells you about a new one, and never downloads or installs it.
+- **Currency rates:** after you type a conversion, it fetches the European Central Bank's daily rates from [frankfurter.dev](https://frankfurter.dev), at most every 12 hours. What you typed isn't sent.
 
 ## Speed
 

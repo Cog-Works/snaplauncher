@@ -5,7 +5,7 @@ use core::ffi::c_void;
 use core::mem::size_of;
 use std::cell::Cell;
 use std::io;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -32,11 +32,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CHILDID_SELF, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
     EVENT_SYSTEM_FOREGROUND, EndMenu, FindWindowW, GetCursorPos, GetMessageW, GetWindowTextLengthW,
-    GetWindowThreadProcessId, HICON, IDI_APPLICATION, LoadIconW, MF_STRING, MSG, OBJID_WINDOW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, UnregisterClassW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT, WM_CLIPBOARDUPDATE, WM_DESTROY,
-    WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
+    GetWindowThreadProcessId, HICON, IDI_APPLICATION, KillTimer, LoadIconW, MF_STRING, MSG,
+    OBJID_WINDOW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SetForegroundWindow, SetTimer, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT,
+    WM_CLIPBOARDUPDATE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSEXW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -51,8 +52,14 @@ const WM_APP_QUIT: u32 = WM_APP + 2;
 const WM_APP_REQUEST: u32 = WM_APP + 3;
 
 const TRAY_ID: u32 = 1;
+const CLIPBOARD_TIMER: usize = 1;
+const CLIPBOARD_SETTLE_MS: u32 = 120;
 const HOTKEY_ID_A: i32 = 1;
 const HOTKEY_ID_B: i32 = 2;
+/// Item shortcuts use their own IDs so a queued press of a removed shortcut
+/// matches nothing until the counter wraps.
+const ITEM_HOTKEY_ID_FIRST: i32 = 16;
+const ITEM_HOTKEY_ID_LAST: i32 = 0xBFFF;
 
 const TRAY_OPEN_ID: u32 = 1;
 const TRAY_SETTINGS_ID: u32 = 2;
@@ -67,8 +74,14 @@ pub enum HostEvent {
     /// ExcludeClipboardContentFromMonitorProcessing or
     /// CanIncludeInClipboardHistory = 0 (password managers).
     ClipboardText(String),
+    /// New clipboard image bytes (PNG or BMP). Not sent for content marked
+    /// ExcludeClipboardContentFromMonitorProcessing or
+    /// CanIncludeInClipboardHistory = 0 (password managers).
+    ClipboardImage(Vec<u8>),
     /// A window of another process came to the front.
     ForegroundChanged(isize),
+    /// An item shortcut was pressed; carries the hotkey text.
+    ItemHotkey(String),
     /// The user chose Settings from the tray menu.
     TraySettings,
     /// The user chose Quit from the tray menu.
@@ -84,25 +97,28 @@ static RUNTIME: Mutex<Option<RuntimeState>> = Mutex::new(None);
 static TOGGLE_MESSAGE: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
 static HOTKEY_ID: AtomicU32 = AtomicU32::new(0);
+static ITEM_HOTKEYS: Mutex<Vec<(i32, String)>> = Mutex::new(Vec::new());
+static NEXT_ITEM_HOTKEY_ID: AtomicI32 = AtomicI32::new(ITEM_HOTKEY_ID_FIRST);
 
 thread_local! {
     // The window procedure can also run inside the tray menu's nested loop.
     static CAPTURING: Cell<bool> = const { Cell::new(false) };
+    static CLIPBOARD_IMAGES: Cell<bool> = const { Cell::new(false) };
 }
 
-fn set_capture(hwnd: HWND, enabled: bool) -> io::Result<()> {
-    if CAPTURING.get() == enabled {
-        return Ok(());
-    }
-    // SAFETY: the caller owns this live window on the host thread.
-    unsafe {
-        if enabled {
-            AddClipboardFormatListener(hwnd)?;
-        } else {
-            RemoveClipboardFormatListener(hwnd)?;
+fn set_capture(hwnd: HWND, enabled: bool, images: bool) -> io::Result<()> {
+    if CAPTURING.get() != enabled {
+        // SAFETY: the caller owns this live window on the host thread.
+        unsafe {
+            if enabled {
+                AddClipboardFormatListener(hwnd)?;
+            } else {
+                RemoveClipboardFormatListener(hwnd)?;
+            }
         }
+        CAPTURING.set(enabled);
     }
-    CAPTURING.set(enabled);
+    CLIPBOARD_IMAGES.set(images);
     Ok(())
 }
 
@@ -319,6 +335,84 @@ unsafe extern "system" fn win_event_proc(
     emit(HostEvent::ForegroundChanged(hwnd.0 as isize));
 }
 
+fn lock_item_hotkeys() -> std::sync::MutexGuard<'static, Vec<(i32, String)>> {
+    match ITEM_HOTKEYS.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn next_item_hotkey_id(id: i32) -> i32 {
+    if id >= ITEM_HOTKEY_ID_LAST {
+        ITEM_HOTKEY_ID_FIRST
+    } else {
+        id + 1
+    }
+}
+
+fn allocate_item_hotkey_id() -> i32 {
+    let mut current = NEXT_ITEM_HOTKEY_ID.load(Ordering::SeqCst);
+    loop {
+        let next = next_item_hotkey_id(current);
+        match NEXT_ITEM_HOTKEY_ID.compare_exchange(
+            current,
+            next,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return current,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+fn item_hotkey_for(id: usize) -> Option<String> {
+    let id = i32::try_from(id).ok()?;
+    let hotkeys = lock_item_hotkeys();
+    hotkeys
+        .iter()
+        .find(|(entry_id, _)| *entry_id == id)
+        .map(|(_, hotkey)| hotkey.clone())
+}
+
+fn unregister_item_hotkeys(hwnd: HWND) {
+    let entries = match ITEM_HOTKEYS.lock() {
+        Ok(mut guard) => std::mem::take(&mut *guard),
+        Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+    };
+    if hwnd.0.is_null() {
+        return;
+    }
+    for (id, _) in entries {
+        // SAFETY: each id was registered on this thread for hwnd.
+        unsafe {
+            let _ = UnregisterHotKey(Some(hwnd), id);
+        }
+    }
+}
+
+fn register_item_hotkey(hwnd: HWND, hotkey: &str) -> io::Result<()> {
+    let (modifiers, vk) = parse_hotkey(hotkey)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid hotkey"))?;
+    let id = allocate_item_hotkey_id();
+    let with_norepeat = HOT_KEY_MODIFIERS(modifiers.0 | MOD_NOREPEAT.0);
+    // SAFETY: hwnd belongs to this thread; RegisterHotKey runs on its owning thread.
+    unsafe {
+        RegisterHotKey(Some(hwnd), id, with_norepeat, vk)?;
+    }
+    lock_item_hotkeys().push((id, hotkey.to_owned()));
+    Ok(())
+}
+
+fn register_item_hotkeys(hwnd: HWND, hotkeys: &[String]) -> Vec<io::Result<()>> {
+    unregister_item_hotkeys(hwnd);
+    let mut results = Vec::with_capacity(hotkeys.len());
+    for hotkey in hotkeys {
+        results.push(register_item_hotkey(hwnd, hotkey));
+    }
+    results
+}
+
 unsafe extern "system" fn wndproc(
     hwnd: HWND,
     message: u32,
@@ -329,15 +423,32 @@ unsafe extern "system" fn wndproc(
         let id = wparam.0 as u32;
         if id != 0 && id == HOTKEY_ID.load(Ordering::SeqCst) {
             emit(HostEvent::Toggle);
+        } else if let Some(hotkey) = item_hotkey_for(wparam.0) {
+            emit(HostEvent::ItemHotkey(hotkey));
         }
         return LRESULT(0);
     }
     if message == WM_CLIPBOARDUPDATE {
         // Removing the listener doesn't retract messages already queued.
-        if CAPTURING.get()
-            && let Some(text) = input::clipboard_text_for_history()
-        {
-            emit(HostEvent::ClipboardText(text));
+        if CAPTURING.get() {
+            // The app copying may not be done: many put a promise there, then
+            // open the clipboard again to fill it in. Reading in between waits
+            // for an app that is itself waiting for the clipboard, and its
+            // copy fails. Another update starts the wait over.
+            // SAFETY: the live host window, on its own thread.
+            unsafe { SetTimer(Some(hwnd), CLIPBOARD_TIMER, CLIPBOARD_SETTLE_MS, None) };
+        }
+        return LRESULT(0);
+    }
+    if message == WM_TIMER && wparam.0 == CLIPBOARD_TIMER {
+        // SAFETY: the live host window, on its own thread.
+        let _ = unsafe { KillTimer(Some(hwnd), CLIPBOARD_TIMER) };
+        if CAPTURING.get() {
+            match input::clipboard_for_history(CLIPBOARD_IMAGES.get()) {
+                Some(input::Copied::Text(text)) => emit(HostEvent::ClipboardText(text)),
+                Some(input::Copied::Image(bytes)) => emit(HostEvent::ClipboardImage(bytes)),
+                None => {}
+            }
         }
         return LRESULT(0);
     }
@@ -400,6 +511,7 @@ struct HostSession {
 
 impl Drop for HostSession {
     fn drop(&mut self) {
+        unregister_item_hotkeys(self.hwnd);
         if let Some(hotkey) = self.hotkey.take() {
             if !self.hwnd.0.is_null() {
                 // SAFETY: hotkey was registered on this thread for this window.
@@ -416,7 +528,7 @@ impl Drop for HostSession {
             }
         }
         if !self.hwnd.0.is_null() {
-            let _ = set_capture(self.hwnd, false);
+            let _ = set_capture(self.hwnd, false, false);
             let data = tray_data(self.hwnd, self.icon.0 as isize);
             // SAFETY: deleting the tray icon is safe even if adding it failed.
             unsafe {
@@ -551,6 +663,7 @@ fn setup_session(send: impl Fn(HostEvent) + Send + 'static) -> io::Result<HostSe
 enum Command {
     Capture {
         enabled: bool,
+        images: bool,
         reply: mpsc::SyncSender<io::Result<()>>,
     },
     SetHotkey {
@@ -559,6 +672,10 @@ enum Command {
     },
     PauseHotkey {
         reply: mpsc::SyncSender<io::Result<()>>,
+    },
+    SetItemHotkeys {
+        hotkeys: Vec<String>,
+        reply: mpsc::SyncSender<Vec<io::Result<()>>>,
     },
 }
 
@@ -604,8 +721,12 @@ fn process_requests(
 ) {
     while let Ok(command) = commands.try_recv() {
         match command {
-            Command::Capture { enabled, reply } => {
-                let _ = reply.send(set_capture(hwnd, enabled));
+            Command::Capture {
+                enabled,
+                images,
+                reply,
+            } => {
+                let _ = reply.send(set_capture(hwnd, enabled, images));
             }
             Command::SetHotkey { hotkey, reply } => {
                 let result = register_hotkey(hwnd, &hotkey, current);
@@ -617,7 +738,12 @@ fn process_requests(
                     Some(old) => unsafe { UnregisterHotKey(Some(hwnd), old.id) },
                     None => Ok(()),
                 };
+                HOTKEY_ID.store(0, Ordering::SeqCst);
+                unregister_item_hotkeys(hwnd);
                 let _ = reply.send(result.map_err(io::Error::from));
+            }
+            Command::SetItemHotkeys { hotkeys, reply } => {
+                let _ = reply.send(register_item_hotkeys(hwnd, &hotkeys));
             }
         }
     }
@@ -703,8 +829,12 @@ impl Host {
 
     /// Subscribe to clipboard updates only while history capture is enabled.
     /// A new host starts unsubscribed until settings have been loaded.
-    pub fn set_clipboard_enabled(&self, enabled: bool) -> io::Result<()> {
-        self.request(|reply| Command::Capture { enabled, reply })
+    pub fn set_clipboard(&self, enabled: bool, images: bool) -> io::Result<()> {
+        self.request(|reply| Command::Capture {
+            enabled,
+            images,
+            reply,
+        })?
     }
 
     /// Replaces the global hotkey. Err, keeping the old one, when `hotkey`
@@ -713,19 +843,25 @@ impl Host {
         self.request(|reply| Command::SetHotkey {
             hotkey: hotkey.to_owned(),
             reply,
-        })
+        })?
     }
 
     /// Lets go of the hotkey until the next `set_hotkey`, so that pressing it
     /// reaches the window recording a new one.
     pub fn pause_hotkey(&self) -> io::Result<()> {
-        self.request(|reply| Command::PauseHotkey { reply })
+        self.request(|reply| Command::PauseHotkey { reply })?
     }
 
-    fn request(
-        &self,
-        command: impl FnOnce(mpsc::SyncSender<io::Result<()>>) -> Command,
-    ) -> io::Result<()> {
+    /// Replaces the app and command shortcuts. Every shortcut is attempted;
+    /// a failure in one leaves the others registered.
+    pub fn set_item_hotkeys(&self, hotkeys: &[String]) -> io::Result<Vec<io::Result<()>>> {
+        self.request(|reply| Command::SetItemHotkeys {
+            hotkeys: hotkeys.to_vec(),
+            reply,
+        })
+    }
+
+    fn request<T>(&self, command: impl FnOnce(mpsc::SyncSender<T>) -> Command) -> io::Result<T> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.commands
             .send(command(reply_tx))
@@ -737,7 +873,7 @@ impl Host {
         }
         reply_rx
             .recv()
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "host thread is gone"))?
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "host thread is gone"))
     }
 }
 
@@ -905,7 +1041,7 @@ mod tests {
         .unwrap();
         assert!(!CAPTURING.get());
         for enabled in [true, true, false, false, true, false] {
-            set_capture(hwnd, enabled).unwrap();
+            set_capture(hwnd, enabled, true).unwrap();
             assert_eq!(CAPTURING.get(), enabled);
         }
         // SAFETY: our hidden test window, on its owning thread.
@@ -992,7 +1128,7 @@ mod tests {
         .expect("host start")
         .expect("first instance");
 
-        host.set_clipboard_enabled(true)
+        host.set_clipboard(true, true)
             .expect("subscribe to clipboard");
         input::set_clipboard_text("wörld\n日本語").expect("set clipboard");
         let mut got_clipboard = false;
@@ -1048,5 +1184,21 @@ mod tests {
             other => panic!("expected Toggle, got {other:?}"),
         }
         drop(first);
+    }
+
+    #[test]
+    fn item_hotkey_ids_start_above_the_main_ones_and_wrap() {
+        assert_eq!(
+            next_item_hotkey_id(ITEM_HOTKEY_ID_FIRST),
+            ITEM_HOTKEY_ID_FIRST + 1
+        );
+        assert_eq!(
+            next_item_hotkey_id(ITEM_HOTKEY_ID_LAST - 1),
+            ITEM_HOTKEY_ID_LAST
+        );
+        assert_eq!(
+            next_item_hotkey_id(ITEM_HOTKEY_ID_LAST),
+            ITEM_HOTKEY_ID_FIRST
+        );
     }
 }

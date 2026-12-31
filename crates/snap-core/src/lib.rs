@@ -5,9 +5,14 @@
 pub mod calc;
 pub mod clipboard;
 pub mod config;
+pub mod currency;
+pub mod dates;
+pub mod emoji;
 pub mod engine;
 pub mod frecency;
 pub mod fuzzy;
 pub mod model;
 pub mod script;
+pub mod settings_pages;
 pub mod storage;
+pub mod update;

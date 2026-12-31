@@ -1,4 +1,5 @@
 //! Pasting.
+use crate::image::{self, Pixels};
 use core::ffi::c_void;
 use std::io;
 use std::ptr;
@@ -21,8 +22,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow};
 use windows::core::w;
 
-// WinUser.h's predefined clipboard format. No OLE APIs are needed.
+// WinUser.h's predefined clipboard formats. No OLE APIs are needed.
+const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
+const BITMAPINFOHEADER_BYTES: usize = 40;
+const MAX_IMAGE_CLIP_BYTES: usize = 64 * 1024 * 1024;
 const OPEN_RETRIES: usize = 50;
 const OPEN_RETRY_DELAY: Duration = Duration::from_millis(5);
 const FOREGROUND_TIMEOUT: Duration = Duration::from_millis(500);
@@ -140,48 +144,116 @@ fn read_unicode_text(max_bytes: usize) -> Option<String> {
     text
 }
 
-pub(crate) fn clipboard_text_for_history() -> Option<String> {
-    // SAFETY: querying available formats does not require opening the clipboard.
-    unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.ok()?;
-    let _guard = open_clipboard().ok()?;
-    // SAFETY: RegisterClipboardFormatW only registers/returns a format id.
+/// What the clipboard offered to history capture.
+pub(crate) enum Copied {
+    Text(String),
+    Image(Vec<u8>),
+}
+
+/// Whether the clipboard content asks not to be kept by clipboard history
+/// (password managers and similar). The clipboard must be open on this thread.
+fn excluded_from_history() -> bool {
+    // SAFETY: RegisterClipboardFormatW only registers or returns a format id.
     let exclude =
         unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
     // SAFETY: clipboard is open on this thread.
     if exclude != 0 && unsafe { IsClipboardFormatAvailable(exclude) }.is_ok() {
-        return None;
+        return true;
     }
-    // SAFETY: RegisterClipboardFormatW only registers/returns a format id.
+    // SAFETY: RegisterClipboardFormatW only registers or returns a format id.
     let include = unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) };
     // SAFETY: clipboard is open on this thread.
     if include != 0 && unsafe { IsClipboardFormatAvailable(include) }.is_ok() {
         // SAFETY: the format exists and the clipboard is open on this thread.
-        let data = unsafe { GetClipboardData(include) }.ok()?;
+        let Some(data) = (unsafe { GetClipboardData(include) }).ok() else {
+            return true;
+        };
         let global = HGLOBAL(data.0);
-        // SAFETY: the clipboard owns this HGLOBAL until we close it.
+        // SAFETY: the clipboard owns this HGLOBAL until it is closed.
         if unsafe { GlobalSize(global) } < size_of::<u32>() {
-            return None;
+            return true;
         }
         // SAFETY: global is a valid clipboard HGLOBAL.
         let ptr = unsafe { GlobalLock(global) } as *const u32;
         if ptr.is_null() {
-            return None;
+            return true;
         }
         // SAFETY: checked the block size and lock; no alignment assumption.
         let value = unsafe { ptr::read_unaligned(ptr) };
         unlock_global(global);
         if value == 0 {
-            return None;
+            return true;
         }
     }
-    read_unicode_text(snap_core::clipboard::MAX_TEXT_BYTES)
+    false
 }
 
-/// Replace the clipboard with Unicode text, normalizing newlines for Windows.
-pub fn set_clipboard_text(text: &str) -> io::Result<()> {
-    let wide = windows_text(text);
-    let bytes = wide.len() * size_of::<u16>();
-    let _guard = open_clipboard()?;
+fn read_format_bytes(format: u32) -> Option<Vec<u8>> {
+    // SAFETY: format is one of the formats queried on the open clipboard.
+    let data = unsafe { GetClipboardData(format) }.ok()?;
+    let global = HGLOBAL(data.0);
+    // SAFETY: GlobalSize reports the byte length of the clipboard block.
+    let size = unsafe { GlobalSize(global) };
+    if size == 0 || size > MAX_IMAGE_CLIP_BYTES {
+        return None;
+    }
+    // SAFETY: global is a valid clipboard HGLOBAL.
+    let ptr = unsafe { GlobalLock(global) } as *const u8;
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the lock succeeded over `size` bytes; copy only within the block.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, size) }.to_vec();
+    unlock_global(global);
+    Some(bytes)
+}
+
+enum Captured {
+    Png(Vec<u8>),
+    Dib(Vec<u8>),
+}
+
+/// Captures clipboard content for history. `images` includes copied pictures;
+/// non-blank text wins over an image because some apps offer both. Only bytes
+/// are copied here; decoding happens off the host thread.
+pub(crate) fn clipboard_for_history(images: bool) -> Option<Copied> {
+    let captured = {
+        let _guard = open_clipboard().ok()?;
+        if excluded_from_history() {
+            return None;
+        }
+        if let Some(text) = read_unicode_text(snap_core::clipboard::MAX_TEXT_BYTES)
+            && !text.trim().is_empty()
+        {
+            return Some(Copied::Text(text));
+        }
+        if !images {
+            return None;
+        }
+        // SAFETY: RegisterClipboardFormatW only registers or returns a format id.
+        let png_format = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+        // SAFETY: IsClipboardFormatAvailable only queries a format id.
+        let available = |format| unsafe { IsClipboardFormatAvailable(format) }.is_ok();
+        if png_format != 0 && available(png_format) {
+            read_format_bytes(png_format).map(Captured::Png)
+        } else if available(CF_DIB) {
+            read_format_bytes(CF_DIB).map(Captured::Dib)
+        } else {
+            None
+        }
+    }?;
+    match captured {
+        Captured::Png(bytes) => Some(Copied::Image(bytes)),
+        Captured::Dib(bytes) => image::dib_to_bmp(&bytes).map(Copied::Image),
+    }
+}
+
+fn alloc_global<T: Copy>(items: &[T]) -> io::Result<HGLOBAL> {
+    let bytes = items
+        .len()
+        .checked_mul(size_of::<T>())
+        .filter(|bytes| *bytes > 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty clipboard data"))?;
     // SAFETY: GlobalAlloc allocates movable global memory; failure returns Err.
     let global = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) }?;
     // SAFETY: global is a valid HGLOBAL and remains locked until unlock_global.
@@ -190,24 +262,117 @@ pub fn set_clipboard_text(text: &str) -> io::Result<()> {
         free_global(global);
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: locked points to at least bytes bytes of writable global memory.
+    // SAFETY: locked points to at least bytes writable bytes, aligned for global memory.
     unsafe {
-        ptr::copy_nonoverlapping(wide.as_ptr(), locked as *mut u16, wide.len());
+        ptr::copy_nonoverlapping(items.as_ptr(), locked as *mut T, items.len());
     }
     unlock_global(global);
+    Ok(global)
+}
+
+fn empty_clipboard() -> io::Result<()> {
     // SAFETY: clipboard is open on this thread; emptying releases only the old contents.
-    if let Err(error) = unsafe { EmptyClipboard() } {
-        free_global(global);
-        return Err(error.into());
-    }
+    unsafe { EmptyClipboard() }.map_err(Into::into)
+}
+
+fn set_clipboard_data(format: u32, global: HGLOBAL) -> io::Result<()> {
     // SAFETY: ownership of global transfers to the clipboard on success; on failure we free it.
-    match unsafe { SetClipboardData(CF_UNICODETEXT, Some(HANDLE(global.0))) } {
+    match unsafe { SetClipboardData(format, Some(HANDLE(global.0))) } {
         Ok(_) => Ok(()),
         Err(error) => {
             free_global(global);
             Err(error.into())
         }
     }
+}
+
+/// Replace the clipboard with Unicode text, normalizing newlines for Windows.
+pub fn set_clipboard_text(text: &str) -> io::Result<()> {
+    let wide = windows_text(text);
+    let _guard = open_clipboard()?;
+    let global = alloc_global(&wide)?;
+    if let Err(error) = empty_clipboard() {
+        free_global(global);
+        return Err(error);
+    }
+    set_clipboard_data(CF_UNICODETEXT, global)
+}
+
+/// Replace the clipboard with a 32-bit bitmap and its PNG bytes.
+pub fn set_clipboard_image(pixels: &Pixels, png: &[u8]) -> io::Result<()> {
+    if png.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty PNG image",
+        ));
+    }
+    let dib = dib_from_pixels(pixels)?;
+    // SAFETY: RegisterClipboardFormatW only registers or returns a format id.
+    let png_format = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+    if png_format == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _guard = open_clipboard()?;
+    let png_global = alloc_global(png)?;
+    let dib_global = match alloc_global(&dib) {
+        Ok(global) => global,
+        Err(error) => {
+            free_global(png_global);
+            return Err(error);
+        }
+    };
+    if let Err(error) = empty_clipboard() {
+        free_global(png_global);
+        free_global(dib_global);
+        return Err(error);
+    }
+    // Either format alone still pastes, and each call takes or frees its memory.
+    let png = set_clipboard_data(png_format, png_global);
+    set_clipboard_data(CF_DIB, dib_global).or(png)
+}
+
+fn dib_from_pixels(pixels: &Pixels) -> io::Result<Vec<u8>> {
+    let width = pixels.width;
+    let height = pixels.height;
+    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "image dimensions are out of range",
+        ));
+    }
+    let row_bytes = width
+        .checked_mul(4)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "image is too large"))?;
+    let pixel_bytes = row_bytes
+        .checked_mul(height)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "image is too large"))?;
+    let expected = pixel_bytes as usize;
+    if pixels.rgba.len() != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pixel buffer has the wrong size",
+        ));
+    }
+    let mut dib = Vec::with_capacity(BITMAPINFOHEADER_BYTES + expected);
+    dib.extend_from_slice(&(BITMAPINFOHEADER_BYTES as u32).to_le_bytes());
+    dib.extend_from_slice(&(width as i32).to_le_bytes());
+    dib.extend_from_slice(&(height as i32).to_le_bytes());
+    dib.extend_from_slice(&1u16.to_le_bytes());
+    dib.extend_from_slice(&32u16.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    dib.extend_from_slice(&pixel_bytes.to_le_bytes());
+    dib.extend_from_slice(&0i32.to_le_bytes());
+    dib.extend_from_slice(&0i32.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes());
+    for row_index in (0..height).rev() {
+        let start = (row_index * row_bytes) as usize;
+        let row = &pixels.rgba[start..start + row_bytes as usize];
+        for pixel in row.as_chunks::<4>().0 {
+            dib.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+        }
+    }
+    Ok(dib)
 }
 
 /// Read Unicode text for an explicit paste, not for history capture.

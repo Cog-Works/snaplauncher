@@ -263,6 +263,12 @@ fn number(input: &str, start: usize) -> Option<(f64, bool, usize)> {
     value.is_finite().then_some((value, false, i))
 }
 
+/// A bare arithmetic expression, with no unit conversion; used by currency input.
+pub(crate) fn amount(input: &str) -> Option<f64> {
+    let tokens = tokenize(input.trim())?;
+    arithmetic(&tokens, false)
+}
+
 fn arithmetic(tokens: &[Token<'_>], require_meaningful: bool) -> Option<f64> {
     if tokens.is_empty() {
         return None;
@@ -608,7 +614,7 @@ fn trim_scientific(raw: &str) -> String {
     }
 }
 
-fn group_digits(digits: &str) -> String {
+pub(crate) fn group_digits(digits: &str) -> String {
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     let first = match digits.len() % 3 {
         0 => 3,

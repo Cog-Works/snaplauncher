@@ -15,7 +15,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
+    TerminateProcess,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow,
@@ -399,6 +400,12 @@ pub fn is_usable(hwnd: isize) -> bool {
     unsafe { IsWindow(Some(target)).as_bool() && IsWindowVisible(target).as_bool() }
 }
 
+/// Whether `hwnd` is the window in front now.
+pub fn is_front(hwnd: isize) -> bool {
+    // SAFETY: GetForegroundWindow has no preconditions.
+    unsafe { GetForegroundWindow() }.0 as isize == hwnd
+}
+
 /// Restores it if minimized and brings it to the front.
 pub fn focus(hwnd: isize) -> io::Result<()> {
     let target = HWND(hwnd as *mut c_void);
@@ -469,6 +476,34 @@ pub fn close(hwnd: isize) -> io::Result<()> {
     unsafe {
         PostMessageW(Some(target), WM_CLOSE, WPARAM(0), LPARAM(0))?;
     }
+    Ok(())
+}
+
+/// Terminates the process that owns the window.
+pub fn end_task(hwnd: isize) -> io::Result<()> {
+    let target = HWND(hwnd as *mut c_void);
+    let mut pid = 0u32;
+    // SAFETY: GetWindowThreadProcessId writes the process id only for a live handle.
+    unsafe { GetWindowThreadProcessId(target, Some(&mut pid)) };
+    if pid == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "window does not exist",
+        ));
+    }
+    // SAFETY: GetCurrentProcessId has no preconditions.
+    let own = unsafe { GetCurrentProcessId() };
+    if pid == own {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot end this process",
+        ));
+    }
+    // SAFETY: OpenProcess returns a valid handle or an error.
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }?;
+    let _guard = OwnedHandle(handle.0 as isize);
+    // SAFETY: handle is valid for the guard's lifetime; 1 is the exit code.
+    unsafe { TerminateProcess(handle, 1) }?;
     Ok(())
 }
 

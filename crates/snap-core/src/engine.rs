@@ -3,12 +3,17 @@ use crate::{
     calc,
     clipboard::{Clip, History},
     config::{Config, Quicklink, percent_encode},
+    currency,
+    dates::{self, Date},
+    emoji,
     frecency::Frecency,
     fuzzy,
     model::{
         Action, App, Effect, Glyph, Icon, Item, OpenWindow, Placement, Section, SystemCommand, View,
     },
     script::Script,
+    settings_pages::PAGES,
+    update::Release,
 };
 use std::{
     borrow::Cow,
@@ -21,6 +26,7 @@ use std::{
 const MAX_VIEW_ROWS: usize = 200;
 const MAX_RESULTS: usize = 50;
 const MAX_SUGGESTIONS: usize = 8;
+const MAX_RECENT_EMOJI: usize = 24;
 
 /// Sources are replaced whole as background loads finish.
 #[derive(Default)]
@@ -39,6 +45,12 @@ pub struct Sources {
     pub history: History,
     /// Use counts and timestamps for ranking.
     pub frecency: Frecency,
+    /// Today's date for calculator date questions.
+    pub today: Date,
+    /// A newer published release, when one is known.
+    pub update: Option<Release>,
+    /// Daily exchange rates, when they have been fetched.
+    pub rates: Option<currency::Rates>,
 }
 
 /// Ranks search results without performing I/O.
@@ -170,7 +182,29 @@ impl Engine {
             View::Files => self.files(query, now),
             View::Windows => self.windows(query),
             View::Snippets => self.snippets(query, now),
+            View::Emoji => self.emoji(query, now),
+            View::Script => Vec::new(),
         }
+    }
+
+    /// The root row with `title`, ignoring case.
+    pub fn root_by_title(&self, title: &str) -> Option<&Item> {
+        let title = title.trim();
+        if title.is_empty() {
+            return None;
+        }
+        self.root
+            .iter()
+            .map(|item| item.as_ref())
+            .find(|item| item.title.eq_ignore_ascii_case(title))
+    }
+
+    /// The root row with `id`.
+    pub fn root_by_id(&self, id: &str) -> Option<&Item> {
+        self.root
+            .iter()
+            .map(|item| item.as_ref())
+            .find(|item| item.id == id)
     }
 
     fn root_empty(&self, now: u64) -> Vec<Section> {
@@ -189,7 +223,7 @@ impl Engine {
                 scored.insert(position, (index, score));
             }
         }
-        let mut sections = Vec::with_capacity(2);
+        let mut sections = Vec::with_capacity(3);
         if !scored.is_empty() {
             let items = scored
                 .iter()
@@ -200,9 +234,19 @@ impl Engine {
                 items,
             });
         }
+        if self.sources.config.online.updates
+            && let Some(release) = &self.sources.update
+        {
+            sections.push(Section {
+                title: "Update".to_owned(),
+                items: vec![Arc::new(update_item(release))],
+            });
+        }
         let mut commands = Vec::with_capacity(self.root.len() - scored.len());
         for (index, item) in self.root.iter().enumerate() {
-            if !scored.iter().any(|&(suggested, _)| suggested == index) {
+            if item.kind != "Windows Setting"
+                && !scored.iter().any(|&(suggested, _)| suggested == index)
+            {
                 commands.push(Arc::clone(item));
             }
         }
@@ -217,29 +261,20 @@ impl Engine {
 
     fn root_typed(&self, query: &str, now: u64) -> Vec<Section> {
         let mut sections = Vec::new();
-        if let Some(answer) = calc::evaluate(query) {
-            let text: Arc<str> = answer.copy.into();
-            let item = Item {
-                id: format!("calc:{query}"),
-                title: answer.display,
-                subtitle: answer.expression,
-                kind: "Calculator",
-                icon: Icon::Glyph(Glyph::Calculator),
-                keywords: Vec::new(),
-                actions: vec![
-                    Action {
-                        title: "Copy",
-                        effect: Effect::Copy(text.clone()),
-                    },
-                    Action {
-                        title: "Paste",
-                        effect: Effect::Paste(text),
-                    },
-                ],
-            };
+        let answer = dates::evaluate(query, self.sources.today)
+            .or_else(|| {
+                if !self.sources.config.online.currency {
+                    return None;
+                }
+                let rates = self.sources.rates.as_ref()?;
+                let conversion = currency::parse(query)?;
+                currency::answer(&conversion, rates)
+            })
+            .or_else(|| calc::evaluate(query));
+        if let Some(answer) = answer {
             sections.push(Section {
                 title: "Calculator".to_owned(),
-                items: vec![Arc::new(item)],
+                items: vec![Arc::new(answer_item(query, answer))],
             });
         }
 
@@ -453,6 +488,78 @@ impl Engine {
             vec![Section {
                 title: "Snippets".to_owned(),
                 items,
+            }]
+        }
+    }
+
+    fn emoji(&self, query: &str, now: u64) -> Vec<Section> {
+        let entries = emoji::entries();
+        if query.is_empty() {
+            let mut recent: Vec<(f64, usize)> = entries
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| {
+                    let score = self.sources.frecency.score(&entry.id, now);
+                    (score > 0.0).then_some((score, index))
+                })
+                .collect();
+            recent.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            recent.truncate(MAX_RECENT_EMOJI);
+            let mut sections = Vec::with_capacity(2);
+            if !recent.is_empty() {
+                sections.push(Section {
+                    title: "Recent".to_owned(),
+                    items: recent
+                        .into_iter()
+                        .map(|(_, index)| Arc::new(emoji_item(&entries[index])))
+                        .collect(),
+                });
+            }
+            let items: Vec<Arc<Item>> = entries
+                .iter()
+                .take(MAX_VIEW_ROWS)
+                .map(|entry| Arc::new(emoji_item(entry)))
+                .collect();
+            sections.push(Section {
+                title: "Emoji & Symbols".to_owned(),
+                items,
+            });
+            return sections;
+        }
+        let prepared = fuzzy::Query::new(query);
+        let mut matches: Vec<(f64, usize)> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let by_name = prepared.score(entry.name);
+                let by_shortcode = entry
+                    .shortcodes
+                    .iter()
+                    .filter_map(|shortcode| prepared.score(shortcode).map(|score| score * 3 / 4))
+                    .max();
+                let fuzzy_score = match (by_name, by_shortcode) {
+                    (Some(name), Some(shortcode)) => name.max(shortcode),
+                    (Some(name), None) => name,
+                    (None, Some(shortcode)) => shortcode,
+                    (None, None) => return None,
+                };
+                let frecency = self.sources.frecency.score(&entry.id, now);
+                let score = f64::from(fuzzy_score) * (1.0 + 0.1 * frecency.ln_1p());
+                Some((score, index))
+            })
+            .collect();
+        rank_view(&mut matches, |a, b| {
+            b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+        });
+        if matches.is_empty() {
+            Vec::new()
+        } else {
+            vec![Section {
+                title: "Emoji & Symbols".to_owned(),
+                items: matches
+                    .into_iter()
+                    .map(|(_, index)| Arc::new(emoji_item(&entries[index])))
+                    .collect(),
             }]
         }
     }
@@ -928,6 +1035,23 @@ fn builtin_items() -> Vec<Item> {
         Effect::Push(View::Snippets),
         &["snippets", "snippet", "text", "templates", "insert"],
     );
+    push(
+        "cmd:view.emoji",
+        "Emoji & Symbols",
+        "",
+        "Command",
+        Glyph::Emoji,
+        "Open",
+        Effect::Push(View::Emoji),
+        &[
+            "emoji",
+            "emoticon",
+            "smiley",
+            "symbol",
+            "character",
+            "arrow",
+        ],
+    );
 
     for (command, title, icon, keywords) in [
         (
@@ -1077,6 +1201,22 @@ fn builtin_items() -> Vec<Item> {
         Effect::Quit,
         &["quit", "exit", "close", "quit snaplauncher"],
     );
+
+    for &(title, suffix, keywords) in PAGES {
+        let id = format!("cmd:settings.{suffix}");
+        let mut all_keywords = keywords.to_vec();
+        all_keywords.push("settings");
+        push(
+            &id,
+            title,
+            "",
+            "Windows Setting",
+            Glyph::Settings,
+            "Open",
+            Effect::Open(format!("ms-settings:{suffix}").into()),
+            &all_keywords,
+        );
+    }
     items
 }
 
@@ -1211,6 +1351,30 @@ fn window_title<'a>(window: &'a OpenWindow, exe: &'a str) -> &'a str {
 
 fn window_item(window: &OpenWindow) -> Item {
     let exe = window.exe.to_string_lossy().into_owned();
+    let mut actions = vec![
+        Action {
+            title: "Focus",
+            effect: Effect::FocusWindow(window.hwnd),
+        },
+        Action {
+            title: "Close",
+            effect: Effect::CloseWindow(window.hwnd),
+        },
+    ];
+    let shared_process = window
+        .exe
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("explorer.exe")
+                || name.eq_ignore_ascii_case("ApplicationFrameHost.exe")
+        });
+    if !shared_process {
+        actions.push(Action {
+            title: "End Task",
+            effect: Effect::EndTask(window.hwnd),
+        });
+    }
     Item {
         id: format!("win:{}", window.hwnd),
         title: window_title(window, &exe).to_owned(),
@@ -1218,16 +1382,7 @@ fn window_item(window: &OpenWindow) -> Item {
         kind: "Window",
         icon: Icon::Glyph(Glyph::Window),
         keywords: vec![exe],
-        actions: vec![
-            Action {
-                title: "Focus",
-                effect: Effect::FocusWindow(window.hwnd),
-            },
-            Action {
-                title: "Close",
-                effect: Effect::CloseWindow(window.hwnd),
-            },
-        ],
+        actions,
     }
 }
 
@@ -1249,6 +1404,75 @@ fn score_window(query: &fuzzy::Query<'_>, title: &str, exe: &str) -> Option<u32>
         .max(query.score(exe).map(|score| score * 3 / 4))
 }
 
+fn update_item(release: &Release) -> Item {
+    let version = format!(
+        "{}.{}.{}",
+        release.version[0], release.version[1], release.version[2]
+    );
+    Item {
+        id: format!("update:{version}"),
+        title: format!("SnapLauncher {version} is available"),
+        subtitle: release.url.clone(),
+        kind: "Update",
+        icon: Icon::Glyph(Glyph::Globe),
+        keywords: Vec::new(),
+        actions: vec![Action {
+            title: "Open Download Page",
+            effect: Effect::OpenUrl(release.url.clone()),
+        }],
+    }
+}
+
+fn answer_item(query: &str, answer: calc::Answer) -> Item {
+    let text: Arc<str> = answer.copy.into();
+    Item {
+        id: format!("calc:{query}"),
+        title: answer.display,
+        subtitle: answer.expression,
+        kind: "Calculator",
+        icon: Icon::Glyph(Glyph::Calculator),
+        keywords: Vec::new(),
+        actions: vec![
+            Action {
+                title: "Copy",
+                effect: Effect::Copy(text.clone()),
+            },
+            Action {
+                title: "Paste",
+                effect: Effect::Paste(text),
+            },
+        ],
+    }
+}
+
+fn emoji_item(entry: &emoji::Entry) -> Item {
+    let text: Arc<str> = Arc::from(entry.text);
+    let subtitle = entry
+        .shortcodes
+        .iter()
+        .map(|shortcode| format!(":{shortcode}:"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Item {
+        id: entry.id.clone(),
+        title: entry.name.to_owned(),
+        subtitle,
+        kind: "Emoji",
+        icon: Icon::Text(Arc::from(entry.shown)),
+        keywords: Vec::new(),
+        actions: vec![
+            Action {
+                title: "Paste",
+                effect: Effect::Paste(text.clone()),
+            },
+            Action {
+                title: "Copy",
+                effect: Effect::Copy(text),
+            },
+        ],
+    }
+}
+
 /// Format the age of a clipboard entry from two Unix timestamps in seconds.
 pub fn relative_age(at: u64, now: u64) -> String {
     let seconds = now.saturating_sub(at);
@@ -1268,13 +1492,47 @@ pub fn relative_age(at: u64, now: u64) -> String {
 }
 
 fn clip_item(clip: &Clip, now: u64) -> Item {
+    let age = relative_age(clip.at, now);
+    if let Some(image) = clip.image() {
+        let file: Arc<str> = Arc::from(image.file.as_str());
+        return Item {
+            id: format!("clip:{}", clip.id),
+            title: "Image".to_owned(),
+            subtitle: format!("{age} · {} × {}", image.width, image.height),
+            kind: "Clipboard",
+            icon: Icon::Glyph(Glyph::Image),
+            keywords: Vec::new(),
+            actions: vec![
+                Action {
+                    title: "Paste",
+                    effect: Effect::PasteImage(file.clone()),
+                },
+                Action {
+                    title: "Copy",
+                    effect: Effect::CopyImage(file),
+                },
+                Action {
+                    title: if clip.pinned { "Unpin" } else { "Pin" },
+                    effect: Effect::TogglePinClip(clip.id),
+                },
+                Action {
+                    title: "Delete",
+                    effect: Effect::DeleteClip(clip.id),
+                },
+                Action {
+                    title: "Clear History",
+                    effect: Effect::ClearClips,
+                },
+            ],
+        };
+    }
     let title = clip.title().to_owned();
     let chars = clip.char_count();
     let unit = if chars == 1 { "char" } else { "chars" };
     Item {
         id: format!("clip:{}", clip.id),
         title,
-        subtitle: format!("{} · {chars} {unit}", relative_age(clip.at, now)),
+        subtitle: format!("{age} · {chars} {unit}"),
         kind: "Clipboard",
         icon: Icon::Glyph(Glyph::Clipboard),
         keywords: Vec::new(),
@@ -1435,6 +1693,7 @@ mod tests {
                 path: PathBuf::from("C:\\Scripts\\hello.ps1"),
                 title: "Hello Script".to_owned(),
                 description: "Greets".to_owned(),
+                ..Script::default()
             }],
             ..Sources::default()
         };
@@ -1796,6 +2055,46 @@ mod tests {
     }
 
     #[test]
+    fn image_clip_shows_size_and_uses_image_effects() {
+        let mut sources = Sources::default();
+        assert!(sources.history.push_image(
+            crate::clipboard::ClipImage {
+                file: "0123456789abcdef.png".to_owned(),
+                width: 1920,
+                height: 1080,
+                bytes: 42,
+            },
+            180,
+            200,
+        ));
+        let id = sources.history.iter().next().unwrap().id;
+        let engine = Engine::new(sources);
+        let sections = engine.search(View::Clipboard, "", 300);
+        let clip = &section(&sections, "Clipboard History").items[0];
+        assert_eq!(clip.title, "Image");
+        assert_eq!(clip.subtitle, "2m ago · 1920 × 1080");
+        assert_eq!(clip.icon, Icon::Glyph(Glyph::Image));
+        assert_eq!(
+            clip.actions
+                .iter()
+                .map(|action| action.title)
+                .collect::<Vec<_>>(),
+            vec!["Paste", "Copy", "Pin", "Delete", "Clear History"]
+        );
+        assert_eq!(
+            clip.actions[0].effect,
+            Effect::PasteImage("0123456789abcdef.png".into())
+        );
+        assert_eq!(
+            clip.actions[1].effect,
+            Effect::CopyImage("0123456789abcdef.png".into())
+        );
+        assert_eq!(clip.actions[2].effect, Effect::TogglePinClip(id));
+        assert_eq!(clip.actions[3].effect, Effect::DeleteClip(id));
+        assert_eq!(clip.actions[4].effect, Effect::ClearClips);
+    }
+
+    #[test]
     fn files_and_snippets_use_frecency() {
         let mut sources = Sources {
             files: vec![
@@ -1994,5 +2293,111 @@ mod tests {
         assert!(!files.is_empty());
         assert!(files.len() <= 200);
         assert_eq!(files[0].title, "report_99999.txt");
+    }
+
+    #[test]
+    fn windows_settings_pages_are_searchable_but_hidden_from_the_empty_root() {
+        let engine = Engine::new(Sources::default());
+        let sections = engine.search(View::Root, "bluetooth", 0);
+        let results = section(&sections, "Results");
+        let bluetooth = results
+            .items
+            .iter()
+            .find(|item| item.id == "cmd:settings.bluetooth")
+            .expect("bluetooth settings page");
+        assert_eq!(bluetooth.title, "Bluetooth");
+        assert_eq!(bluetooth.kind, "Windows Setting");
+        assert_eq!(
+            bluetooth.actions[0].effect,
+            Effect::Open("ms-settings:bluetooth".into())
+        );
+        assert!(
+            bluetooth
+                .keywords
+                .iter()
+                .any(|keyword| keyword == "settings")
+        );
+
+        let empty = engine.search(View::Root, "", 0);
+        assert!(
+            empty
+                .iter()
+                .flat_map(|section| &section.items)
+                .all(|item| item.kind != "Windows Setting")
+        );
+    }
+
+    #[test]
+    fn emoji_search_finds_party_popper_by_shortcode() {
+        let engine = Engine::new(Sources::default());
+        let sections = engine.search(View::Emoji, "tada", 0);
+        assert_eq!(sections[0].title, "Emoji & Symbols");
+        let first = &sections[0].items[0];
+        assert_eq!(first.title, "party popper");
+        assert_eq!(first.id, "emoji:🎉");
+        assert_eq!(first.kind, "Emoji");
+        assert_eq!(first.actions[0].effect, Effect::Paste("🎉".into()));
+        assert_eq!(first.actions[1].effect, Effect::Copy("🎉".into()));
+    }
+
+    #[test]
+    fn currency_answers_only_when_enabled_and_rates_are_known() {
+        let rates =
+            crate::currency::Rates::parse(br#"{"date":"2026-12-30","rates":{"INR":93.68}}"#, 10)
+                .unwrap();
+        let sources = Sources {
+            rates: Some(rates.clone()),
+            ..Sources::default()
+        };
+        let engine = Engine::new(sources);
+        let sections = engine.search(View::Root, "50 usd to inr", 0);
+        let answer = section(&sections, "Calculator");
+        assert_eq!(answer.items[0].title, "4,684.00 INR");
+
+        let mut off = Sources::default();
+        off.config.online.currency = false;
+        off.rates = Some(rates);
+        let engine = Engine::new(off);
+        let sections = engine.search(View::Root, "50 usd to inr", 0);
+        assert!(sections.iter().all(|section| section.title != "Calculator"));
+
+        let mut no_rates = Sources::default();
+        no_rates.config.online.currency = true;
+        let engine = Engine::new(no_rates);
+        let sections = engine.search(View::Root, "50 usd to inr", 0);
+        assert!(sections.iter().all(|section| section.title != "Calculator"));
+    }
+
+    #[test]
+    fn update_row_follows_the_known_release_and_the_toggle() {
+        let release = Release {
+            version: [0, 4, 1],
+            url: "https://github.com/Cog-Works/snaplauncher/releases/tag/v0.4.1".to_owned(),
+        };
+        let sources = Sources {
+            update: Some(release),
+            ..Sources::default()
+        };
+        let engine = Engine::new(sources);
+        let sections = engine.search(View::Root, "", 0);
+        let update = section(&sections, "Update");
+        let row = &update.items[0];
+        assert_eq!(row.id, "update:0.4.1");
+        assert_eq!(row.title, "SnapLauncher 0.4.1 is available");
+        assert_eq!(row.actions[0].title, "Open Download Page");
+        assert_eq!(
+            row.actions[0].effect,
+            Effect::OpenUrl("https://github.com/Cog-Works/snaplauncher/releases/tag/v0.4.1".into())
+        );
+
+        let mut off = Sources::default();
+        off.config.online.updates = false;
+        off.update = Some(Release {
+            version: [0, 4, 1],
+            url: "https://github.com/Cog-Works/snaplauncher/releases/tag/v0.4.1".to_owned(),
+        });
+        let engine = Engine::new(off);
+        let sections = engine.search(View::Root, "", 0);
+        assert!(sections.iter().all(|section| section.title != "Update"));
     }
 }

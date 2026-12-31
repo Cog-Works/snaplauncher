@@ -3,6 +3,7 @@
 mod app;
 mod file_search;
 mod icons;
+mod library;
 mod settings;
 mod snapshot;
 mod theme;
@@ -92,6 +93,9 @@ fn build(cx: &mut WindowContext) {
         clipboard: data_dir.join("clipboard.json"),
         frecency: data_dir.join("frecency.json"),
         scripts: data_dir.join("scripts"),
+        updates: data_dir.join("updates.json"),
+        rates: data_dir.join("rates.json"),
+        clips: data_dir.join("clips"),
     };
     let mut errors = Vec::new();
     if let Err(e) = std::fs::create_dir_all(&paths.scripts) {
@@ -105,7 +109,7 @@ fn build(cx: &mut WindowContext) {
 
     if let Ok(Some(host)) = &host
         && config.clipboard.enabled
-        && let Err(e) = host.set_clipboard_enabled(true)
+        && let Err(e) = host.set_clipboard(true, config.clipboard.images)
     {
         errors.push(format!("Clipboard history: {e}"));
     }
@@ -114,14 +118,15 @@ fn build(cx: &mut WindowContext) {
     let appearance = runtime.signal(config.appearance);
     let look = theme::install(&runtime, cx.ui.theme(), blurred.clone(), appearance.clone());
 
-    let (history, create_clipboard) = match storage::load::<History>(&paths.clipboard) {
-        Ok(Some(history)) => (history, false),
-        Ok(None) => (History::default(), true),
-        Err(e) => {
-            errors.push(e.to_string());
-            (History::default(), false)
-        }
-    };
+    let (history, create_clipboard, cleanup_clips) =
+        match storage::load::<History>(&paths.clipboard) {
+            Ok(Some(history)) => (history, false, true),
+            Ok(None) => (History::default(), true, true),
+            Err(e) => {
+                errors.push(e.to_string());
+                (History::default(), false, false)
+            }
+        };
     let (frecency, create_frecency) = match storage::load::<Frecency>(&paths.frecency) {
         Ok(Some(frecency)) => (frecency, false),
         Ok(None) => (Frecency::default(), true),
@@ -132,6 +137,9 @@ fn build(cx: &mut WindowContext) {
     };
 
     let scripts = script::discover(&paths.scripts);
+    let time = shell::local_time();
+    let today =
+        snap_core::dates::Date::new(i32::from(time.year), time.month, time.day).unwrap_or_default();
     let sources = Sources {
         config,
         apps: Vec::new(),
@@ -140,6 +148,9 @@ fn build(cx: &mut WindowContext) {
         windows: Vec::new(),
         history,
         frecency,
+        today,
+        update: None,
+        rates: None,
     };
     let engine = Engine::new(sources);
 
@@ -160,6 +171,7 @@ fn build(cx: &mut WindowContext) {
         startup_errors: errors,
         create_clipboard,
         create_frecency,
+        cleanup_clips,
     });
     app.keep(look);
     *app_cell.borrow_mut() = Rc::downgrade(&app);
@@ -172,10 +184,25 @@ fn build(cx: &mut WindowContext) {
     {
         let engine = app.engine.borrow();
         let config = &engine.sources.config;
-        if let Some(host) = app.host.borrow().as_ref()
-            && let Err(e) = host.set_hotkey(&config.hotkey)
-        {
-            app.add_startup_error(format!("Hotkey {:?}: {e}", config.hotkey));
+        if let Some(host) = app.host.borrow().as_ref() {
+            if let Err(e) = host.set_hotkey(&config.hotkey) {
+                app.add_startup_error(format!("Hotkey {:?}: {e}", config.hotkey));
+            }
+            let hotkeys: Vec<String> = config
+                .hotkeys
+                .iter()
+                .map(|entry| entry.hotkey.clone())
+                .collect();
+            match host.set_item_hotkeys(&hotkeys) {
+                Ok(results) => {
+                    for (entry, result) in config.hotkeys.iter().zip(results) {
+                        if let Err(e) = result {
+                            app.add_startup_error(format!("Shortcut {:?}: {e}", entry.hotkey));
+                        }
+                    }
+                }
+                Err(e) => app.add_startup_error(format!("Shortcuts: {e}")),
+            }
         }
         if let Err(e) = shell::set_launch_at_login(config.launch_at_login) {
             app.add_startup_error(format!("Launch at login: {e}"));
