@@ -1,6 +1,4 @@
-; Per-user installer, no administrator rights needed. From the repository root:
-;   cargo build --profile dist --target x86_64-pc-windows-gnu -p snaplauncher
-;   makensis -DVERSION=0.1.0 packaging/setup.nsi
+; Per-user installer, no administrator rights needed. Build with packaging/release.ps1.
 Unicode true
 ManifestDPIAware true
 RequestExecutionLevel user
@@ -12,15 +10,15 @@ SetCompressor /SOLID lzma
 !include x64.nsh
 
 !ifndef VERSION
-  !error "Pass -DVERSION=x.y.z"
+  !error "Pass /DVERSION=x.y.z"
 !endif
 !define APP "SnapLauncher"
 !define EXE "snaplauncher.exe"
-!define DIST "../target/x86_64-pc-windows-gnu/dist"
+!define DIST "..\target\x86_64-pc-windows-msvc\dist"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP}"
 
 Name "${APP}"
-OutFile "${DIST}/${APP}-Setup-${VERSION}.exe"
+OutFile "${DIST}\${APP}-Setup-${VERSION}.exe"
 InstallDir "$LOCALAPPDATA\Programs\${APP}"
 InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
 
@@ -72,8 +70,8 @@ FunctionEnd
 Section
   !insertmacro RemoveExe
   SetOutPath "$INSTDIR"
-  File "${DIST}/${EXE}"
-  File "/oname=Geist font license.txt" "../crates/snaplauncher/fonts/OFL.txt"
+  File "${DIST}\${EXE}"
+  File "/oname=Geist font license.txt" "..\crates\snaplauncher\fonts\OFL.txt"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${EXE}"
 

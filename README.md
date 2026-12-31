@@ -92,7 +92,7 @@ cargo test -- --test-threads=1
 
 Quit any running SnapLauncher first: only one can run, and some tests need its place. The tests also use the clipboard.
 
-`packaging/release.sh` builds the setup on Linux. It needs `jq`, `makensis` and the MinGW-w64 toolchain.
+To build the installer, run `pwsh -File packaging/release.ps1` on 64-bit Windows with Rust MSVC, PowerShell 7.4+, NSIS and 7-Zip. The script extracts the packaged launcher into a temporary directory and checks that it opens with a fresh profile. Quit SnapLauncher first and run the check from an account without SnapLauncher set to launch at login.
 
 | Crate | What it holds |
 |---|---|

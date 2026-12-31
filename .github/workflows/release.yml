@@ -1,6 +1,3 @@
-# Runs packaging/release.sh on GitHub:
-#   gh workflow run release.yml                    build and publish
-#   gh workflow run release.yml -f publish=false   build only
 name: release
 
 on:
@@ -18,62 +15,32 @@ concurrency: release
 
 jobs:
   setup:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: useblacksmith/checkout@v1
+      - uses: actions/checkout@v6
 
       - name: Install tools
         run: |
-          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu --no-self-update &
-          toolchain=$!
-          sudo apt-get update
-          # The MinGW metapackages also install a second (POSIX) toolchain.
-          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-win32 g++-mingw-w64-x86-64-win32 nsis
-          wait "$toolchain"
-          rustup default stable
-
-      - name: Identify compiler
-        id: rust
-        run: |
-          echo "version=$(rustc -V | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
-          # Keep runner-specific paths out of panic locations in the shipped EXE.
-          echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS=--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src=deps --remap-path-prefix=$GITHUB_WORKSPACE=." >> "$GITHUB_ENV"
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --no-self-update
+          rustup default stable-x86_64-pc-windows-msvc
+          choco install nsis -y --no-progress
 
       - name: Reuse Rust dependencies
-        uses: actions/cache@v5
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            target/debug/deps/*
-            target/debug/.fingerprint/*
-            target/debug/build/*
-            target/dist
-            target/x86_64-pc-windows-gnu/dist/deps/*
-            target/x86_64-pc-windows-gnu/dist/.fingerprint/*
-            target/x86_64-pc-windows-gnu/dist/build/*
-            !target/**/build/snap-core
-            !target/**/build/snap-win
-            !target/**/build/snaplauncher
-            !target/**/deps/*snap_core-*
-            !target/**/deps/*snap_win-*
-            !target/**/deps/snaplauncher-*
-            !target/**/.fingerprint/snap-*
-            !target/**/.fingerprint/snaplauncher-*
-          key: rust-${{ runner.os }}-${{ runner.arch }}-gnu-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml', '.github/workflows/release.yml') }}
-          restore-keys: |
-            rust-${{ runner.os }}-${{ runner.arch }}-gnu-${{ steps.rust.outputs.version }}-
+          shared-key: release-msvc
 
-      - name: Release
-        run: packaging/release.sh ${{ inputs.publish && '--publish' || '' }}
+      - name: Build and test installer
+        run: ./packaging/release.ps1 ${{ inputs.publish && '-Publish' || '' }}
         env:
           GH_TOKEN: ${{ github.token }}
-          # Each workspace target is built once on a disposable runner.
-          CARGO_INCREMENTAL: "0"
+          CARGO_INCREMENTAL: '0'
+          # Hosted Windows runners have no dedicated GPU. Use Direct3D WARP.
+          WGPU_FORCE_FALLBACK_ADAPTER: '1'
 
       - uses: actions/upload-artifact@v7
         with:
           name: setup
-          path: target/x86_64-pc-windows-gnu/dist/SnapLauncher-Setup-*.exe
+          path: target/x86_64-pc-windows-msvc/dist/SnapLauncher-Setup-*.exe
           if-no-files-found: error
