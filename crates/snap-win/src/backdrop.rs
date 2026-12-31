@@ -7,7 +7,9 @@ use core::ffi::c_void;
 use std::io;
 use windows::System::DispatcherQueueController;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
-use windows::UI::Composition::{CompositionBackdropBrush, Compositor, ContainerVisual};
+use windows::UI::Composition::{
+    CompositionBrush, CompositionEffectBrush, Compositor, ContainerVisual,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -24,6 +26,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, Interface, PCWSTR, w};
 use windows_numerics::{Vector2, Vector3};
+
+use crate::frost;
 
 const CLASS: PCWSTR = w!("SnapLauncherBackdrop");
 const SUBCLASS_ID: usize = 2;
@@ -46,7 +50,10 @@ pub struct Backdrop {
     launcher: HWND,
     window: OwnWindow,
     compositor: Compositor,
-    brush: CompositionBackdropBrush,
+    brush: CompositionBrush,
+    /// `brush` again. `None` where Windows refused the effect: its own
+    /// lighter blur shows then.
+    frosted: Option<CompositionEffectBrush>,
     root: ContainerVisual,
     // Both keep what the window shows alive.
     _target: DesktopWindowTarget,
@@ -86,7 +93,12 @@ impl Backdrop {
         let target = unsafe { interop.CreateDesktopWindowTarget(window.0, false) }?;
         let root = compositor.CreateContainerVisual()?;
         target.SetRoot(&root)?;
-        let brush = compositor.CreateHostBackdropBrush()?;
+        let behind: CompositionBrush = compositor.CreateHostBackdropBrush()?.cast()?;
+        let frosted = frost::brush(&compositor, &behind).ok();
+        let brush = match &frosted {
+            Some(frosted) => frosted.cast()?,
+            None => behind,
+        };
         // SAFETY: this thread owns the launcher; the procedure is 'static and
         // the window it is handed outlives it (`Drop` removes it first).
         unsafe { SetWindowSubclass(launcher, Some(follow), SUBCLASS_ID, window.0.0 as usize) }
@@ -96,6 +108,7 @@ impl Backdrop {
             window,
             compositor,
             brush,
+            frosted,
             root,
             _target: target,
             _queue: queue,
@@ -104,6 +117,13 @@ impl Backdrop {
 
     pub fn hwnd(&self) -> HWND {
         self.window.0
+    }
+
+    /// Blurs what is behind by `sigma` physical pixels, on top of Windows' own blur.
+    pub fn frost(&self, sigma: f32) {
+        if let Some(frosted) = &self.frosted {
+            let _ = frost::set_blur(frosted, sigma);
+        }
     }
 
     /// Shows the blur in `panes` alone, their corners rounded by `radius`.

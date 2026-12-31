@@ -8,20 +8,21 @@ use snap_core::{
 use snap_win::{host::is_hotkey, window};
 use zgx::{
     canvas::GradientStop,
-    compose::{View, button, column, div, row, scroll, slider, svg, text, text_signal},
+    compose::{View, button, column, div, row, scroll, slider, text, text_input, text_signal},
     input::{EventContext, EventPhase, InputEvent, Key, Modifiers},
     reactive::Signal,
+    scene::Color,
     semantics::{Live, Role},
     style::{Styled, Styles, rgb},
-    theme::{ThemeKind, Themes, tok},
+    theme::{ColorToken, ThemeKind, Themes, tok},
 };
 use zgx_desktop::{Titlebar, WindowContext, WindowFactory, WindowHandle, WindowOptions};
 
 use crate::{
-    app::{self, App},
-    icons::{self, Mark},
+    app::App,
+    icons::Mark,
     theme,
-    ui::{CLEAR, glyph_tile, key_cap, mark, rail, rule, veil},
+    ui::{CLEAR, corners, glyph_tile, grain, key_cap, mark, rail, rule, veil},
 };
 
 pub const TITLE: &str = "SnapLauncher Settings";
@@ -46,6 +47,9 @@ struct Settings {
     themes: Rc<Themes>,
     appearance: Signal<Appearance>,
     transparency: Signal<f32>,
+    frost: Signal<f32>,
+    accent_hex: Signal<String>,
+    dots_hex: Signal<String>,
     hotkey: Signal<String>,
     recording: Signal<bool>,
     login: Signal<bool>,
@@ -59,6 +63,8 @@ fn build(cx: &mut WindowContext, app: Rc<App>) {
     let engine = app.engine.borrow();
     let config = &engine.sources.config;
     let appearance = runtime.signal(config.appearance);
+    let accent_hex = runtime.signal(hex_text(Some(config.appearance.accent)));
+    let dots_hex = runtime.signal(hex_text(config.appearance.dots_color));
     // The preview has a wallpaper of its own to show through.
     let see_through = runtime.signal(true);
     let look = theme::install(&runtime, cx.ui.theme(), see_through, appearance.clone());
@@ -66,6 +72,9 @@ fn build(cx: &mut WindowContext, app: Rc<App>) {
         app: app.clone(),
         themes: cx.ui.theme().clone(),
         transparency: runtime.signal(f32::from(config.appearance.transparency)),
+        frost: runtime.signal(f32::from(config.appearance.frost)),
+        accent_hex,
+        dots_hex,
         appearance,
         hotkey: runtime.signal(config.hotkey.clone()),
         recording: runtime.signal(false),
@@ -80,8 +89,34 @@ fn build(cx: &mut WindowContext, app: Rc<App>) {
     let slide = settings.clone();
     let slide = runtime.effect(move || {
         let transparency = slide.transparency.get().round() as u8;
-        if slide.appearance.with_untracked(|a| a.transparency) != transparency {
-            slide.restyle(|a| a.transparency = transparency);
+        let frost = slide.frost.get().round() as u8;
+        if slide
+            .appearance
+            .with_untracked(|a| (a.transparency, a.frost))
+            != (transparency, frost)
+        {
+            slide.restyle(|a| {
+                a.transparency = transparency;
+                a.frost = frost;
+            });
+        }
+    });
+    let field = settings.clone();
+    let accent_field = runtime.effect(move || {
+        let text = field.accent_hex.get();
+        if let Some(accent) = Accent::from_hex(&text)
+            && field.appearance.with_untracked(|a| a.accent) != accent
+        {
+            field.restyle(|a| a.accent = accent);
+        }
+    });
+    let field = settings.clone();
+    let dots_field = runtime.effect(move || {
+        let text = field.dots_hex.get();
+        if let Some(accent) = Accent::from_hex(&text)
+            && field.appearance.with_untracked(|a| a.dots_color) != Some(accent)
+        {
+            field.restyle(|a| a.dots_color = Some(accent));
         }
     });
     // Left for another app's window, it no longer records: the hotkey works again.
@@ -104,7 +139,7 @@ fn build(cx: &mut WindowContext, app: Rc<App>) {
     cx.on_closed(move || {
         closing.app.on_left(None);
         closing.stop_recording();
-        drop((look, slide, front));
+        drop((look, slide, accent_field, dots_field, front));
     });
     let offset = runtime.signal(0.);
     cx.render(root(settings, offset));
@@ -342,21 +377,32 @@ fn section(title: &str, rows: Vec<View>) -> View {
 
 /// A setting: what it is, what it does if that isn't plain, and its control.
 fn setting(label: &str, hint: &str, control: View) -> View {
+    let hint = (!hint.is_empty()).then(|| hint_text(text(hint.to_owned())));
+    setting_row(label, hint, control)
+}
+
+/// Like [`setting`], with a hint that follows what it reads.
+fn setting_live(label: &str, hint: impl FnMut() -> String + 'static, control: View) -> View {
+    setting_row(label, Some(hint_text(text_signal(hint))), control)
+}
+
+fn hint_text(view: View) -> View {
+    view.w_full()
+        .text_wrap(true)
+        .text_size(12.)
+        .line_height(17.)
+        .text_color(tok::TEXT_SECONDARY)
+}
+
+fn setting_row(label: &str, hint: Option<View>, control: View) -> View {
     let mut words = column()
         .grow()
         .flex_basis(0.)
         .min_w(0.)
         .gap(2.)
         .child(text(label.to_owned()).font_weight(500).line_height(20.));
-    if !hint.is_empty() {
-        words = words.child(
-            text(hint.to_owned())
-                .w_full()
-                .text_wrap(true)
-                .text_size(12.)
-                .line_height(17.)
-                .text_color(tok::TEXT_SECONDARY),
-        );
+    if let Some(hint) = hint {
+        words = words.child(hint);
     }
     row()
         .w_full()
@@ -455,16 +501,86 @@ fn appearance_section(settings: Rc<Settings>) -> View {
             move |theme| write.restyle(|a| a.theme = theme),
         )
     };
+    let accent = {
+        let (value, choose) = (settings.clone(), settings.clone());
+        let value = move || Some(value.appearance.get().accent);
+        let choose = move |accent: Option<Accent>| {
+            if let Some(accent) = accent {
+                choose.restyle(|a| a.accent = accent);
+            }
+        };
+        let controls = accents(
+            settings.themes.clone(),
+            "Accent",
+            "Custom accent color",
+            false,
+            settings.accent_hex.clone(),
+            value,
+            choose,
+        );
+        let (read, themes) = (settings.clone(), settings.themes.clone());
+        setting_live(
+            "Accent",
+            move || {
+                let text = read.accent_hex.get();
+                if hex_invalid(&text) {
+                    "Not a color yet: use #RRGGBB".to_owned()
+                } else {
+                    accent_name(
+                        Some(read.appearance.get().accent),
+                        themes.color(tok::SELECTION),
+                    )
+                }
+            },
+            controls,
+        )
+    };
     let background = {
         let (read, write) = (settings.clone(), settings.clone());
         segmented(
             "Background",
             vec![
-                (Background::Glass, "Glass".into()),
+                (Background::Glass, "Frosted glass".into()),
                 (Background::Solid, "Solid".into()),
             ],
             move || read.appearance.get().background,
             move |background| write.restyle(|a| a.background = background),
+        )
+    };
+    let glass_rows = {
+        let shown = settings.clone();
+        let sliders = settings.clone();
+        column()
+            .w_full()
+            .child(setting("Background", "", background))
+            .child_when(
+                move || (shown.appearance.get().background == Background::Glass).then_some(()),
+                move |(), _| {
+                    let transparency = percent_slider(
+                        "Transparency",
+                        sliders.transparency.clone(),
+                        0. ..=f32::from(Appearance::MAX_TRANSPARENCY),
+                    );
+                    let frost = percent_slider("Frost", sliders.frost.clone(), 0. ..=100.);
+                    column()
+                        .w_full()
+                        .child(rule())
+                        .child(setting("Transparency", "", transparency))
+                        .child(rule())
+                        .child(setting(
+                            "Frost",
+                            "How much the desktop behind blurs, and how grainy the glass is.",
+                            frost,
+                        ))
+                },
+            )
+    };
+    let dots = {
+        let (read, write) = (settings.clone(), settings.clone());
+        toggle(
+            "Dots",
+            move || read.appearance.get().has_dots(),
+            move |on| write.restyle(|a| a.dots = Some(on)),
         )
     };
     let glow = {
@@ -472,47 +588,59 @@ fn appearance_section(settings: Rc<Settings>) -> View {
         toggle(
             "Corner glow",
             move || read.appearance.get().glow,
-            move |glow| write.restyle(|a| a.glow = glow),
+            move |glow| {
+                write.restyle(|a| {
+                    a.dots = Some(a.has_dots());
+                    a.glow = glow;
+                });
+            },
         )
     };
-    let glass = settings.clone();
-    let see_through = column()
-        .w_full()
-        .child(setting("Background", "", background))
-        .child_when(
-            move || (glass.appearance.get().background == Background::Glass).then_some(()),
-            {
-                let settings = settings.clone();
+    let corner_rows = {
+        let visible = settings.clone();
+        let color = settings;
+        column()
+            .w_full()
+            .child(setting("Corner glow", "", glow))
+            .child_when(
+                move || {
+                    let appearance = visible.appearance.get();
+                    (appearance.has_dots() || appearance.glow).then_some(())
+                },
                 move |(), _| {
-                    let shown = settings.transparency.clone();
-                    let control = row()
-                        .gap(12.)
-                        .items_center()
-                        .child(
-                            slider(
-                                "Transparency",
-                                settings.transparency.clone(),
-                                0. ..=f32::from(Appearance::MAX_TRANSPARENCY),
-                            )
-                            .w(180.)
-                            .bg(CLEAR)
-                            .border(0.)
-                            .text_color(tok::ACCENT),
-                        )
-                        .child(
-                            row().w(36.).justify_end().child(
-                                text_signal(move || format!("{:.0}%", shown.get()))
-                                    .text_size(13.)
-                                    .text_color(tok::TEXT_SECONDARY),
-                            ),
-                        );
-                    column()
-                        .w_full()
-                        .child(rule())
-                        .child(setting("Transparency", "", control))
-                }
-            },
-        );
+                    let (value, choose) = (color.clone(), color.clone());
+                    let value = move || value.appearance.get().dots_color;
+                    let choose =
+                        move |choice: Option<Accent>| choose.restyle(|a| a.dots_color = choice);
+                    let controls = accents(
+                        color.themes.clone(),
+                        "Dot and glow color",
+                        "Custom dot and glow color",
+                        true,
+                        color.dots_hex.clone(),
+                        value,
+                        choose,
+                    );
+                    let (read, themes) = (color.clone(), color.themes.clone());
+                    let row = setting_live(
+                        "Dot and glow color",
+                        move || {
+                            let text = read.dots_hex.get();
+                            if hex_invalid(&text) {
+                                "Not a color yet: use #RRGGBB".to_owned()
+                            } else {
+                                accent_name(
+                                    read.appearance.get().dots_color,
+                                    themes.color(tok::SELECTION),
+                                )
+                            }
+                        },
+                        controls,
+                    );
+                    column().w_full().child(rule()).child(row)
+                },
+            )
+    };
     section(
         "Appearance",
         vec![
@@ -522,9 +650,10 @@ fn appearance_section(settings: Rc<Settings>) -> View {
                 "System follows Windows' light or dark mode.",
                 theme,
             ),
-            setting("Accent", "", accents(settings)),
-            see_through,
-            setting("Corner glow", "", glow),
+            accent,
+            glass_rows,
+            setting("Dots", "", dots),
+            corner_rows,
         ],
     )
 }
@@ -550,6 +679,7 @@ fn preview() -> View {
             .child(text(kind).text_size(11.).text_color(tok::TEXT_SECONDARY))
     };
     row()
+        .relative()
         .accessible_hidden()
         .pointer_events(false)
         .w_full()
@@ -566,6 +696,30 @@ fn preview() -> View {
             ],
         )
         .child(
+            div()
+                .absolute()
+                .left(44.)
+                .top(18.)
+                .size(150., 84.)
+                .bg(rgb(0xf2d675)),
+        )
+        .child(
+            div()
+                .absolute()
+                .right(54.)
+                .top(62.)
+                .size(96., 96.)
+                .bg(rgb(0x24304f)),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(210.)
+                .bottom(12.)
+                .size(120., 56.)
+                .bg(rgb(0xf6f2ea)),
+        )
+        .child(
             column()
                 .relative()
                 .w(PANEL)
@@ -573,16 +727,10 @@ fn preview() -> View {
                 .border(1.)
                 .border_color(theme::edge())
                 .bg(theme::glass())
+                .backdrop_blur(theme::blur())
                 .overflow_hidden()
-                .child(
-                    icons::ember_svg(app::WIDTH)
-                        .map_or_else(div, |source| svg("", source))
-                        .absolute()
-                        .left(0.)
-                        .bottom(0.)
-                        .size(PANEL - 2., icons::EMBER_HEIGHT * (PANEL - 2.) / app::WIDTH)
-                        .text_color(theme::ember()),
-                )
+                .child(grain())
+                .child(corners(PANEL - 2.))
                 .child(
                     row()
                         .w_full()
@@ -613,25 +761,88 @@ fn preview() -> View {
         )
 }
 
-fn accents(settings: Rc<Settings>) -> View {
-    let mut swatches = row()
-        .role(Role::RadioGroup)
-        .accessible_label("Accent")
-        .gap(4.);
-    for (accent, name) in [
-        (Accent::Orange, "Orange"),
-        (Accent::Blue, "Blue"),
-        (Accent::Teal, "Teal"),
-        (Accent::Violet, "Violet"),
-        (Accent::Slate, "Slate"),
-    ] {
-        let (checked, ring, write) = (settings.clone(), settings.clone(), settings.clone());
-        let themes = settings.themes.clone();
+fn hex_text(accent: Option<Accent>) -> String {
+    match accent {
+        Some(accent @ Accent::Custom(_)) => accent.into(),
+        _ => String::new(),
+    }
+}
+
+fn accent_name(accent: Option<Accent>, windows: Color) -> String {
+    match accent {
+        None => "Same as the accent".to_owned(),
+        Some(Accent::Windows) => {
+            let Color(r, g, b, _) = windows;
+            format!("Windows accent, #{r:02x}{g:02x}{b:02x}")
+        }
+        Some(Accent::Orange) => "Orange".to_owned(),
+        Some(Accent::Blue) => "Blue".to_owned(),
+        Some(Accent::Teal) => "Teal".to_owned(),
+        Some(Accent::Violet) => "Violet".to_owned(),
+        Some(Accent::Slate) => "Slate".to_owned(),
+        Some(Accent::Custom(_)) => "Custom".to_owned(),
+    }
+}
+
+fn percent_slider(
+    label: &'static str,
+    value: Signal<f32>,
+    range: std::ops::RangeInclusive<f32>,
+) -> View {
+    let shown = value.clone();
+    row()
+        .gap(12.)
+        .items_center()
+        .child(
+            slider(label, value, range)
+                .w(180.)
+                .bg(CLEAR)
+                .border(0.)
+                .text_color(tok::ACCENT),
+        )
+        .child(
+            row().w(36.).justify_end().child(
+                text_signal(move || format!("{:.0}%", shown.get()))
+                    .text_size(13.)
+                    .text_color(tok::TEXT_SECONDARY),
+            ),
+        )
+}
+
+const SWATCHES: [(Option<Accent>, &str); 7] = [
+    (None, "Match accent"),
+    (Some(Accent::Windows), "Windows accent"),
+    (Some(Accent::Orange), "Orange"),
+    (Some(Accent::Blue), "Blue"),
+    (Some(Accent::Teal), "Teal"),
+    (Some(Accent::Violet), "Violet"),
+    (Some(Accent::Slate), "Slate"),
+];
+
+fn accents(
+    themes: Rc<Themes>,
+    label: &'static str,
+    hex_label: &'static str,
+    allow_match: bool,
+    hex: Signal<String>,
+    value: impl Fn() -> Option<Accent> + Clone + 'static,
+    choose: impl Fn(Option<Accent>) + Clone + 'static,
+) -> View {
+    let mut swatches = row().role(Role::RadioGroup).accessible_label(label).gap(4.);
+    for (option, name) in SWATCHES {
+        if option.is_none() && !allow_match {
+            continue;
+        }
+        let checked = value.clone();
+        let ring = value.clone();
+        let choose = choose.clone();
+        let clear = hex.clone();
+        let disc = themes.clone();
         swatches = swatches.child(
             button()
                 .role(Role::RadioButton)
                 .accessible_label(name)
-                .checked_when(move || checked.appearance.get().accent == accent)
+                .checked_when(move || checked() == option)
                 .size(32., 32.)
                 .p(0.)
                 .items_center()
@@ -641,23 +852,98 @@ fn accents(settings: Rc<Settings>) -> View {
                 .bg(CLEAR)
                 .hover(|s| s.bg(theme::wash()))
                 .reactive_style(move || {
-                    if ring.appearance.get().accent == accent {
+                    if ring() == option {
                         Styles::new().border_color(tok::TEXT_PRIMARY)
                     } else {
                         Styles::new().border_color(CLEAR)
                     }
                 })
-                .on_click(move || write.restyle(|a| a.accent = accent))
-                .child(div().size(20., 20.).rounded(10.).reactive_style(move || {
-                    let (dark, light) = theme::accent_colors(accent);
-                    // Read for its changes: the kind alone doesn't tell of them.
-                    let _ = themes.current();
-                    let on_dark = themes.kind() == ThemeKind::Dark;
-                    Styles::new().bg(if on_dark { dark } else { light })
-                })),
+                .on_click(move || {
+                    clear.set(String::new());
+                    choose(option);
+                })
+                .child(swatch(option, disc)),
         );
     }
-    swatches
+    row()
+        .gap(8.)
+        .items_center()
+        .child(swatches)
+        .child(hex_field(hex_label, hex))
+}
+
+fn swatch(option: Option<Accent>, themes: Rc<Themes>) -> View {
+    let disc = row()
+        .size(20., 20.)
+        .rounded(10.)
+        .items_center()
+        .justify_center();
+    match option {
+        None => disc
+            .reactive_style(move || Styles::new().bg(themes.color(tok::ACCENT)))
+            .child(mark(Mark::Link, 11.).text_color(tok::ACCENT_TEXT)),
+        Some(Accent::Windows) => disc
+            .reactive_style({
+                let themes = themes.clone();
+                move || {
+                    let Color(r, g, b, _) = themes.color(tok::SELECTION);
+                    Styles::new().bg(Color(r, g, b, 255))
+                }
+            })
+            .child(mark(Mark::Windows, 11.).reactive_style(move || {
+                let Color(r, g, b, _) = themes.color(tok::SELECTION);
+                Styles::new().text_color(theme::ink(Color(r, g, b, 255)))
+            })),
+        Some(accent) => disc.reactive_style(move || {
+            let Color(r, g, b, _) = themes.color(tok::SELECTION);
+            let (dark, light) = theme::accent_colors(accent, Color(r, g, b, 255));
+            // Read for its changes: the kind alone doesn't tell of them.
+            let _ = themes.current();
+            let on_dark = themes.kind() == ThemeKind::Dark;
+            Styles::new().bg(if on_dark { dark } else { light })
+        }),
+    }
+}
+
+fn hex_invalid(text: &str) -> bool {
+    !text.trim().is_empty() && Accent::from_hex(text).is_none()
+}
+
+fn hex_border(text: &str) -> ColorToken {
+    if text.trim().is_empty() {
+        tok::BORDER_STRONG
+    } else if hex_invalid(text) {
+        tok::DANGER
+    } else {
+        tok::ACCENT
+    }
+}
+
+fn hex_field(label: &'static str, value: Signal<String>) -> View {
+    let border = value.clone();
+    let focus = value.clone();
+    text_input(label, value)
+        .w(92.)
+        .h(34.)
+        .px(8.)
+        .rounded(9.)
+        .text_size(13.)
+        .font_family(tok::FONT_MONO)
+        .bg(CLEAR)
+        .border(1.)
+        .placeholder("#RRGGBB")
+        .reactive_style(move || Styles::new().border_color(hex_border(&border.get())))
+        .reactive_interaction(move || {
+            let text = focus.get();
+            let danger = hex_invalid(&text).then(|| {
+                Styles::new()
+                    .outline_width(2.)
+                    .outline_color(tok::DANGER)
+                    .outline_offset(1.)
+                    .outline_inner(1., tok::BACKGROUND)
+            });
+            Some([None, None, danger, None])
+        })
 }
 
 fn general_section(settings: Rc<Settings>) -> View {

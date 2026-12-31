@@ -36,6 +36,7 @@ use crate::{
     file_search::Searches,
     icons::IconCache,
     snapshot::{Snapshot, SnapshotSaver},
+    theme,
 };
 
 pub const WIDTH: f32 = 750.;
@@ -466,6 +467,10 @@ impl App {
 
     /// Puts the blur behind the panel and the action bar, clear of their gap.
     fn shape(&self, scale: f64) {
+        if let Some(launcher) = self.launcher.borrow().as_ref() {
+            let frost = self.appearance.with_untracked(|a| a.frost);
+            launcher.frost(theme::frost_sigma(frost) * scale as f32);
+        }
         if self.scale.replace(scale) == scale && self.blurred.with_untracked(|on| *on) {
             return;
         }

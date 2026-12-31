@@ -7,6 +7,7 @@ pub mod apps;
 mod backdrop;
 pub use backdrop::Pane;
 pub mod files;
+mod frost;
 pub mod gpu;
 pub mod host;
 pub mod icon;

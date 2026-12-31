@@ -38,7 +38,7 @@ If another app already uses `Alt+Space`, open Settings from the tray icon and ch
 
 ## Settings
 
-Run **Open Settings**, or use the tray icon. You can change the shortcut, theme, accent, background, transparency, launch at login and clipboard history. Changes apply right away.
+Run **Open Settings**, or use the tray icon. You can change the shortcut, theme, accent (including Windows' own accent or any color), frosted glass, transparency, the corner dots and glow and their color, launch at login and clipboard history. Changes apply right away.
 
 ![The settings window](docs/settings.png)
 

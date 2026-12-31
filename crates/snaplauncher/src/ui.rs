@@ -5,17 +5,19 @@ use snap_core::{
     model::{Action, Effect, Glyph, Icon, Item, SystemCommand, View as ModelView},
 };
 use zgx::{
+    canvas::Canvas,
     compose::{
-        NodeHandle, ScrollbarStyle, VariableHeights, View, button, column, component, div,
+        NodeHandle, ScrollbarStyle, VariableHeights, View, button, canvas, column, component, div,
         image_signal, row, scroll, svg, switch, text, text_input, text_signal,
         variable_virtual_list,
     },
     image::ImageData,
     input::{EventPhase, InputEvent, PointerButton},
     reactive::Signal,
-    scene::{Color, Insets},
+    scene::{Color, Insets, Rect},
     semantics::{Live, Role},
     style::{Styled, Styles},
+    svg::SvgData,
     theme::tok,
 };
 
@@ -52,33 +54,72 @@ pub fn root(app: Rc<App>) -> View {
         .child(action_bar(app))
 }
 
+/// Grain over the glass: what tells frosted glass from a plain blur.
+pub fn grain() -> View {
+    canvas(|(width, height)| {
+        let mut drawing = Canvas::new();
+        if let Some(image) = icons::grain_image() {
+            let tile = icons::GRAIN_SIZE as f32;
+            drawing.image_pattern(
+                image,
+                Rect::new(0., 0., tile, tile),
+                (true, true),
+                Rect::new(0., 0., width, height),
+                1.,
+            );
+        }
+        drawing
+    })
+    .absolute()
+    .left(0.)
+    .top(0.)
+    .right(0.)
+    .bottom(0.)
+    .opacity(theme::grain())
+    .pointer_events(false)
+    .accessible_hidden()
+}
+
+/// The glow and the dots in a panel's bottom corners, for a panel `width` across.
+pub fn corners(width: f32) -> View {
+    let layer = |source: Option<Arc<SvgData>>, color| {
+        source
+            .map_or_else(div, |source| svg("", source))
+            .absolute()
+            .left(0.)
+            .bottom(0.)
+            .size(width, icons::CORNERS_HEIGHT * width / (WIDTH - 2.))
+            .text_color(color)
+    };
+    div()
+        .absolute()
+        .left(0.)
+        .top(0.)
+        .right(0.)
+        .bottom(0.)
+        .child(layer(icons::glow_svg(WIDTH - 2.), theme::glow()))
+        .child(layer(icons::dots_svg(WIDTH - 2.), theme::dots()))
+        .pointer_events(false)
+        .accessible_hidden()
+}
+
 fn glass(view: View) -> View {
     view.w_full()
         .shrink_0()
         .rounded(RADIUS)
+        .relative()
         .border(1.)
         .border_color(theme::edge())
         .bg(theme::glass())
         .overflow_hidden()
+        .child(grain())
 }
 
 fn panel(app: Rc<App>) -> View {
     let open_app = app.clone();
-    let width = WIDTH - 2.;
     glass(column())
-        .relative()
         .h(PANEL_HEIGHT)
-        .child(
-            icons::ember_svg(width)
-                .map_or_else(div, |source| svg("", source))
-                .absolute()
-                .left(0.)
-                .bottom(0.)
-                .size(width, icons::EMBER_HEIGHT)
-                .text_color(theme::ember())
-                .pointer_events(false)
-                .accessible_hidden(),
-        )
+        .child(corners(WIDTH - 2.))
         .child(header(app.clone()))
         .child(rule())
         .child(

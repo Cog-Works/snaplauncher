@@ -256,6 +256,8 @@ pub enum Mark {
     Shield,
     Trash,
     Unpin,
+    Link,
+    Windows,
 }
 
 /// An action's icon. `title` tells Unpin from Pin, which share an effect.
@@ -341,16 +343,53 @@ fn mark_geometry(mark: Mark) -> &'static str {
             r#"<path d="M12 3l7.500 2.500V12c0 4.500-3 7.500-7.500 9-4.500-1.500-7.500-4.500-7.500-9V5.500z"/>"#
         }
         Mark::Trash => r#"<path d="M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14M10 11v6M14 11v6"/>"#,
+        Mark::Link => {
+            r#"<path d="M10 14a4 4 0 0 0 6 .4l3-3a4 4 0 0 0-5.700-5.700l-1 1M14 10a4 4 0 0 0-6-.4l-3 3a4 4 0 0 0 5.700 5.700l1-1"/>"#
+        }
+        Mark::Windows => r#"<path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/>"#,
         Mark::Unpin => {
             r#"<path d="M12 17v5M9 9v1.500L6 14v3h11M15 10V4M9.500 3.500h7M18 14l-1.500-1.700M3 3l18 18"/>"#
         }
     }
 }
 
-/// The glow and halftone dots in the panel's bottom corners, `width` across,
-/// in the text colour: strongest in the corners, gone toward the middle, and
-/// thinner where rows put their icons and labels.
-pub fn ember_svg(width: f32) -> Option<Arc<SvgData>> {
+/// A square of faint light and dark specks, to repeat over the glass.
+pub fn grain_image() -> Option<Arc<ImageData>> {
+    thread_local! {
+        static GRAIN: Option<Arc<ImageData>> = {
+            let mut seed = 0x9e37_79b9u32;
+            let mut pixels = Vec::with_capacity((GRAIN_SIZE * GRAIN_SIZE * 4) as usize);
+            for _ in 0..GRAIN_SIZE * GRAIN_SIZE {
+                // xorshift: any noise without a visible pattern does.
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let shade = if seed & 1 == 0 { 0 } else { 255 };
+                pixels.extend([shade, shade, shade, (seed >> 8) as u8 % 20]);
+            }
+            ImageData::new(GRAIN_SIZE, GRAIN_SIZE, pixels).ok().map(Arc::new)
+        };
+    }
+    GRAIN.with(Clone::clone)
+}
+
+pub const GRAIN_SIZE: u32 = 128;
+
+/// A soft light in the bottom corners of a panel `width` across, in the text colour.
+pub fn glow_svg(width: f32) -> Option<Arc<SvgData>> {
+    let height = CORNERS_HEIGHT;
+    let source = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}"><defs><radialGradient id="g"><stop offset="0" stop-color="#fff" stop-opacity=".24"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient></defs><g fill="url(#g)"><ellipse cx="0" cy="{height}" rx="300" ry="{height}"/><ellipse cx="{width}" cy="{height}" rx="300" ry="{height}"/></g></svg>"##
+    );
+    SvgData::new(source.into_bytes())
+        .ok()
+        .map(|svg| Arc::new(svg.current_color()))
+}
+
+/// Halftone dots in the bottom corners of a panel `width` across, in the text
+/// colour: strongest in the corners, gone toward the middle, and thinner where
+/// rows put their icons and labels.
+pub fn dots_svg(width: f32) -> Option<Arc<SvgData>> {
     use std::fmt::Write;
     const STEP: usize = 6;
     const REACH: (f32, f32) = (260., 140.);
@@ -360,7 +399,7 @@ pub fn ember_svg(width: f32) -> Option<Arc<SvgData>> {
         [3., 11., 1., 9.],
         [15., 7., 13., 5.],
     ];
-    let height = EMBER_HEIGHT;
+    let height = CORNERS_HEIGHT;
     // Faint, middling and bright dots: one path each, not one node a dot.
     let mut paths = [String::new(), String::new(), String::new()];
     for (row, y) in (3..height as usize).step_by(STEP).enumerate() {
@@ -387,11 +426,11 @@ pub fn ember_svg(width: f32) -> Option<Arc<SvgData>> {
     }
     let [faint, middling, bright] = paths;
     let source = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}"><defs><radialGradient id="g"><stop offset="0" stop-color="#fff" stop-opacity=".24"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient></defs><g fill="url(#g)"><ellipse cx="0" cy="{height}" rx="300" ry="{height}"/><ellipse cx="{width}" cy="{height}" rx="300" ry="{height}"/></g><g fill="#fff"><path d="{faint}" opacity=".1"/><path d="{middling}" opacity=".18"/><path d="{bright}" opacity=".32"/></g></svg>"##
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}"><g fill="#fff"><path d="{faint}" opacity=".1"/><path d="{middling}" opacity=".18"/><path d="{bright}" opacity=".32"/></g></svg>"##
     );
     SvgData::new(source.into_bytes())
         .ok()
         .map(|svg| Arc::new(svg.current_color()))
 }
 
-pub const EMBER_HEIGHT: f32 = 170.;
+pub const CORNERS_HEIGHT: f32 = 170.;

@@ -2808,7 +2808,7 @@ checksum = "eeb7109d23f319619d4cc0de5464613c8b7b1a09db2774a58101459cf6be2f10"
 
 [[package]]
 name = "snap-core"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "memchr",
  "serde",
@@ -2817,16 +2817,18 @@ dependencies = [
 
 [[package]]
 name = "snap-win"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "snap-core",
  "windows",
+ "windows-collections",
+ "windows-core",
  "windows-numerics",
 ]
 
 [[package]]
 name = "snaplauncher"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "snap-core",
  "snap-win",

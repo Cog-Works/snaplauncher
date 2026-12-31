@@ -97,6 +97,13 @@ impl Launcher {
         self.state.disable();
     }
 
+    /// Blurs what is behind the panes by `sigma` physical pixels.
+    pub fn frost(&self, sigma: f32) {
+        if let Some(backdrop) = &self.state.backdrop {
+            backdrop.frost(sigma);
+        }
+    }
+
     /// Shows the blur in `panes` alone. False where there is none.
     pub fn shape(&self, panes: &[Pane], radius: f32) -> bool {
         self.state

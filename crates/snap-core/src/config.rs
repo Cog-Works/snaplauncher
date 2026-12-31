@@ -36,12 +36,25 @@ pub struct Appearance {
     pub accent: Accent,
     /// Preferred panel material, subject to Windows transparency settings.
     pub background: Background,
+    /// How frosted the glass is, in percent: its blur and its grain.
+    pub frost: u8,
     /// How much the glass lets through, in percent, up to `MAX_TRANSPARENCY`.
     pub transparency: u8,
-    /// The glow and dots in the bottom corners.
+    /// The soft light in the bottom corners.
     pub glow: bool,
+    /// The dots in the bottom corners. `None` follows `glow`, which used to
+    /// stand for both.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dots: Option<bool>,
+    /// The dots' and the glow's colour. `None` matches the accent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dots_color: Option<Accent>,
 }
 impl Appearance {
+    /// Whether the corners have dots.
+    pub fn has_dots(&self) -> bool {
+        self.dots.unwrap_or(self.glow)
+    }
     /// Past it, text over a bright desktop is no longer easy to read.
     pub const MAX_TRANSPARENCY: u8 = 45;
 }
@@ -51,8 +64,11 @@ impl Default for Appearance {
             theme: ThemeChoice::System,
             accent: Accent::Orange,
             background: Background::Glass,
+            frost: 60,
             transparency: 24,
             glow: true,
+            dots: None,
+            dots_color: None,
         }
     }
 }
@@ -71,7 +87,7 @@ pub enum ThemeChoice {
 
 /// Accent families with separate light and dark shades.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(try_from = "String", into = "String")]
 pub enum Accent {
     /// Default warm orange.
     Orange,
@@ -83,6 +99,57 @@ pub enum Accent {
     Violet,
     /// Muted grey-blue highlight.
     Slate,
+    /// Windows' own accent, as it is now.
+    Windows,
+    /// Red, green and blue; `#rrggbb` in config.json.
+    Custom([u8; 3]),
+}
+
+impl Accent {
+    const NAMES: [(Self, &str); 6] = [
+        (Self::Orange, "orange"),
+        (Self::Blue, "blue"),
+        (Self::Teal, "teal"),
+        (Self::Violet, "violet"),
+        (Self::Slate, "slate"),
+        (Self::Windows, "windows"),
+    ];
+
+    /// A colour written as six hexadecimal digits, with or without a `#`.
+    pub fn from_hex(text: &str) -> Option<Self> {
+        let text = text.trim();
+        let digits = text.strip_prefix('#').unwrap_or(text);
+        if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let [_, r, g, b] = u32::from_str_radix(digits, 16).ok()?.to_be_bytes();
+        Some(Self::Custom([r, g, b]))
+    }
+}
+
+impl From<Accent> for String {
+    fn from(accent: Accent) -> Self {
+        if let Accent::Custom([r, g, b]) = accent {
+            return format!("#{r:02x}{g:02x}{b:02x}");
+        }
+        Accent::NAMES
+            .iter()
+            .find(|(named, _)| *named == accent)
+            .map_or_else(Self::new, |(_, name)| (*name).to_owned())
+    }
+}
+
+impl TryFrom<String> for Accent {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        Self::NAMES
+            .iter()
+            .find(|(_, name)| *name == text)
+            .map(|(accent, _)| *accent)
+            .or_else(|| Self::from_hex(&text))
+            .ok_or_else(|| format!("{text:?} is not a color: use a name or #rrggbb"))
+    }
 }
 
 /// Preferred background for the main panel and action bar.
@@ -232,6 +299,31 @@ pub fn percent_encode(text: &str) -> String {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn colors_are_names_or_hex_and_nothing_else() {
+        let read = |json: &str| serde_json::from_str::<Accent>(json);
+        for (json, accent) in [
+            ("\"teal\"", Accent::Teal),
+            ("\"windows\"", Accent::Windows),
+            ("\"#0a78d4\"", Accent::Custom([0x0a, 0x78, 0xd4])),
+        ] {
+            assert_eq!(read(json).unwrap(), accent);
+            assert_eq!(serde_json::to_string(&accent).unwrap(), json);
+        }
+        for wrong in ["\"\"", "\"#fff\"", "\"#12345g\"", "\"+12345\"", "\"pink\""] {
+            assert!(read(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_glow_turned_off_before_there_were_two_settings_keeps_the_dots_off() {
+        let read = |json: &str| serde_json::from_str::<Appearance>(json).unwrap();
+        assert!(read("{}").has_dots());
+        assert!(!read(r#"{"glow":false}"#).has_dots());
+        assert!(read(r#"{"glow":false,"dots":true}"#).has_dots());
+        assert!(!read(r#"{"dots":false}"#).has_dots());
+    }
+
     use super::*;
 
     #[test]
