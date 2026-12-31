@@ -50,7 +50,8 @@ impl Launcher {
             wanted: Cell::new(false),
             backdrop: Backdrop::behind(hwnd.0 as isize).ok(),
         });
-        state.conceal();
+        state.cloak(true);
+        state.disable();
         // SAFETY: this thread owns the window; the state outlives the
         // subclass, which `Drop` removes first.
         unsafe {
@@ -93,7 +94,7 @@ impl Launcher {
                 let _ = unsafe { SetForegroundWindow(GetShellWindow()) };
             }
         }
-        self.state.conceal();
+        self.state.disable();
     }
 
     /// Shows the blur in `panes` alone. False where there is none.
@@ -115,16 +116,22 @@ impl Drop for Launcher {
 impl State {
     fn cloak(&self, on: bool) {
         let value = BOOL::from(on);
+        // Remove the content first on dismissal. On reveal, put the glass
+        // back before the content so we never expose text without its backing.
+        if on {
+            set_attribute(self.hwnd, DWMWA_CLOAK.0, &value);
+        }
         if let Some(backdrop) = &self.backdrop {
             set_attribute(backdrop.hwnd(), DWMWA_CLOAK.0, &value);
         }
-        set_attribute(self.hwnd, DWMWA_CLOAK.0, &value);
+        if !on {
+            set_attribute(self.hwnd, DWMWA_CLOAK.0, &value);
+        }
     }
 
     /// Cloaked it could still be handed the keyboard, as when the window in
     /// front closes. Disabled, Windows passes over it.
-    fn conceal(&self) {
-        self.cloak(true);
+    fn disable(&self) {
         // SAFETY: this thread's own window.
         let _ = unsafe { EnableWindow(self.hwnd, false) };
     }

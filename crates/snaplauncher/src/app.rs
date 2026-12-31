@@ -82,27 +82,20 @@ pub enum Incoming {
     SaveError(String),
 }
 
-/// What a list row is made of. The list keeps a row for its place and kind,
-/// and what it shows follows the results: typing remakes no rows.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub enum RowKind {
+/// Result positions count only selectable items, not section headers.
+#[derive(PartialEq)]
+pub enum Row {
     Header(String),
-    Item,
-    Answer,
-}
-
-#[derive(Clone, PartialEq)]
-pub struct Row {
-    pub kind: RowKind,
-    pub item_index: Option<usize>,
+    Item(usize),
+    Answer(usize),
 }
 
 impl Row {
     fn height(&self) -> f32 {
-        match self.kind {
-            RowKind::Header(_) => HEADER_HEIGHT,
-            RowKind::Item => ITEM_HEIGHT,
-            RowKind::Answer => ANSWER_HEIGHT,
+        match self {
+            Self::Header(_) => HEADER_HEIGHT,
+            Self::Item(_) => ITEM_HEIGHT,
+            Self::Answer(_) => ANSWER_HEIGHT,
         }
     }
 }
@@ -312,7 +305,8 @@ impl App {
         let effect = self.runtime.effect(move || {
             if let Some(app) = weak.upgrade() {
                 app.query.with(|_| ());
-                app.sync_query();
+                // Only edits should rerun this effect, not the layout signals it updates.
+                app.runtime.untracked(|| app.sync_query());
             }
         });
         self.effects.borrow_mut().push(effect);
@@ -406,16 +400,22 @@ impl App {
     }
 
     pub fn hide(&self) {
+        if self.hide_window() {
+            // An action may have changed frecency even with an empty query.
+            self.reset_view(View::Root);
+        }
+    }
+
+    fn hide_window(&self) -> bool {
         if !self.visible.replace(false) {
-            return;
+            return false;
         }
         if let Some(launcher) = self.launcher.borrow().as_ref() {
             launcher.hide(self.last_foreground.get());
         }
         self.last_pointer.set(None);
         self.pointer_moved.set(false);
-        // Drawn now, while nobody waits for it.
-        self.enter_view(View::Root);
+        true
     }
 
     pub fn on_pointer_move(&self, x: f32, y: f32) {
@@ -484,18 +484,28 @@ impl App {
         self.blurred.set(launcher.shape(&panes, RADIUS * scale));
     }
 
-    pub fn focus_field(&self) {
-        let field = if self.panel_open.with_untracked(|open| *open) {
-            &self.panel_field
+    fn active_field(&self) -> Option<NodeHandle> {
+        if self.panel_open.with_untracked(|open| *open) {
+            self.panel_field.borrow().clone()
         } else {
-            &self.field
-        };
-        let handle = field.borrow().clone();
-        if let Some(handle) = handle {
+            self.field.borrow().clone()
+        }
+    }
+
+    fn focus_field(&self) {
+        if let Some(handle) = self.active_field() {
             handle.focus();
+            // Native activation can finish after the first focus request.
+            // Never send its retry to a dismissed window or a stale field.
+            let weak = self.this.clone();
             self.tasks.spawn(async move {
                 zgx::timer::sleep(Duration::from_millis(35)).await;
-                handle.focus();
+                if let Some(app) = weak.upgrade()
+                    && app.visible.get()
+                    && let Some(field) = app.active_field()
+                {
+                    field.focus();
+                }
             });
         }
     }
@@ -645,18 +655,13 @@ impl App {
             if section.items.is_empty() {
                 continue;
             }
-            rows.push(Row {
-                kind: RowKind::Header(section.title),
-                item_index: None,
-            });
+            rows.push(Row::Header(section.title));
             for (i, item) in section.items.iter().enumerate() {
-                rows.push(Row {
-                    kind: if item.kind == "Calculator" {
-                        RowKind::Answer
-                    } else {
-                        RowKind::Item
-                    },
-                    item_index: Some(items.len() + i),
+                let index = items.len() + i;
+                rows.push(if item.kind == "Calculator" {
+                    Row::Answer(index)
+                } else {
+                    Row::Item(index)
                 });
             }
             if section.items.len() == len {
@@ -666,23 +671,30 @@ impl App {
                 items.extend(section.items);
             }
         }
-        let heights: Vec<f32> = rows.iter().map(Row::height).collect();
-        self.items.set(items);
-        self.rows.set(rows);
-        if let Err(e) = self.heights.replace(heights) {
-            self.push_error(format!("Layout: {e}"));
-        }
-        let old = self.selection.with_untracked(|s| *s);
-        let next = old.min(len.saturating_sub(1));
-        if next != old {
-            self.selection.set(next);
-        }
-        if reset_scroll || len == 0 {
-            self.list_offset.set(0.0);
-        }
-        if self.panel_open.with_untracked(|open| *open) {
-            self.refresh_panel(false);
-        }
+        // Publish one consistent list. A changed title or item is not a change
+        // to the virtual list's height index or mounted row kinds.
+        self.runtime.batch(|| {
+            let layout_changed = self.rows.with_untracked(|old| {
+                old.len() != rows.len()
+                    || old.iter().zip(&rows).any(|(a, b)| a.height() != b.height())
+            });
+            if layout_changed && let Err(e) = self.heights.replace(rows.iter().map(Row::height)) {
+                self.push_error(format!("Layout: {e}"));
+            }
+            self.rows.set(rows);
+            self.items.set(items);
+            let old = self.selection.with_untracked(|s| *s);
+            let next = old.min(len.saturating_sub(1));
+            if next != old {
+                self.selection.set(next);
+            }
+            if reset_scroll || len == 0 {
+                self.list_offset.set(0.0);
+            }
+            if self.panel_open.with_untracked(|open| *open) {
+                self.refresh_panel(false);
+            }
+        });
     }
 
     fn refresh_panel(&self, reset_selection: bool) {
@@ -775,6 +787,11 @@ impl App {
     }
 
     pub fn enter_view(&self, view: View) {
+        self.reset_view(view);
+        self.focus_field();
+    }
+
+    fn reset_view(&self, view: View) {
         if self.file_search_pending.replace(false) {
             self.searches.cancel();
         }
@@ -791,7 +808,6 @@ impl App {
         self.selection.set(0);
         self.list_offset.set(0.0);
         self.refresh(true);
-        self.focus_field();
     }
 
     pub fn leave_view(&self) {
@@ -813,8 +829,23 @@ impl App {
         else {
             return;
         };
-        self.sync_query();
-        self.sync_panel_query();
+        // Text edits reach the field after this handler. Only commands that
+        // consume results need to flush a pending edit before the next effect.
+        use zgx::input::Key;
+        if matches!(key, Key::Character(_)) && !modifiers.control {
+            return;
+        }
+        if matches!(
+            key,
+            Key::ArrowDown | Key::ArrowUp | Key::PageDown | Key::PageUp | Key::Enter
+        ) || matches!(key, Key::Character(ch) if modifiers.control && ch.eq_ignore_ascii_case("k"))
+        {
+            if self.panel_open.with_untracked(|open| *open) {
+                self.sync_panel_query();
+            } else {
+                self.sync_query();
+            }
+        }
         if self.handle_key(key, *modifiers, *repeat) {
             cx.prevent_default();
             cx.stop_propagation();
@@ -918,8 +949,10 @@ impl App {
             self.focus_field();
         } else if self.current_view() != View::Root {
             self.leave_view();
-        } else {
-            self.hide();
+        } else if self.hide_window() {
+            // Escape ran no action: the empty root results are already current.
+            self.selection.set(0);
+            self.list_offset.set(0.0);
         }
     }
 
@@ -1001,9 +1034,10 @@ impl App {
 
     fn scroll_to_selected(&self) {
         let selected = self.selection.with_untracked(|s| *s);
-        let row = self
-            .rows
-            .with_untracked(|rows| rows.iter().position(|row| row.item_index == Some(selected)));
+        let row = self.rows.with_untracked(|rows| {
+            rows.iter()
+                .position(|row| matches!(row, Row::Item(i) | Row::Answer(i) if *i == selected))
+        });
         if let Some(row) = row
             && let Some(handle) = self.main_list.borrow().as_ref()
             && handle.is_mounted()

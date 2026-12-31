@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use snap_core::{
     engine::relative_age,
@@ -6,9 +6,11 @@ use snap_core::{
 };
 use zgx::{
     compose::{
-        NodeHandle, ScrollbarStyle, VariableHeights, View, button, column, component, div, image,
-        row, scroll, svg, switch, text, text_input, text_signal, variable_virtual_list,
+        NodeHandle, ScrollbarStyle, VariableHeights, View, button, column, component, div,
+        image_signal, row, scroll, svg, switch, text, text_input, text_signal,
+        variable_virtual_list,
     },
+    image::ImageData,
     input::{EventPhase, InputEvent, PointerButton},
     reactive::Signal,
     scene::{Color, Insets},
@@ -19,8 +21,8 @@ use zgx::{
 
 use crate::{
     app::{
-        ANSWER_HEIGHT, App, BAR_HEIGHT, GAP, HEADER_HEIGHT, ITEM_HEIGHT, PANEL_HEIGHT, RADIUS,
-        RowKind, WIDTH, now_secs, view_name,
+        ANSWER_HEIGHT, App, BAR_HEIGHT, GAP, HEADER_HEIGHT, ITEM_HEIGHT, PANEL_HEIGHT, RADIUS, Row,
+        WIDTH, now_secs, view_name,
     },
     icons::{self, Mark},
     theme::{self, Tone},
@@ -287,11 +289,13 @@ fn no_results(app: Rc<App>) -> View {
         )
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+// Key by result position so a header moving above a row doesn't change
+// its keyboard, pointer or accessibility index.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Slot {
-    Header,
-    Item,
-    Answer,
+    Header(usize),
+    Item(usize),
+    Answer(usize),
 }
 
 fn result_list(app: Rc<App>) -> View {
@@ -304,19 +308,16 @@ fn result_list(app: Rc<App>) -> View {
         heights,
         2,
         move |index| {
-            let kind = key_app.rows.with_untracked(|rows| {
-                rows.get(index).map(|row| match row.kind {
-                    RowKind::Header(_) => Slot::Header,
-                    RowKind::Item => Slot::Item,
-                    RowKind::Answer => Slot::Answer,
-                })
-            });
-            (index, kind.unwrap_or(Slot::Item))
+            key_app.rows.with_untracked(|rows| match rows[index] {
+                Row::Header(_) => Slot::Header(index),
+                Row::Item(item) => Slot::Item(item),
+                Row::Answer(item) => Slot::Answer(item),
+            })
         },
-        move |index, (_, slot), _| match slot {
-            Slot::Header => section_row(app.clone(), index),
-            Slot::Item => item_row(app.clone(), index),
-            Slot::Answer => answer_row(app.clone(), index),
+        move |_, slot, _| match slot {
+            Slot::Header(index) => section_row(app.clone(), index),
+            Slot::Item(index) => item_row(app.clone(), index),
+            Slot::Answer(index) => answer_row(app.clone(), index),
         },
     )
     .role(Role::ListBox)
@@ -358,53 +359,33 @@ pub fn rail() -> ScrollbarStyle {
     }
 }
 
-fn section_row(app: Rc<App>, index: Signal<usize>) -> View {
+fn section_row(app: Rc<App>, index: usize) -> View {
     caption_line(16.).child(caption(text_signal(move || {
-        let row_index = index.get();
-        app.rows
-            .with(|rows| match rows.get(row_index).map(|row| &row.kind) {
-                Some(RowKind::Header(title)) => title.to_uppercase(),
-                _ => String::new(),
-            })
+        app.rows.with(|rows| match rows.get(index) {
+            Some(Row::Header(title)) => title.to_uppercase(),
+            _ => String::new(),
+        })
     })))
 }
 
-/// `read` of the row's item, following it; `None` for a row without one.
-fn item_at<R>(app: &App, index: &Signal<usize>, read: impl FnOnce(&Item) -> R) -> Option<R> {
-    let row_index = index.get();
-    let item_index = app
-        .rows
-        .with(|rows| rows.get(row_index).and_then(|row| row.item_index))?;
+fn item_at<R>(app: &App, index: usize, read: impl FnOnce(&Item) -> R) -> Option<R> {
     app.items
-        .with(|items| items.get(item_index).map(|item| read(item)))
-}
-
-fn item_index_at(app: &App, index: &Signal<usize>) -> Option<usize> {
-    let row_index = index.with_untracked(|i| *i);
-    app.rows
-        .with_untracked(|rows| rows.get(row_index).and_then(|row| row.item_index))
-}
-
-fn is_selected(app: &App, index: &Signal<usize>) -> bool {
-    let row_index = index.get();
-    app.rows
-        .with(|rows| rows.get(row_index).and_then(|row| row.item_index))
-        .is_some_and(|item| app.selection.get() == item)
+        .with(|items| items.get(index).map(Arc::as_ref).map(read))
 }
 
 /// What every result shares: its selected look, and the pointer picking it.
-fn option_row(app: Rc<App>, index: Signal<usize>) -> View {
-    let (a11y_app, a11y_index) = (app.clone(), index.clone());
-    let (style_app, style_index) = (app.clone(), index.clone());
-    let (edge_app, edge_index) = (app.clone(), index.clone());
+fn option_row(app: Rc<App>, index: usize) -> View {
+    let selection = app.selection.clone();
+    let style_app = app.clone();
+    let edge_app = app.clone();
     row()
         .role(Role::ListBoxOption)
-        .selected_when(move || is_selected(&a11y_app, &a11y_index))
+        .selected_when(move || selection.get() == index)
         .relative()
         .w_full()
         .items_center()
         .reactive_style(move || {
-            if !is_selected(&style_app, &style_index) {
+            if style_app.selection.get() != index {
                 Styles::new().font_weight(500)
             } else if style_app.panel_open.get() {
                 Styles::new().font_weight(500).bg(theme::wash())
@@ -418,19 +399,15 @@ fn option_row(app: Rc<App>, index: Signal<usize>) -> View {
             }
             match &cx.event {
                 InputEvent::PointerMove { .. } => {
-                    if app.pointer_moved()
-                        && let Some(item_index) = item_index_at(&app, &index)
-                    {
-                        app.select_hover(item_index);
+                    if app.pointer_moved() {
+                        app.select_hover(index);
                     }
                 }
                 InputEvent::PointerDown {
                     button: PointerButton::Primary,
                     ..
                 } => {
-                    if let Some(item_index) = item_index_at(&app, &index) {
-                        app.click_item(item_index);
-                    }
+                    app.click_item(index);
                     cx.prevent_default();
                     cx.stop_propagation();
                 }
@@ -447,7 +424,7 @@ fn option_row(app: Rc<App>, index: Signal<usize>) -> View {
                 .bg(tok::ACCENT)
                 .pointer_events(false)
                 .reactive_style(move || {
-                    if is_selected(&edge_app, &edge_index) && !edge_app.panel_open.get() {
+                    if edge_app.selection.get() == index && !edge_app.panel_open.get() {
                         Styles::new()
                     } else {
                         Styles::new().hidden()
@@ -456,25 +433,17 @@ fn option_row(app: Rc<App>, index: Signal<usize>) -> View {
         )
 }
 
-fn item_row(app: Rc<App>, index: Signal<usize>) -> View {
-    let (icon_app, icon_index) = (app.clone(), index.clone());
-    let build_app = app.clone();
-    let icon_view = switch(
-        move || {
-            item_at(&icon_app, &icon_index, |item| {
-                (item.icon.clone(), item.kind)
-            })
-        },
-        move |icon, _| match icon {
-            Some((icon, kind)) => item_icon(&build_app, icon, kind),
-            None => div(),
-        },
-    )
+fn item_row(app: Rc<App>, index: usize) -> View {
+    let icon_app = app.clone();
+    let icon_view = result_icon(move |slot| {
+        item_at(&icon_app, index, |item| slot.resolve(&icon_app, item))
+            .unwrap_or(IconContent::Empty)
+    })
     .size(28., 28.)
     .shrink_0();
-    let (title_app, title_index) = (app.clone(), index.clone());
-    let (label_app, label_index) = (app.clone(), index.clone());
-    let (pin_app, pin_index) = (app.clone(), index.clone());
+    let title_app = app.clone();
+    let label_app = app.clone();
+    let pin_app = app.clone();
     option_row(app, index)
         .h(ITEM_HEIGHT)
         .px(16.)
@@ -482,7 +451,7 @@ fn item_row(app: Rc<App>, index: Signal<usize>) -> View {
         .child(icon_view)
         .child(
             text_signal(move || {
-                item_at(&title_app, &title_index, |item| item.title.clone()).unwrap_or_default()
+                item_at(&title_app, index, |item| item.title.clone()).unwrap_or_default()
             })
             .grow()
             .flex_basis(0.)
@@ -492,7 +461,7 @@ fn item_row(app: Rc<App>, index: Signal<usize>) -> View {
         .child(
             text_signal(move || {
                 let view = label_app.view.get();
-                item_at(&label_app, &label_index, |item| row_label(view, item)).unwrap_or_default()
+                item_at(&label_app, index, |item| row_label(view, item)).unwrap_or_default()
             })
             .max_w(300.)
             .shrink_0()
@@ -503,7 +472,10 @@ fn item_row(app: Rc<App>, index: Signal<usize>) -> View {
         )
         .child_when(
             move || {
-                item_at(&pin_app, &pin_index, |item| {
+                if pin_app.view.get() != ModelView::Clipboard {
+                    return None;
+                }
+                item_at(&pin_app, index, |item| {
                     pin_app.with_clip(item, |clip| clip.pinned)
                 })
                 .flatten()
@@ -528,9 +500,9 @@ fn row_label(view: ModelView, item: &Item) -> String {
     }
 }
 
-fn answer_row(app: Rc<App>, index: Signal<usize>) -> View {
+fn answer_row(app: Rc<App>, index: usize) -> View {
     let half = |value: fn(&Item) -> String, label: &'static str| {
-        let (app, index) = (app.clone(), index.clone());
+        let app = app.clone();
         column()
             .grow()
             .flex_basis(0.)
@@ -540,7 +512,7 @@ fn answer_row(app: Rc<App>, index: Signal<usize>) -> View {
             .items_center()
             .justify_center()
             .child(
-                text_signal(move || item_at(&app, &index, value).unwrap_or_default())
+                text_signal(move || item_at(&app, index, value).unwrap_or_default())
                     .max_w_percent(100.)
                     .truncate()
                     .text_size(26.)
@@ -588,30 +560,79 @@ pub fn glyph_tile(glyph: Glyph) -> View {
     tile(icons::glyph_tone(glyph), icon)
 }
 
-fn item_icon(app: &Rc<App>, icon: Icon, kind: &str) -> View {
-    match icon {
-        Icon::Glyph(glyph) => glyph_tile(glyph),
-        Icon::Shell(name) => {
-            let fallback = fallback_glyph(kind);
-            let icon = match app.icons.request(name) {
-                Ok(icon) => icon,
-                Err(e) => {
-                    app.add_startup_error(format!("Icons: {e}"));
-                    return glyph_tile(fallback);
+// A virtual row belongs to a position, not an app. Keep its image node
+// mounted when typing swaps one decoded shell icon for another.
+#[derive(Default)]
+struct IconSlot {
+    pixels: Option<Signal<Arc<ImageData>>>,
+}
+
+impl IconSlot {
+    fn resolve(&mut self, app: &App, item: &Item) -> IconContent {
+        let name = match &item.icon {
+            Icon::Glyph(glyph) => return IconContent::Glyph(*glyph),
+            Icon::Shell(name) => name,
+        };
+        let image = match app.icons.request(name.clone()) {
+            Ok(signal) => signal.get(),
+            Err(e) => {
+                app.add_startup_error(format!("Icons: {e}"));
+                None
+            }
+        };
+        let Some(image) = image else {
+            return IconContent::Glyph(fallback_glyph(item.kind));
+        };
+        let pixels = if let Some(pixels) = &self.pixels {
+            pixels.mutate(|old| {
+                if Arc::ptr_eq(old, &image) {
+                    return false;
                 }
-            };
-            let ready = icon.clone();
-            switch(
-                move || ready.with(Option::is_some),
-                move |_, _| match icon.get() {
-                    Some(source) => image("", source).size(28., 28.).shrink_0(),
-                    None => glyph_tile(fallback),
-                },
-            )
-            .size(28., 28.)
-            .shrink_0()
-        }
+                *old = image;
+                true
+            });
+            pixels.clone()
+        } else {
+            let pixels = app.runtime.signal(image);
+            self.pixels = Some(pixels.clone());
+            pixels
+        };
+        IconContent::Image(ImageBinding(pixels))
     }
+}
+
+#[derive(Clone)]
+struct ImageBinding(Signal<Arc<ImageData>>);
+
+impl PartialEq for ImageBinding {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+#[derive(Clone, PartialEq)]
+enum IconContent {
+    Empty,
+    Error,
+    Glyph(Glyph),
+    Image(ImageBinding),
+}
+
+fn result_icon(mut select: impl FnMut(&mut IconSlot) -> IconContent + 'static) -> View {
+    let mut slot = IconSlot::default();
+    switch(
+        move || select(&mut slot),
+        move |content, _| match content {
+            IconContent::Empty => div(),
+            IconContent::Error => {
+                tile(Tone::Neutral, mark(Mark::Alert, 16.)).text_color(tok::DANGER)
+            }
+            IconContent::Glyph(glyph) => glyph_tile(glyph),
+            IconContent::Image(ImageBinding(pixels)) => image_signal("", move || pixels.get())
+                .size(28., 28.)
+                .shrink_0(),
+        },
+    )
 }
 
 fn fallback_glyph(kind: &str) -> Glyph {
@@ -933,64 +954,21 @@ fn action_bar(app: Rc<App>) -> View {
         ))
 }
 
-#[derive(Clone, PartialEq)]
-enum BarIcon {
-    Error,
-    Item(Icon, &'static str),
-    View(ModelView),
-}
-
 fn bar_icon(app: Rc<App>) -> View {
-    let select_app = app.clone();
-    switch(
-        move || {
-            if select_app.status.with(Option::is_some) {
-                BarIcon::Error
-            } else if let Some((icon, kind)) =
-                select_app.with_selected(|item| (item.icon.clone(), item.kind))
-            {
-                BarIcon::Item(icon, kind)
-            } else {
-                BarIcon::View(select_app.view.get())
-            }
-        },
-        move |icon, _| match icon {
-            BarIcon::Error => tile(Tone::Neutral, mark(Mark::Alert, 16.)).text_color(tok::DANGER),
-            BarIcon::Item(icon, kind) => item_icon(&app, icon, kind),
-            BarIcon::View(view) => glyph_tile(match view {
-                ModelView::Root | ModelView::Files => Glyph::Search,
-                ModelView::Clipboard => Glyph::Clipboard,
-                ModelView::Windows => Glyph::Window,
-                ModelView::Snippets => Glyph::Snippet,
-            }),
-        },
-    )
-}
-
-/// What the bar says: a failure and its reason, else the selected item.
-fn bar_lines(app: &App) -> (String, String) {
-    if let Some(status) = app.status.get() {
-        return match status.split_once(": ") {
-            Some((what, why)) => (what.to_owned(), why.to_owned()),
-            None => (status, String::new()),
-        };
-    }
-    let selected = app.with_selected(|item| {
-        // A Store app has a shell name in place of a path: nothing to read.
-        let path = !item.subtitle.is_empty() && !item.subtitle.starts_with("shell:");
-        let detail = if path { &item.subtitle } else { item.kind };
-        (item.title.clone(), detail.to_owned())
-    });
-    match selected {
-        Some(lines) => lines,
-        None => {
-            let name = match app.view.get() {
-                ModelView::Root => "Search",
-                view => view_name(view),
-            };
-            (name.to_owned(), "0 results".to_owned())
+    result_icon(move |slot| {
+        if app.status.with(Option::is_some) {
+            return IconContent::Error;
         }
-    }
+        app.with_selected(|item| slot.resolve(&app, item))
+            .unwrap_or_else(|| {
+                IconContent::Glyph(match app.view.get() {
+                    ModelView::Root | ModelView::Files => Glyph::Search,
+                    ModelView::Clipboard => Glyph::Clipboard,
+                    ModelView::Windows => Glyph::Window,
+                    ModelView::Snippets => Glyph::Snippet,
+                })
+            })
+    })
 }
 
 fn bar_text(app: Rc<App>) -> View {
@@ -1003,27 +981,63 @@ fn bar_text(app: Rc<App>) -> View {
         .flex_basis(0.)
         .min_w(0.)
         .child(
-            text_signal(move || bar_lines(&title_app).0)
-                .w_full()
-                .truncate()
-                .text_size(13.)
-                .line_height(18.)
-                .font_weight(600)
-                .reactive_style(move || {
-                    if style_app.status.with(Option::is_some) {
-                        Styles::new().text_color(tok::DANGER)
-                    } else {
-                        Styles::new()
-                    }
-                }),
+            text_signal(move || {
+                if let Some(title) = title_app.status.with(|status| {
+                    status
+                        .as_deref()
+                        .map(|s| s.split_once(": ").map_or(s, |(title, _)| title).to_owned())
+                }) {
+                    return title;
+                }
+                title_app
+                    .with_selected(|item| item.title.clone())
+                    .unwrap_or_else(|| {
+                        match title_app.view.get() {
+                            ModelView::Root => "Search",
+                            view => view_name(view),
+                        }
+                        .to_owned()
+                    })
+            })
+            .w_full()
+            .truncate()
+            .text_size(13.)
+            .line_height(18.)
+            .font_weight(600)
+            .reactive_style(move || {
+                if style_app.status.with(Option::is_some) {
+                    Styles::new().text_color(tok::DANGER)
+                } else {
+                    Styles::new()
+                }
+            }),
         )
         .child(
-            text_signal(move || bar_lines(&app).1)
-                .w_full()
-                .truncate()
-                .text_size(12.)
-                .line_height(16.)
-                .text_color(tok::TEXT_SECONDARY),
+            text_signal(move || {
+                if let Some(detail) = app.status.with(|status| {
+                    status.as_deref().map(|s| {
+                        s.split_once(": ")
+                            .map_or("", |(_, detail)| detail)
+                            .to_owned()
+                    })
+                }) {
+                    return detail;
+                }
+                app.with_selected(|item| {
+                    // Store app shell identifiers aren't readable paths.
+                    if item.subtitle.is_empty() || item.subtitle.starts_with("shell:") {
+                        item.kind.to_owned()
+                    } else {
+                        item.subtitle.clone()
+                    }
+                })
+                .unwrap_or_else(|| "0 results".to_owned())
+            })
+            .w_full()
+            .truncate()
+            .text_size(12.)
+            .line_height(16.)
+            .text_color(tok::TEXT_SECONDARY),
         )
 }
 
