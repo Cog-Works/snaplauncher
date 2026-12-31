@@ -55,26 +55,29 @@ Snippets, quicklinks, web searches, aliases and search folders are in `%APPDATA%
 
 ## Speed
 
-Measured against [Switchblade](https://github.com/anomalyco/switchblade), another native launcher, on the same PC. Lower is better, and the best result is in bold.
+On this PC, SnapLauncher opened sooner and used less memory. Switchblade responded sooner to typing and `Esc`. The median differences for all three keyboard actions were smaller than one display refresh (5.7 ms).
 
-| | SnapLauncher | Switchblade 0.1.17 |
+**Build caveat:** The executable extracted from the [SnapLauncher 0.2.1 setup](https://github.com/Cog-Works/snaplauncher/releases/tag/v0.2.1) exited before showing a window on this PC (`0xC0000005`), even with a fresh profile. The numbers below are for an MSVC build from the same tag, **not the setup build**. Switchblade is the [0.1.22 Windows x64 release](https://github.com/anomalyco/switchblade/releases/tag/v0.1.22).
+
+| Measurement | SnapLauncher 0.2.1 (MSVC) | Switchblade 0.1.22 |
 |---|---:|---:|
-| Hotkey to window on screen | **9.7 ms** | 11.3 ms |
-| Key press to updated results | 7.1 ms | **5.9 ms** |
-| `Esc` to closed | 8.4 ms | 8.2 ms |
-| Launch to first window | 260 ms | 260 ms |
-| Memory after use | **26 MB** | 40 MB |
-| Dedicated GPU memory | **18 MB** | 72 MB |
+| Hotkey to first visible change (median / p95) | 11.2 / 13.9 ms | 13.1 / 15.4 ms |
+| Typing to first change in the results area (median / p95) | 8.0 / 11.2 ms | 5.0 / 8.1 ms |
+| `Esc` to first visible change (median / p95) | 9.1 / 13.1 ms | 6.7 / 12.5 ms |
+| Process start to visible foreground window (median) | 229 ms | 295 ms |
+| Private working set after use (runs 1, 2) | 42.9, 23.7 MiB | 185.4, 114.0 MiB |
+| Dedicated GPU memory after use (runs 1, 2) | 38.1, 23.9 MiB | 104.3, 104.3 MiB |
+| Executable size as tested | 16.91 MiB | 14.67 MiB |
 
 <details>
 <summary>How this was measured</summary>
 
-- Ryzen 7 9800X3D, GeForce RTX 5080, one 174 Hz display at 100% scaling, December 2026. SnapLauncher was an optimized MSVC build of the 0.2.0 code.
-- Opening, typing and closing are averages of 80, 320 and 80 simulated key presses per app, each to the first changed frame that Windows' Desktop Duplication reported. One frame lasts 5.7 ms.
-- The two apps took turns, over the same plain window.
-- Launch times are rounded averages of 8 runs for SnapLauncher and 6 for Switchblade. Switchblade started in its isolated developer mode.
-- Memory is the private working set. Both figures changed between runs: Switchblade's was between 40 and 116 MB over the session.
-- Search quality, file indexing and battery use weren't compared. These are our own measurements on one PC, so yours will differ.
+- December 31, 2026. Windows 11 Pro build 26300, Ryzen 7 9800X3D, GeForce RTX 5080 and integrated AMD graphics. One 3440 × 1440 display at 174 Hz and 100% scaling.
+- SnapLauncher: `cargo build --locked --profile dist -p snaplauncher` on [tag v0.2.1](https://github.com/Cog-Works/snaplauncher/tree/v0.2.1) with Rust 1.100.1 (`x86_64-pc-windows-msvc`). Both apps used separate test profiles and the same folder of 1,000 empty text files. Switchblade ran with `--dev` to isolate it from the installed copy and skip onboarding and updates.
+- The apps took turns over a plain window in this order: SnapLauncher, Switchblade, Switchblade, SnapLauncher. Each run used a new process, two warm-up cycles, then 40 measured cycles. Each cycle opened with `Ctrl+Alt+J`, typed `N` or `C`, pressed Backspace, typed `S` or `W`, pressed Backspace and closed with `Esc`.
+- Windows Desktop Duplication timed `SendInput` to the first changed frame in a 300 × 150 pixel region below the search box. That's visual feedback, not the time to finish searching or close completely. Per app: 80 opens, 320 typing or deletion events and 80 closes. The p95 is the 95th percentile by nearest rank.
+- Startup was a separate test: eight new processes per app with warm filesystem caches, using `SNAPLAUNCHER_SHOW=1` or `--show`. Memory readings are for the tested process with the panel hidden, two seconds after each run. They varied between runs.
+- [Raw samples and executable SHA-256 hashes](docs/benchmark-2026-12-31.json). These tests don't measure search quality, indexing speed or battery use.
 
 </details>
 
