@@ -40,14 +40,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         transparent: true,
         ..Default::default()
     };
-    let mut application = Application::new();
-    for font in [
-        include_bytes!("../fonts/Geist.ttf").as_slice(),
-        include_bytes!("../fonts/GeistMono.ttf").as_slice(),
-    ] {
-        application = application.font(FontData::new(Arc::<[u8]>::from(font))?);
-    }
-    application
+    let geist = Arc::<[u8]>::from(include_bytes!("../fonts/Geist.ttf").as_slice());
+    Application::new()
+        .font(FontData::new(geist)?)
         .window(options)
         .quit_on_last_window_close(false)
         .run(build)

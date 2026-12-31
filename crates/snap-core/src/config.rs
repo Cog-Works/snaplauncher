@@ -65,7 +65,7 @@ impl Default for Appearance {
             accent: Accent::Orange,
             background: Background::Glass,
             frost: 60,
-            transparency: 24,
+            transparency: 28,
             glow: true,
             dots: None,
             dots_color: None,

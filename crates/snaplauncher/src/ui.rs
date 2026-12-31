@@ -705,26 +705,22 @@ fn preview(app: Rc<App>) -> View {
         },
         move |view, _| match view {
             Some(ModelView::Clipboard) => {
-                preview_panel(app.clone(), "Clipboard", true).child(clip_details(app.clone()))
+                preview_panel(app.clone(), "Clipboard").child(clip_details(app.clone()))
             }
-            Some(_) => preview_panel(app.clone(), "Snippet", false),
+            Some(_) => preview_panel(app.clone(), "Snippet"),
             None => div().w(0.),
         },
     )
 }
 
-fn preview_panel(app: Rc<App>, title: &str, mono: bool) -> View {
+fn preview_panel(app: Rc<App>, title: &str) -> View {
     let text_app = app.clone();
     let body = text_signal(move || text_app.preview_text())
         .w_full()
         .text_wrap(true)
         .selectable(true)
-        .line_height(21.);
-    let body = if mono {
-        body.font_family(tok::FONT_MONO).text_size(13.)
-    } else {
-        body.text_size(14.)
-    };
+        .line_height(21.)
+        .text_size(14.);
     column()
         .w(PREVIEW_WIDTH)
         .h_full()

@@ -100,4 +100,4 @@ To build the installer, run `pwsh -File packaging/release.ps1` on 64-bit Windows
 | `snap-win` | Everything that talks to Windows |
 | `snaplauncher` | The app and its interface, on [zgx](https://crates.io/crates/zgx) |
 
-The interface uses the Geist fonts, under the [SIL Open Font License](crates/snaplauncher/fonts/OFL.txt).
+The interface uses the Geist font, under the [SIL Open Font License](crates/snaplauncher/fonts/OFL.txt).

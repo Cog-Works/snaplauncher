@@ -226,12 +226,10 @@ fn palettes(appearance: Appearance, solid: bool, windows: Color) -> [Theme; 2] {
     let (dark_dots, light_dots) =
         dot_colors(appearance.dots_color.unwrap_or(appearance.accent), windows);
     let through = f32::from(appearance.transparency.min(Appearance::MAX_TRANSPARENCY)) / 100.;
-    let tint = |through: f32| {
-        if solid {
-            255
-        } else {
-            (255. * (1. - through)).round() as u8
-        }
+    let tint = if solid {
+        255
+    } else {
+        (255. * (1. - through)).round() as u8
     };
     let shown = |on: bool, color: Color| if on { color } else { alpha(color, 0.) };
     let frost = if solid { 0 } else { appearance.frost.min(100) };
@@ -253,7 +251,7 @@ fn palettes(appearance: Appearance, solid: bool, windows: Color) -> [Theme; 2] {
         .with(tok::SELECTION_ITEM, alpha(dark_accent, 0.19))
         .with(tok::DANGER, hex(0xff8b86))
         .with(tok::SCROLLBAR_THUMB, Color(255, 255, 255, 64))
-        .with(glass(), Color(18, 19, 23, tint(through)))
+        .with(glass(), Color(18, 19, 23, tint))
         .with(glow(), shown(appearance.glow, dark_dots))
         .with(dots(), shown(appearance.has_dots(), dark_dots))
         .with(wash(), Color(255, 255, 255, 20))
@@ -291,7 +289,7 @@ fn palettes(appearance: Appearance, solid: bool, windows: Color) -> [Theme; 2] {
         )
         .with(tok::DANGER, hex(0xc42121))
         .with(tok::SCROLLBAR_THUMB, Color(10, 18, 32, 72))
-        .with(glass(), Color(250, 251, 253, tint(through * 0.75)))
+        .with(glass(), Color(250, 251, 253, tint))
         .with(glow(), shown(appearance.glow, light_dots))
         .with(dots(), shown(appearance.has_dots(), light_dots))
         .with(wash(), Color(10, 18, 32, 15))
@@ -310,7 +308,7 @@ fn palettes(appearance: Appearance, solid: bool, windows: Color) -> [Theme; 2] {
             // About half the launcher's size, over a wallpaper to match.
             .with(blur(), frost_sigma(frost) * 0.3)
             .with(tok::FONT_SANS, FontFamily::from("Geist"))
-            .with(tok::FONT_MONO, FontFamily::from("Geist Mono"))
+            .with(tok::FONT_MONO, FontFamily::from("Geist"))
     })
 }
 

@@ -928,7 +928,6 @@ fn hex_field(label: &'static str, value: Signal<String>) -> View {
         .px(8.)
         .rounded(9.)
         .text_size(13.)
-        .font_family(tok::FONT_MONO)
         .bg(CLEAR)
         .border(1.)
         .placeholder("#RRGGBB")
