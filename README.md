@@ -2,7 +2,7 @@
 
 A keyboard launcher for Windows. Press `Alt+Space`, type a few letters, press `Enter`.
 
-![Clipboard history with a preview of the selected clip](docs/clipboard.png)
+![Clipboard history with a preview of a copied image](docs/clipboard.png)
 
 ## What it does
 
@@ -17,7 +17,7 @@ A keyboard launcher for Windows. Press `Alt+Space`, type a few letters, press `E
 - **Scripts:** `.ps1`, `.bat`, `.cmd`, `.py`, `.js` and `.exe` files in the scripts folder show up as commands. They can ask for input and show their output.
 - **Your own shortcuts:** select an app, command, script or quicklink, press `Ctrl+K` and choose **Set Shortcut…**.
 
-![A calculation with its result](docs/calculator.png)
+![250 US dollars converted to euros, with the date of the rate](docs/calculator.png)
 
 ## Install
 
@@ -42,7 +42,7 @@ If another app already uses `Alt+Space`, open Settings from the tray icon and ch
 
 Run **Open Settings**, or use the tray icon. You can change the shortcut, theme, accent (including Windows' own accent or any color), frosted glass, transparency, the corner dots and glow and their color, launch at login and clipboard history, and edit snippets, quicklinks and aliases. Changes apply right away.
 
-![The settings window](docs/settings.png)
+![The settings window, with shortcuts and appearance](docs/settings.png)
 
 Web searches and search folders are only in `%APPDATA%\SnapLauncher\config.json`, with everything else. Run **Edit Config File** to open it, and **Reload** after changing it:
 
