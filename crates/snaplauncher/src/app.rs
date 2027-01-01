@@ -1652,6 +1652,19 @@ impl App {
         self.clips.queue(ClipTask::Delete(vec![image.file]));
     }
 
+    /// The version and changelog of the selected update item, when it has notes.
+    pub fn selected_changelog(&self) -> Option<(String, String)> {
+        let version =
+            self.with_selected(|item| item.id.strip_prefix("update:").map(str::to_owned))??;
+        let engine = self.engine.borrow();
+        let release = engine.sources.update.as_ref()?;
+        if version_text(release.version) != version {
+            return None;
+        }
+        let changelog = release.changelog.trim();
+        (!changelog.is_empty()).then(|| (version, changelog.to_owned()))
+    }
+
     /// The selected item's image file when it is a clipboard image.
     pub fn selected_image_file(&self) -> Option<String> {
         self.with_selected(|item| {
@@ -2947,7 +2960,7 @@ impl App {
                             );
                         }
                         std::process::Command::new(&dest)
-                            .arg("/S")
+                            .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
                             .spawn()
                             .map_err(|e| {
                                 let _ = std::fs::remove_file(&dest);

@@ -24,7 +24,6 @@ jobs:
         run: |
           rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --no-self-update
           rustup default stable-x86_64-pc-windows-msvc
-          choco install nsis -y --no-progress
 
       - name: Reuse Rust dependencies
         uses: Swatinem/rust-cache@v2

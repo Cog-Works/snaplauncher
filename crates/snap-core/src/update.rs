@@ -21,6 +21,9 @@ pub struct Release {
     /// Installer size in bytes, 0 when unknown.
     #[serde(default)]
     pub size: u64,
+    /// The release notes, shown as the changelog for this update.
+    #[serde(default)]
+    pub changelog: String,
 }
 
 #[derive(Deserialize)]
@@ -33,6 +36,7 @@ struct RawRelease {
     prerelease: bool,
     #[serde(default)]
     assets: Vec<RawAsset>,
+    body: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +70,7 @@ pub fn parse(bytes: &[u8]) -> Option<Release> {
         download_url,
         digest,
         size,
+        changelog: raw.body.unwrap_or_default().trim().to_owned(),
     })
 }
 
@@ -214,5 +219,15 @@ mod tests {
         assert_eq!(release.download_url, None);
         assert_eq!(release.digest, None);
         assert_eq!(release.size, 0);
+        assert_eq!(release.changelog, "");
+    }
+
+    #[test]
+    fn release_notes_become_the_changelog() {
+        let json = format!(
+            r#"{{"tag_name":"v0.4.1","html_url":"{URL}","body":"  - Faster openings\n- New installer  \n"}}"#
+        );
+        let release = parse(json.as_bytes()).unwrap();
+        assert_eq!(release.changelog, "- Faster openings\n- New installer");
     }
 }

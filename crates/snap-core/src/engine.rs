@@ -1807,8 +1807,10 @@ fn update_item(release: &Release) -> Item {
     }
     Item {
         id: format!("update:{version}"),
-        title: format!("SnapLauncher {version} is available"),
-        subtitle: release.url.clone(),
+        title: format!("Update SnapLauncher to {version}"),
+        subtitle: first_change
+            .map(str::to_owned)
+            .unwrap_or_else(|| release.url.clone()),
         kind: "Update",
         icon: Icon::Glyph(Glyph::Globe),
         keywords: Vec::new(),
@@ -2972,6 +2974,7 @@ mod tests {
             download_url: None,
             digest: None,
             size: 0,
+            changelog: "- Faster openings\n- New installer".to_owned(),
         };
         let sources = Sources {
             update: Some(release),
@@ -2982,7 +2985,8 @@ mod tests {
         let update = section(&sections, "Update");
         let row = &update.items[0];
         assert_eq!(row.id, "update:0.4.1");
-        assert_eq!(row.title, "SnapLauncher 0.4.1 is available");
+        assert_eq!(row.title, "Update SnapLauncher to 0.4.1");
+        assert_eq!(row.subtitle, "Faster openings");
         assert_eq!(row.actions[0].title, "Open Download Page");
         assert_eq!(
             row.actions[0].effect,
@@ -2997,6 +3001,7 @@ mod tests {
             download_url: None,
             digest: None,
             size: 0,
+            changelog: String::new(),
         });
         let engine = Engine::new(off);
         let sections = engine.search(View::Root, "", 0);
@@ -3364,6 +3369,7 @@ mod tests {
                 download_url: Some(download.clone()),
                 digest: Some(digest.clone()),
                 size: 100,
+                changelog: String::new(),
             }),
             ..Sources::default()
         };
@@ -3390,6 +3396,7 @@ mod tests {
                 ),
                 digest: None,
                 size: 100,
+                changelog: String::new(),
             }),
             ..Sources::default()
         };

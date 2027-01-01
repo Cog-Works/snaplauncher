@@ -25,7 +25,9 @@ A keyboard launcher for Windows. Press `Alt+Space`, type a few letters, press `E
 
 ## Install
 
-Download the setup from [Releases](https://github.com/Cog-Works/snaplauncher/releases). It needs 64-bit Windows 10 or later and installs for your user only. The blur behind the window needs Windows 11; without it the background is solid.
+Download the custom setup from [Releases](https://github.com/Cog-Works/snaplauncher/releases). It needs 64-bit Windows 10 or later and installs for your user only. The blur behind the window needs Windows 11; without it the background is solid.
+
+If SnapLauncher is already installed, the setup switches to **Update**, keeps your settings, scripts and clipboard history, and shows the changelog for the new version before updating.
 
 The setup isn't code-signed, so Windows may warn you before running it.
 
@@ -125,7 +127,7 @@ Set `"language"` to that `<code>` in `%APPDATA%\SnapLauncher\config.json`, then 
 
 Both of these can be turned off in Settings, under **Online**:
 
-- **Updates:** once a day it asks GitHub for the latest version, sending its own version number. It announces a new version and offers **Download and Install** as an action on the update row; the download is checked against the release's SHA-256 checksum before the setup runs.
+- **Updates:** once a day it asks GitHub for the latest version, sending its own version number. When a new version exists, the update row says **Update SnapLauncher to {version}** and shows that release's changelog in the preview panel. **Download and Install** runs the setup only after the download matches the release's SHA-256 checksum.
 - **Currency rates:** after you type a conversion, it fetches the European Central Bank's daily rates from [frankfurter.dev](https://frankfurter.dev) (and cryptocurrency prices from CoinGecko for coin conversions), at most every 12 hours. What you typed isn't sent.
 
 ## Speed
@@ -167,7 +169,7 @@ cargo test -- --test-threads=1
 
 Quit any running SnapLauncher first: only one can run, and some tests need its place. The tests also use the clipboard.
 
-To build the installer, run `pwsh -File packaging/release.ps1` on 64-bit Windows with Rust MSVC, PowerShell 7.4+, NSIS and 7-Zip. The script extracts the packaged launcher into a temporary directory and checks that it opens with a fresh profile. Quit SnapLauncher first and run the check from an account without SnapLauncher set to launch at login.
+To build the installer, run `pwsh -File packaging/release.ps1` on 64-bit Windows with Rust MSVC and PowerShell 7.4+. The script downloads and verifies a pinned Inno Setup compiler when one isn't on `PATH`, reads the current version's section from `CHANGELOG.md`, and embeds it in the setup wizard. It then installs the setup silently into a temporary folder, checks that the packaged launcher opens with a fresh profile, and uninstalls it. Run the check from an account without SnapLauncher installed, running or set to launch at login (or pass `-SkipSetupTest` while developing).
 
 | Crate | What it holds |
 |---|---|

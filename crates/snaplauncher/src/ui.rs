@@ -1104,16 +1104,70 @@ fn preview(app: Rc<App>) -> View {
             let view = select_app.view.get();
             let shows = matches!(view, ModelView::Clipboard | ModelView::Snippets)
                 && !select_app.rows.with(Vec::is_empty);
-            shows.then_some(view)
+            if shows {
+                Some(view)
+            } else if select_app.selected_changelog().is_some() {
+                Some(ModelView::Root)
+            } else {
+                None
+            }
         },
         move |view, _| match view {
             Some(ModelView::Clipboard) => {
                 preview_panel(app.clone(), "Clipboard").child(clip_details(app.clone()))
             }
+            Some(ModelView::Root) => update_preview(app.clone()),
             Some(_) => preview_panel(app.clone(), "Snippet"),
             None => div().w(0.),
         },
     )
+}
+
+/// The selected update's release notes, beside the list.
+fn update_preview(app: Rc<App>) -> View {
+    let text_app = app.clone();
+    let width = (app.window_width * 0.5).min(PREVIEW_WIDTH);
+    let body = text_signal(move || {
+        text_app
+            .selected_changelog()
+            .map(|(version, changelog)| format!("SnapLauncher {version}\n\n{changelog}"))
+            .unwrap_or_default()
+    })
+    .w_full()
+    .text_wrap(true)
+    .selectable(true)
+    .line_height(21.)
+    .text_size(theme::text_size(14.));
+    column()
+        .w(width)
+        .h_full()
+        .shrink_0()
+        .border_edges(Insets {
+            top: 0.,
+            right: 0.,
+            bottom: 0.,
+            left: 1.,
+        })
+        .border_color(tok::BORDER_SUBTLE)
+        .child(caption_row(&t("What's new"), 16.))
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .grow()
+                .min_h(0.)
+                .child(
+                    scroll(app.preview_offset.clone())
+                        .w_full()
+                        .h_full()
+                        .px(16.)
+                        .pt(2.)
+                        .pb(12.)
+                        .scrollbar_style(rail())
+                        .child(body),
+                )
+                .child(veil()),
+        )
 }
 
 fn preview_panel(app: Rc<App>, title: &str) -> View {
