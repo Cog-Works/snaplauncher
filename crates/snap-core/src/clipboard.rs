@@ -1,5 +1,6 @@
 //! Clipboard history: text and images, newest first, pinned entries kept.
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use crate::fuzzy;
@@ -24,7 +25,14 @@ pub struct ClipImage {
     pub bytes: u64,
 }
 
-/// One saved piece of plain text, or an image whose text is empty.
+/// File and folder paths copied together.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipFiles {
+    /// Copied paths in their original order.
+    pub paths: Vec<PathBuf>,
+}
+
+/// One saved piece of plain text, or an image or file list whose text is empty.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Clip {
     /// Identifier retained when the same content is copied again.
@@ -40,6 +48,8 @@ pub struct Clip {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     image: Option<ClipImage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    files: Option<ClipFiles>,
 }
 
 #[derive(Clone, Debug)]
@@ -50,8 +60,21 @@ struct Summary {
 
 impl PartialEq for Clip {
     fn eq(&self, other: &Self) -> bool {
-        (self.id, self.at, self.pinned, &self.text, &self.image)
-            == (other.id, other.at, other.pinned, &other.text, &other.image)
+        (
+            self.id,
+            self.at,
+            self.pinned,
+            &self.text,
+            &self.image,
+            &self.files,
+        ) == (
+            other.id,
+            other.at,
+            other.pinned,
+            &other.text,
+            &other.image,
+            &other.files,
+        )
     }
 }
 
@@ -66,8 +89,27 @@ impl Clip {
         self.image.as_ref()
     }
 
+    /// The file list this clip holds, if any.
+    pub fn files(&self) -> Option<&ClipFiles> {
+        self.files.as_ref()
+    }
+
     fn summary(&self) -> &Summary {
         self.summary.get_or_init(|| {
+            if let Some(files) = &self.files {
+                let title = if files.paths.len() == 1 {
+                    files.paths[0]
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "1 file".to_owned())
+                } else {
+                    format!("{} files", files.paths.len())
+                };
+                return Summary {
+                    title: Arc::from(title),
+                    chars: 0,
+                };
+            }
             let line = self
                 .text
                 .trim_start()
@@ -100,6 +142,19 @@ impl Clip {
             let text = format!("image picture screenshot {}x{}", image.width, image.height);
             return query.contains_ascii(&text);
         }
+        if let Some(files) = &self.files {
+            let names: Vec<String> = files
+                .paths
+                .iter()
+                .map(|path| {
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                })
+                .collect();
+            let text = format!("file files {}", names.join(" "));
+            return query.contains_ascii(&text);
+        }
         if !(128..=MAX_FOLD_BYTES).contains(&self.text.len()) {
             return query.contains(&self.text);
         }
@@ -124,11 +179,20 @@ impl Clip {
     }
 }
 
+/// Clips removed together, kept so the action can be undone.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TrashBatch {
+    /// Removed clips in their original order.
+    pub clips: Vec<Clip>,
+}
+
 /// Deduplicated clipboard entries in reverse copy order.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct History {
     clips: Arc<Vec<Clip>>,
     next_id: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    trash: Vec<TrashBatch>,
 }
 impl History {
     /// Copying what is already there moves it to the front with its id and
@@ -138,11 +202,9 @@ impl History {
         if text.len() > MAX_TEXT_BYTES || text.trim().is_empty() {
             return false;
         }
-        if let Some(pos) = self
-            .clips
-            .iter()
-            .position(|clip| clip.image.is_none() && clip.text.as_ref() == text)
-        {
+        if let Some(pos) = self.clips.iter().position(|clip| {
+            clip.image.is_none() && clip.files.is_none() && clip.text.as_ref() == text
+        }) {
             let moved = pos != 0 || self.clips[0].at != at;
             if moved {
                 let clips = Arc::make_mut(&mut self.clips);
@@ -173,6 +235,7 @@ impl History {
                 at,
                 pinned: false,
                 image: None,
+                files: None,
             },
         );
         self.trim_images();
@@ -216,18 +279,94 @@ impl History {
                 at,
                 pinned: false,
                 image: Some(image),
+                files: None,
             },
         );
         self.trim_images();
+        true
+    }
+    /// Add a file clip, moving a clip with the same ordered paths to the front
+    /// with its id and pin. An empty list is ignored and at most 100 paths are
+    /// kept. Unpinned entries past `max` and unpinned images over 200 MiB are
+    /// dropped, oldest first. True if anything changed.
+    pub fn push_files(&mut self, paths: &[PathBuf], at: u64, max: usize) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let paths = &paths[..paths.len().min(100)];
+        if let Some(pos) = self.clips.iter().position(|clip| {
+            clip.files
+                .as_ref()
+                .is_some_and(|files| files.paths.as_slice() == paths)
+        }) {
+            let moved = pos != 0 || self.clips[0].at != at;
+            if moved {
+                let clips = Arc::make_mut(&mut self.clips);
+                clips[..=pos].rotate_right(1);
+                clips[0].at = at;
+            }
+            let trimmed = self.trim_to(max);
+            let images = self.trim_images();
+            return trimmed || images || moved;
+        }
+        if self.clips.len() >= max {
+            let trimmed = self.trim_to(max.saturating_sub(1));
+            let images = self.trim_images();
+            if self.clips.len() >= max {
+                return trimmed || images;
+            }
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        Arc::make_mut(&mut self.clips).insert(
+            0,
+            Clip {
+                id,
+                text: Arc::from(""),
+                summary: OnceLock::new(),
+                folded: OnceLock::new(),
+                at,
+                pinned: false,
+                image: None,
+                files: Some(ClipFiles {
+                    paths: paths.to_vec(),
+                }),
+            },
+        );
+        self.trim_images();
+        true
+    }
+    /// Replace the text of an existing text clip, keeping its id and pin and
+    /// updating its copy time. False if the clip is missing, is not a text
+    /// clip, is blank or is over 1 MB.
+    pub fn update_text(&mut self, id: u64, text: &str, at: u64) -> bool {
+        if text.len() > MAX_TEXT_BYTES || text.trim().is_empty() {
+            return false;
+        }
+        let Some(clip) = Arc::make_mut(&mut self.clips)
+            .iter_mut()
+            .find(|clip| clip.id == id && clip.image.is_none() && clip.files.is_none())
+        else {
+            return false;
+        };
+        clip.text = Arc::from(text);
+        clip.at = at;
+        clip.summary = OnceLock::new();
+        clip.folded = OnceLock::new();
         true
     }
     /// Image clips in the same order as [`History::iter`].
     pub fn images(&self) -> impl Iterator<Item = &Clip> {
         self.iter().filter(|clip| clip.image.is_some())
     }
-    /// Delete an entry by ID, regardless of pin status.
+    /// Delete an entry by ID, regardless of pin status. The clip is kept for
+    /// [`History::undo`].
     pub fn remove(&mut self, id: u64) {
-        Arc::make_mut(&mut self.clips).retain(|clip| clip.id != id);
+        let Some(pos) = self.clips.iter().position(|clip| clip.id == id) else {
+            return;
+        };
+        let clip = Arc::make_mut(&mut self.clips).remove(pos);
+        self.push_trash(TrashBatch { clips: vec![clip] });
     }
     /// Toggle an existing entry's pin without changing its copy time.
     pub fn toggle_pin(&mut self, id: u64) {
@@ -238,13 +377,43 @@ impl History {
             clip.pinned = !clip.pinned;
         }
     }
-    /// Remove only unpinned entries. Returns whether a new snapshot is needed.
+    /// Remove only unpinned entries, keeping them for [`History::undo`].
+    /// Returns whether a new snapshot is needed.
     pub fn clear(&mut self) -> bool {
         if self.clips.iter().all(|clip| clip.pinned) {
             return false;
         }
+        let removed: Vec<Clip> = self
+            .clips
+            .iter()
+            .filter(|clip| !clip.pinned)
+            .cloned()
+            .collect();
         Arc::make_mut(&mut self.clips).retain(|clip| clip.pinned);
+        self.push_trash(TrashBatch { clips: removed });
         true
+    }
+    /// Restore the clips removed by the most recent delete or clear, at the
+    /// front in their original order. False when nothing is left to restore.
+    pub fn undo(&mut self) -> bool {
+        let Some(batch) = self.trash.pop() else {
+            return false;
+        };
+        let clips = Arc::make_mut(&mut self.clips);
+        clips.splice(0..0, batch.clips);
+        true
+    }
+    /// Whether [`History::undo`] can restore anything.
+    pub fn has_trash(&self) -> bool {
+        !self.trash.is_empty()
+    }
+
+    fn push_trash(&mut self, batch: TrashBatch) {
+        const MAX_BATCHES: usize = 20;
+        if self.trash.len() >= MAX_BATCHES {
+            self.trash.remove(0);
+        }
+        self.trash.push(batch);
     }
     /// Pinned first, then newest first.
     pub fn iter(&self) -> impl Iterator<Item = &Clip> {
@@ -509,5 +678,127 @@ mod tests {
             .map(|clip| clip.image().unwrap().file.as_str())
             .collect();
         assert_eq!(files, vec!["mid.png", "new.png"]);
+    }
+
+    fn paths(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn file_clips_dedupe_match_names_and_load_old_history() {
+        let mut history = History::default();
+        assert!(!history.push_files(&[], 1, 10));
+        assert!(history.push_files(&paths(&["C:\\a\\one.txt", "C:\\b\\two.pdf"]), 1, 10));
+        assert!(!history.push_files(&paths(&["C:\\a\\one.txt", "C:\\b\\two.pdf"]), 1, 10));
+        assert!(history.push_files(&paths(&["C:\\a\\one.txt", "C:\\b\\two.pdf"]), 2, 10));
+        assert_eq!(history.iter().count(), 1);
+        let clip = history.iter().next().unwrap();
+        assert!(clip.text().is_empty());
+        assert_eq!(
+            clip.files().unwrap().paths,
+            paths(&["C:\\a\\one.txt", "C:\\b\\two.pdf"])
+        );
+        assert_eq!(clip.title(), "2 files");
+        assert_eq!(clip.char_count(), 0);
+        for needle in ["file", "files", "one.txt", "two.pdf"] {
+            let query = fuzzy::Query::new(needle);
+            assert!(clip.matches(&query, &query.folded()), "{needle}");
+        }
+        // Text pushes never match a file clip's empty text.
+        assert!(history.push("text", 3, 10));
+        assert_eq!(history.iter().count(), 2);
+
+        let mut single = History::default();
+        assert!(single.push_files(&paths(&["C:\\docs\\report.docx"]), 1, 10));
+        assert_eq!(single.iter().next().unwrap().title(), "report.docx");
+        let many: Vec<String> = (0..101).map(|n| format!("C:\\f\\{n}.txt")).collect();
+        let many: Vec<PathBuf> = many.into_iter().map(PathBuf::from).collect();
+        assert!(single.push_files(&many, 2, 10));
+        assert_eq!(single.clips[0].files().unwrap().paths.len(), 100);
+
+        let old: History = serde_json::from_str(
+            r#"{"clips":[{"id":1,"text":"hi","at":1,"pinned":false}],"next_id":1}"#,
+        )
+        .unwrap();
+        assert!(old.clips[0].files().is_none());
+        assert!(!old.has_trash());
+    }
+
+    #[test]
+    fn update_text_edits_only_existing_text_clips() {
+        let mut history = History::default();
+        assert!(history.push_files(&paths(&["a.txt"]), 1, 10));
+        let file_id = history.clips[0].id;
+        assert!(history.push("before", 2, 10));
+        let text_id = history
+            .iter()
+            .find(|clip| clip.text().as_ref() == "before")
+            .unwrap()
+            .id;
+        assert!(!history.update_text(file_id, "changed", 3));
+        assert!(!history.update_text(text_id, "   ", 3));
+        assert!(!history.update_text(text_id, &"x".repeat(MAX_TEXT_BYTES + 1), 3));
+        assert!(!history.update_text(999, "changed", 3));
+        assert!(history.update_text(text_id, "after", 4));
+        let clip = history.iter().find(|clip| clip.id == text_id).unwrap();
+        assert_eq!(clip.text().as_ref(), "after");
+        assert_eq!(clip.at, 4);
+        assert_eq!(clip.title(), "after");
+        assert_eq!(clip.char_count(), 5);
+        history.toggle_pin(text_id);
+        assert!(history.update_text(text_id, "later", 5));
+        let clip = history.iter().find(|clip| clip.id == text_id).unwrap();
+        assert!(clip.pinned);
+        assert_eq!(clip.text().as_ref(), "later");
+        assert_eq!(clip.title(), "later");
+    }
+
+    #[test]
+    fn delete_and_clear_undo_restore_removed_clips() {
+        let mut history = History::default();
+        history.push("one", 1, 10);
+        history.push("two", 2, 10);
+        history.push("three", 3, 10);
+        let id_of = |history: &History, text: &str| {
+            history
+                .iter()
+                .find(|clip| clip.text().as_ref() == text)
+                .unwrap()
+                .id
+        };
+        let two_id = id_of(&history, "two");
+        let one_id = id_of(&history, "one");
+        history.remove(two_id);
+        assert!(history.has_trash());
+        assert!(history.undo());
+        assert_eq!(
+            history
+                .clips
+                .iter()
+                .map(|clip| clip.text().as_ref())
+                .collect::<Vec<_>>(),
+            vec!["two", "three", "one"]
+        );
+        assert!(!history.undo());
+
+        history.toggle_pin(one_id);
+        assert!(history.clear());
+        assert_eq!(history.iter().count(), 1);
+        assert!(history.undo());
+        assert_eq!(
+            history
+                .clips
+                .iter()
+                .map(|clip| clip.text().as_ref())
+                .collect::<Vec<_>>(),
+            vec!["two", "three", "one"]
+        );
+        assert!(!history.undo());
+
+        // Trimming never adds an undo batch.
+        let mut trimmed = History::default();
+        assert!(trimmed.push("a", 1, 1));
+        assert!(trimmed.push("b", 2, 1));
+        assert!(!trimmed.has_trash());
     }
 }

@@ -4,6 +4,7 @@ use snap_core::model::{OpenWindow, Placement};
 use std::collections::{HashMap, hash_map::Entry};
 use std::io;
 use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -19,11 +20,13 @@ use windows::Win32::System::Threading::{
     TerminateProcess,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow,
+    BringWindowToTop, EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    PostMessageW, SW_MAXIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
-    SetWindowPos, ShowWindow, WM_CLOSE, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsHungAppWindow, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -309,6 +312,19 @@ unsafe extern "system" fn enum_monitor_proc(
     BOOL(1)
 }
 
+fn monitor_rect(monitor: HMONITOR) -> Option<Rect> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: info is a valid MONITORINFO with cbSize set.
+    if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        Some(Rect::from_rect(info.rcMonitor))
+    } else {
+        None
+    }
+}
+
 fn monitor_work_area(monitor: HMONITOR) -> Option<Rect> {
     if monitor.0.is_null() {
         return None;
@@ -346,6 +362,53 @@ fn next_monitor_work(current: HMONITOR) -> Option<Rect> {
         .unwrap_or(0);
     let next = (index + 1) % context.list.len();
     Some(context.list[next].1)
+}
+
+fn require_window(hwnd: isize) -> io::Result<HWND> {
+    let target = HWND(hwnd as *mut c_void);
+    // SAFETY: IsWindow validates the caller-provided handle.
+    if !unsafe { IsWindow(Some(target)) }.as_bool() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "window does not exist",
+        ));
+    }
+    Ok(target)
+}
+
+/// Monitors sorted left to right, top to bottom, with their work areas.
+fn sorted_monitor_works() -> Vec<(HMONITOR, Rect)> {
+    let mut context = Monitors { list: Vec::new() };
+    // SAFETY: context stays alive for the duration of EnumDisplayMonitors.
+    let _ = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_monitor_proc),
+            LPARAM(&mut context as *mut Monitors as isize),
+        )
+    };
+    sort_monitors(&mut context.list);
+    context.list
+}
+
+fn sort_monitors(list: &mut [(HMONITOR, Rect)]) {
+    list.sort_by_key(|(_, rect)| (rect.left, rect.top));
+}
+
+fn centered_in_work(size: (i32, i32), work: Rect) -> Rect {
+    let work_width = work.width().max(0);
+    let work_height = work.height().max(0);
+    let width = size.0.clamp(0, work_width);
+    let height = size.1.clamp(0, work_height);
+    let left = work.left + (work_width - width) / 2;
+    let top = work.top + (work_height - height) / 2;
+    Rect {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
 }
 
 fn window_rect(hwnd: HWND) -> io::Result<Rect> {
@@ -505,6 +568,173 @@ pub fn end_task(hwnd: isize) -> io::Result<()> {
     // SAFETY: handle is valid for the guard's lifetime; 1 is the exit code.
     unsafe { TerminateProcess(handle, 1) }?;
     Ok(())
+}
+
+/// Minimizes the window.
+pub fn minimize(hwnd: isize) -> io::Result<()> {
+    let target = require_window(hwnd)?;
+    // SAFETY: target is a live window.
+    unsafe {
+        let _ = ShowWindow(target, SW_MINIMIZE);
+    }
+    Ok(())
+}
+
+/// Toggles whether the window stays above other windows, returning the new state.
+pub fn toggle_always_on_top(hwnd: isize) -> io::Result<bool> {
+    let target = require_window(hwnd)?;
+    // SAFETY: target is a live window; GWL_EXSTYLE reads its extended style.
+    let ex_style = unsafe { GetWindowLongPtrW(target, GWL_EXSTYLE) };
+    let was_topmost = (ex_style as u32) & WS_EX_TOPMOST.0 != 0;
+    let insert_after = if was_topmost {
+        HWND_NOTOPMOST
+    } else {
+        HWND_TOPMOST
+    };
+    // SAFETY: target is live; only the topmost state changes.
+    unsafe {
+        SetWindowPos(
+            target,
+            Some(insert_after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )?;
+    }
+    Ok(!was_topmost)
+}
+
+type FullscreenState = (isize, i32, i32, i32, i32);
+
+static FULLSCREEN: LazyLock<Mutex<HashMap<isize, FullscreenState>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Toggles borderless fullscreen, returning whether the window is now fullscreen.
+pub fn toggle_fullscreen(hwnd: isize) -> io::Result<bool> {
+    let target = require_window(hwnd)?;
+    let exiting = {
+        let mut states = FULLSCREEN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        states.remove(&hwnd)
+    };
+    if let Some((style, left, top, right, bottom)) = exiting {
+        // SAFETY: target is live; style is the value read from this window on entry.
+        unsafe {
+            SetWindowLongPtrW(target, GWL_STYLE, style);
+        }
+        // SAFETY: target is live; the stored rect is its rect before fullscreen.
+        unsafe {
+            SetWindowPos(
+                target,
+                None,
+                left,
+                top,
+                right - left,
+                bottom - top,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )?;
+        }
+        return Ok(false);
+    }
+    // SAFETY: target is a live window; GWL_STYLE reads its style.
+    let style = unsafe { GetWindowLongPtrW(target, GWL_STYLE) };
+    let current = window_rect(target)?;
+    // SAFETY: MonitorFromWindow with MONITOR_DEFAULTTONEAREST always yields a monitor.
+    let monitor = unsafe { MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST) };
+    let area =
+        monitor_rect(monitor).ok_or_else(|| io::Error::other("monitor bounds unavailable"))?;
+    {
+        let mut states = FULLSCREEN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        states.insert(
+            hwnd,
+            (
+                style,
+                current.left,
+                current.top,
+                current.right,
+                current.bottom,
+            ),
+        );
+    }
+    let new_style = style & !((WS_OVERLAPPEDWINDOW.0 | WS_THICKFRAME.0) as isize);
+    // SAFETY: target is live; new_style only removes the frame styles, keeping WS_VISIBLE.
+    unsafe {
+        SetWindowLongPtrW(target, GWL_STYLE, new_style);
+    }
+    // SAFETY: target is live; area is its monitor's full bounds.
+    let positioned = unsafe {
+        SetWindowPos(
+            target,
+            None,
+            area.left,
+            area.top,
+            area.width(),
+            area.height(),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+    };
+    if let Err(err) = positioned {
+        // SAFETY: target is live; restoring the saved style undoes the partial change.
+        unsafe {
+            SetWindowLongPtrW(target, GWL_STYLE, style);
+        }
+        let mut states = FULLSCREEN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        states.remove(&hwnd);
+        return Err(err.into());
+    }
+    Ok(true)
+}
+
+/// Moves the window to the display at `index` (monitors sorted by left, then
+/// top), keeping its size and centring it in that display's work area.
+pub fn move_to_display(hwnd: isize, index: usize) -> io::Result<()> {
+    let target = require_window(hwnd)?;
+    let monitors = sorted_monitor_works();
+    let Some((_, work)) = monitors.get(index) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "display does not exist",
+        ));
+    };
+    let raw = window_rect(target)?;
+    let rect = centered_in_work((raw.width(), raw.height()), *work);
+    // SAFETY: target is a live window; rect lies within the chosen work area.
+    unsafe {
+        SetWindowPos(
+            target,
+            None,
+            rect.left,
+            rect.top,
+            rect.width(),
+            rect.height(),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )?;
+    }
+    Ok(())
+}
+
+/// The work area `(left, top, right, bottom)` of the display the window is on.
+pub fn monitor_work_for_window(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    let target = HWND(hwnd as *mut c_void);
+    // SAFETY: MonitorFromWindow tolerates any handle and DEFAULTTONEAREST falls back.
+    let monitor = unsafe { MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST) };
+    let work = monitor_work_area(monitor)?;
+    Some((work.left, work.top, work.right, work.bottom))
+}
+
+/// The work area `(left, top, right, bottom)` of the primary display.
+pub fn primary_work_area() -> Option<(i32, i32, i32, i32)> {
+    // SAFETY: the origin with MONITOR_DEFAULTTOPRIMARY yields the primary monitor.
+    let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    let work = monitor_work_area(monitor)?;
+    Some((work.left, work.top, work.right, work.bottom))
 }
 
 /// Within its monitor's work area, allowing for DWM's invisible borders.
@@ -818,6 +1048,49 @@ mod tests {
             let actual = placement_rect(current(), work(), placement, Some(next_work()));
             assert_eq!(actual, expected, "{placement:?}");
         }
+    }
+
+    #[test]
+    fn monitors_sort_by_left_then_top() {
+        let rect = |left, top| Rect {
+            left,
+            top,
+            right: left + 100,
+            bottom: top + 100,
+        };
+        let first = HMONITOR(core::ptr::null_mut());
+        let second = HMONITOR(core::ptr::without_provenance_mut(1));
+        let third = HMONITOR(core::ptr::without_provenance_mut(2));
+        let mut list = [
+            (third, rect(1920, 0)),
+            (second, rect(0, 200)),
+            (first, rect(0, 0)),
+        ];
+        sort_monitors(&mut list);
+        assert_eq!(
+            list.map(|(monitor, _)| monitor.0 as usize),
+            [first.0 as usize, second.0 as usize, third.0 as usize]
+        );
+    }
+
+    #[test]
+    fn centered_in_work_centres_and_clamps() {
+        let area = Rect {
+            left: 100,
+            top: 50,
+            right: 1300,
+            bottom: 850,
+        };
+        assert_eq!(
+            centered_in_work((600, 400), area),
+            Rect {
+                left: 400,
+                top: 250,
+                right: 1000,
+                bottom: 650,
+            }
+        );
+        assert_eq!(centered_in_work((2000, 1000), area), area);
     }
 
     #[test]

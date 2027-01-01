@@ -3,9 +3,10 @@
 use crate::input;
 use core::ffi::c_void;
 use core::mem::size_of;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io;
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -53,7 +54,10 @@ const WM_APP_REQUEST: u32 = WM_APP + 3;
 
 const TRAY_ID: u32 = 1;
 const CLIPBOARD_TIMER: usize = 1;
+const CLIPBOARD_CLEAR_TIMER: usize = 2;
 const CLIPBOARD_SETTLE_MS: u32 = 120;
+const CLIPBOARD_CLEAR_MIN_SECONDS: u64 = 1;
+const CLIPBOARD_CLEAR_MAX_SECONDS: u64 = 86_400;
 const HOTKEY_ID_A: i32 = 1;
 const HOTKEY_ID_B: i32 = 2;
 /// Item shortcuts use their own IDs so a queued press of a removed shortcut
@@ -64,6 +68,7 @@ const ITEM_HOTKEY_ID_LAST: i32 = 0xBFFF;
 const TRAY_OPEN_ID: u32 = 1;
 const TRAY_SETTINGS_ID: u32 = 2;
 const TRAY_QUIT_ID: u32 = 3;
+const TRAY_CLIPBOARD_ID: u32 = 4;
 
 /// Notifications delivered from the Windows message loop to the launcher.
 #[derive(Clone, Debug, PartialEq)]
@@ -78,14 +83,47 @@ pub enum HostEvent {
     /// ExcludeClipboardContentFromMonitorProcessing or
     /// CanIncludeInClipboardHistory = 0 (password managers).
     ClipboardImage(Vec<u8>),
+    /// New clipboard file paths (CF_HDROP). Not sent for content marked
+    /// ExcludeClipboardContentFromMonitorProcessing or
+    /// CanIncludeInClipboardHistory = 0 (password managers).
+    ClipboardFiles(Vec<PathBuf>),
     /// A window of another process came to the front.
     ForegroundChanged(isize),
     /// An item shortcut was pressed; carries the hotkey text.
     ItemHotkey(String),
     /// The user chose Settings from the tray menu.
     TraySettings,
+    /// The user chose Pause or Resume Clipboard History from the tray menu.
+    TrayToggleClipboard,
     /// The user chose Quit from the tray menu.
     TrayQuit,
+}
+
+/// Clipboard capture, clearing and exclusion settings for the host thread.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipboardOptions {
+    /// Whether clipboard changes are captured for history.
+    pub enabled: bool,
+    /// Whether copied images are captured.
+    pub images: bool,
+    /// Whether copied file lists are captured.
+    pub files: bool,
+    /// Seconds after which SnapLauncher clears its own clipboard content; 0 keeps it.
+    pub clear_after_seconds: u64,
+    /// Foreground executable names whose clipboard changes are ignored.
+    pub excluded_apps: Vec<String>,
+}
+
+impl Default for ClipboardOptions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            images: true,
+            files: true,
+            clear_after_seconds: 0,
+            excluded_apps: Vec::new(),
+        }
+    }
 }
 
 struct RuntimeState {
@@ -99,11 +137,16 @@ static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
 static HOTKEY_ID: AtomicU32 = AtomicU32::new(0);
 static ITEM_HOTKEYS: Mutex<Vec<(i32, String)>> = Mutex::new(Vec::new());
 static NEXT_ITEM_HOTKEY_ID: AtomicI32 = AtomicI32::new(ITEM_HOTKEY_ID_FIRST);
+static CLIPBOARD_ENABLED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     // The window procedure can also run inside the tray menu's nested loop.
     static CAPTURING: Cell<bool> = const { Cell::new(false) };
+    static CLIPBOARD_HISTORY: Cell<bool> = const { Cell::new(false) };
     static CLIPBOARD_IMAGES: Cell<bool> = const { Cell::new(false) };
+    static CLIPBOARD_FILES: Cell<bool> = const { Cell::new(false) };
+    static CLIPBOARD_CLEAR_SECONDS: Cell<u64> = const { Cell::new(0) };
+    static CLIPBOARD_EXCLUDED_APPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 fn set_capture(hwnd: HWND, enabled: bool, images: bool) -> io::Result<()> {
@@ -120,6 +163,43 @@ fn set_capture(hwnd: HWND, enabled: bool, images: bool) -> io::Result<()> {
     }
     CLIPBOARD_IMAGES.set(images);
     Ok(())
+}
+
+fn apply_clipboard_options(hwnd: HWND, options: ClipboardOptions) -> io::Result<()> {
+    let ClipboardOptions {
+        enabled,
+        images,
+        files,
+        clear_after_seconds,
+        excluded_apps,
+    } = options;
+    // A clear-after timer still needs update notifications with history off.
+    set_capture(hwnd, enabled || clear_after_seconds > 0, images)?;
+    CLIPBOARD_HISTORY.set(enabled);
+    CLIPBOARD_FILES.set(files);
+    CLIPBOARD_CLEAR_SECONDS.set(clear_after_seconds);
+    CLIPBOARD_EXCLUDED_APPS.with(|apps| *apps.borrow_mut() = excluded_apps);
+    CLIPBOARD_ENABLED.store(enabled, Ordering::SeqCst);
+    if clear_after_seconds == 0 {
+        // SAFETY: the live host window, on its own thread.
+        let _ = unsafe { KillTimer(Some(hwnd), CLIPBOARD_CLEAR_TIMER) };
+    }
+    Ok(())
+}
+
+fn is_excluded_app(name: &str, excluded_apps: &[String]) -> bool {
+    let name = name.trim().to_lowercase();
+    !name.is_empty()
+        && excluded_apps
+            .iter()
+            .any(|app| app.trim().to_lowercase() == name)
+}
+
+fn foreground_excluded() -> bool {
+    let Some(name) = input::foreground_process_name() else {
+        return false;
+    };
+    CLIPBOARD_EXCLUDED_APPS.with(|apps| is_excluded_app(&name, &apps.borrow()))
 }
 
 fn lock_runtime() -> std::sync::MutexGuard<'static, Option<RuntimeState>> {
@@ -258,10 +338,18 @@ fn show_tray_menu(hwnd: HWND) {
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
         return;
     };
-    // SAFETY: menu is a valid HMENU receiving the three items.
+    let clipboard_label = if CLIPBOARD_ENABLED.load(Ordering::SeqCst) {
+        w!("Pause Clipboard History")
+    } else {
+        w!("Resume Clipboard History")
+    };
+    // SAFETY: menu is a valid HMENU receiving the four items.
     let appended = unsafe {
         AppendMenuW(menu, MF_STRING, TRAY_OPEN_ID as usize, w!("Open"))
             .and_then(|()| AppendMenuW(menu, MF_STRING, TRAY_SETTINGS_ID as usize, w!("Settings")))
+            .and_then(|()| {
+                AppendMenuW(menu, MF_STRING, TRAY_CLIPBOARD_ID as usize, clipboard_label)
+            })
             .and_then(|()| AppendMenuW(menu, MF_STRING, TRAY_QUIT_ID as usize, w!("Quit")))
     };
     if appended.is_err() {
@@ -295,6 +383,7 @@ fn show_tray_menu(hwnd: HWND) {
     match selected.0 as u32 {
         TRAY_OPEN_ID => emit(HostEvent::Toggle),
         TRAY_SETTINGS_ID => emit(HostEvent::TraySettings),
+        TRAY_CLIPBOARD_ID => emit(HostEvent::TrayToggleClipboard),
         TRAY_QUIT_ID => emit(HostEvent::TrayQuit),
         _ => {}
     }
@@ -430,7 +519,7 @@ unsafe extern "system" fn wndproc(
     }
     if message == WM_CLIPBOARDUPDATE {
         // Removing the listener doesn't retract messages already queued.
-        if CAPTURING.get() {
+        if CAPTURING.get() || CLIPBOARD_CLEAR_SECONDS.get() > 0 {
             // The app copying may not be done: many put a promise there, then
             // open the clipboard again to fill it in. Reading in between waits
             // for an app that is itself waiting for the clipboard, and its
@@ -443,13 +532,31 @@ unsafe extern "system" fn wndproc(
     if message == WM_TIMER && wparam.0 == CLIPBOARD_TIMER {
         // SAFETY: the live host window, on its own thread.
         let _ = unsafe { KillTimer(Some(hwnd), CLIPBOARD_TIMER) };
-        if CAPTURING.get() {
-            match input::clipboard_for_history(CLIPBOARD_IMAGES.get()) {
+        let clear_after_seconds = CLIPBOARD_CLEAR_SECONDS.get();
+        if CAPTURING.get() && CLIPBOARD_HISTORY.get() && !foreground_excluded() {
+            let images = CLIPBOARD_IMAGES.get();
+            let files = CLIPBOARD_FILES.get();
+            match input::clipboard_for_history(images, files) {
                 Some(input::Copied::Text(text)) => emit(HostEvent::ClipboardText(text)),
                 Some(input::Copied::Image(bytes)) => emit(HostEvent::ClipboardImage(bytes)),
+                Some(input::Copied::Files(paths)) => emit(HostEvent::ClipboardFiles(paths)),
                 None => {}
             }
         }
+        if clear_after_seconds > 0 && input::clipboard_owned_by_launcher() {
+            let seconds =
+                clear_after_seconds.clamp(CLIPBOARD_CLEAR_MIN_SECONDS, CLIPBOARD_CLEAR_MAX_SECONDS);
+            let milliseconds = u32::try_from(seconds * 1000).unwrap_or(u32::MAX);
+            // SAFETY: the live host window, on its own thread. SetTimer replaces a pending
+            // timer with the same id, so a later launcher copy restarts the delay.
+            let _ = unsafe { SetTimer(Some(hwnd), CLIPBOARD_CLEAR_TIMER, milliseconds, None) };
+        }
+        return LRESULT(0);
+    }
+    if message == WM_TIMER && wparam.0 == CLIPBOARD_CLEAR_TIMER {
+        // SAFETY: the live host window, on its own thread.
+        let _ = unsafe { KillTimer(Some(hwnd), CLIPBOARD_CLEAR_TIMER) };
+        input::clear_if_owned();
         return LRESULT(0);
     }
     // `run_host` takes these off the queue itself: here, the tray menu's own
@@ -529,6 +636,7 @@ impl Drop for HostSession {
         }
         if !self.hwnd.0.is_null() {
             let _ = set_capture(self.hwnd, false, false);
+            CLIPBOARD_ENABLED.store(false, Ordering::SeqCst);
             let data = tray_data(self.hwnd, self.icon.0 as isize);
             // SAFETY: deleting the tray icon is safe even if adding it failed.
             unsafe {
@@ -661,9 +769,8 @@ fn setup_session(send: impl Fn(HostEvent) + Send + 'static) -> io::Result<HostSe
 }
 
 enum Command {
-    Capture {
-        enabled: bool,
-        images: bool,
+    SetClipboard {
+        options: ClipboardOptions,
         reply: mpsc::SyncSender<io::Result<()>>,
     },
     SetHotkey {
@@ -721,12 +828,8 @@ fn process_requests(
 ) {
     while let Ok(command) = commands.try_recv() {
         match command {
-            Command::Capture {
-                enabled,
-                images,
-                reply,
-            } => {
-                let _ = reply.send(set_capture(hwnd, enabled, images));
+            Command::SetClipboard { options, reply } => {
+                let _ = reply.send(apply_clipboard_options(hwnd, options));
             }
             Command::SetHotkey { hotkey, reply } => {
                 let result = register_hotkey(hwnd, &hotkey, current);
@@ -829,12 +932,16 @@ impl Host {
 
     /// Subscribe to clipboard updates only while history capture is enabled.
     /// A new host starts unsubscribed until settings have been loaded.
-    pub fn set_clipboard(&self, enabled: bool, images: bool) -> io::Result<()> {
-        self.request(|reply| Command::Capture {
+    pub fn set_clipboard_enabled(&self, enabled: bool) -> io::Result<()> {
+        self.set_clipboard(ClipboardOptions {
             enabled,
-            images,
-            reply,
-        })?
+            ..ClipboardOptions::default()
+        })
+    }
+
+    /// Updates clipboard capture, clearing and excluded-app options on the host thread.
+    pub fn set_clipboard(&self, options: ClipboardOptions) -> io::Result<()> {
+        self.request(|reply| Command::SetClipboard { options, reply })?
     }
 
     /// Replaces the global hotkey. Err, keeping the old one, when `hotkey`
@@ -1128,7 +1235,7 @@ mod tests {
         .expect("host start")
         .expect("first instance");
 
-        host.set_clipboard(true, true)
+        host.set_clipboard_enabled(true)
             .expect("subscribe to clipboard");
         input::set_clipboard_text("wörld\n日本語").expect("set clipboard");
         let mut got_clipboard = false;
@@ -1184,6 +1291,26 @@ mod tests {
             other => panic!("expected Toggle, got {other:?}"),
         }
         drop(first);
+    }
+
+    #[test]
+    fn clipboard_options_default_to_enabled_with_images_and_files() {
+        let options = ClipboardOptions::default();
+        assert!(options.enabled);
+        assert!(options.images);
+        assert!(options.files);
+        assert_eq!(options.clear_after_seconds, 0);
+        assert!(options.excluded_apps.is_empty());
+    }
+
+    #[test]
+    fn excluded_app_matching_ignores_case_and_surrounding_space() {
+        let excluded = vec![" KeePass.EXE ".to_owned(), "bankapp.exe".to_owned()];
+        assert!(is_excluded_app("keepass.exe", &excluded));
+        assert!(is_excluded_app("BANKAPP.EXE", &excluded));
+        assert!(!is_excluded_app("notepad.exe", &excluded));
+        assert!(!is_excluded_app("", &excluded));
+        assert!(!is_excluded_app("keepass", &excluded));
     }
 
     #[test]

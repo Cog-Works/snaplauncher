@@ -2,11 +2,13 @@
 use crate::image::{self, Pixels};
 use core::ffi::c_void;
 use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
@@ -14,19 +16,29 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN,
     VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_V,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow};
-use windows::core::w;
+use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
+};
+use windows::core::{PWSTR, w};
 
 // WinUser.h's predefined clipboard formats. No OLE APIs are needed.
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
 const BITMAPINFOHEADER_BYTES: usize = 40;
 const MAX_IMAGE_CLIP_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HISTORY_FILES: usize = 100;
+const DROPFILES_HEADER_BYTES: usize = 20;
+const PASTE_LEFT_DELAY: Duration = Duration::from_millis(30);
 const OPEN_RETRIES: usize = 50;
 const OPEN_RETRY_DELAY: Duration = Duration::from_millis(5);
 const FOREGROUND_TIMEOUT: Duration = Duration::from_millis(500);
@@ -39,6 +51,19 @@ impl Drop for ClipboardGuard {
         // SAFETY: the clipboard was opened by the matching open_clipboard call.
         unsafe {
             let _ = CloseClipboard();
+        }
+    }
+}
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            // SAFETY: the handle came from OpenProcess and is owned by this guard.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
         }
     }
 }
@@ -148,6 +173,7 @@ fn read_unicode_text(max_bytes: usize) -> Option<String> {
 pub(crate) enum Copied {
     Text(String),
     Image(Vec<u8>),
+    Files(Vec<PathBuf>),
 }
 
 /// Whether the clipboard content asks not to be kept by clipboard history
@@ -211,12 +237,41 @@ fn read_format_bytes(format: u32) -> Option<Vec<u8>> {
 enum Captured {
     Png(Vec<u8>),
     Dib(Vec<u8>),
+    Files(Vec<PathBuf>),
 }
 
-/// Captures clipboard content for history. `images` includes copied pictures;
-/// non-blank text wins over an image because some apps offer both. Only bytes
-/// are copied here; decoding happens off the host thread.
-pub(crate) fn clipboard_for_history(images: bool) -> Option<Copied> {
+fn read_hdrop_paths() -> Option<Vec<PathBuf>> {
+    // SAFETY: CF_HDROP was queried on the open clipboard.
+    let data = unsafe { GetClipboardData(CF_HDROP) }.ok()?;
+    let hdrop = HDROP(data.0);
+    // SAFETY: DragQueryFileW with index 0xFFFFFFFF returns the file count.
+    let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) }.min(MAX_HISTORY_FILES as u32);
+    let mut paths = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        // SAFETY: index is below the count reported by DragQueryFileW.
+        let length = unsafe { DragQueryFileW(hdrop, index, None) };
+        if length == 0 {
+            continue;
+        }
+        let mut buffer = vec![0u16; length as usize + 1];
+        // SAFETY: buffer has room for the reported length plus NUL.
+        let copied = unsafe { DragQueryFileW(hdrop, index, Some(&mut buffer)) };
+        if copied == 0 {
+            continue;
+        }
+        let path = String::from_utf16_lossy(&buffer[..copied as usize]);
+        if !path.is_empty() {
+            paths.push(PathBuf::from(path));
+        }
+    }
+    (!paths.is_empty()).then_some(paths)
+}
+
+/// Captures clipboard content for history. `images` includes copied pictures
+/// and `files` includes copied file lists; non-blank text wins over both
+/// because some apps offer them together. Only bytes and paths are copied
+/// here; decoding happens off the host thread.
+pub(crate) fn clipboard_for_history(images: bool, files: bool) -> Option<Copied> {
     let captured = {
         let _guard = open_clipboard().ok()?;
         if excluded_from_history() {
@@ -227,17 +282,25 @@ pub(crate) fn clipboard_for_history(images: bool) -> Option<Copied> {
         {
             return Some(Copied::Text(text));
         }
-        if !images {
-            return None;
-        }
-        // SAFETY: RegisterClipboardFormatW only registers or returns a format id.
-        let png_format = unsafe { RegisterClipboardFormatW(w!("PNG")) };
         // SAFETY: IsClipboardFormatAvailable only queries a format id.
         let available = |format| unsafe { IsClipboardFormatAvailable(format) }.is_ok();
-        if png_format != 0 && available(png_format) {
-            read_format_bytes(png_format).map(Captured::Png)
-        } else if available(CF_DIB) {
-            read_format_bytes(CF_DIB).map(Captured::Dib)
+        let image = if images {
+            // SAFETY: RegisterClipboardFormatW only registers or returns a format id.
+            let png_format = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+            if png_format != 0 && available(png_format) {
+                read_format_bytes(png_format).map(Captured::Png)
+            } else if available(CF_DIB) {
+                read_format_bytes(CF_DIB).map(Captured::Dib)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if image.is_some() {
+            image
+        } else if files && available(CF_HDROP) {
+            read_hdrop_paths().map(Captured::Files)
         } else {
             None
         }
@@ -245,6 +308,7 @@ pub(crate) fn clipboard_for_history(images: bool) -> Option<Copied> {
     match captured {
         Captured::Png(bytes) => Some(Copied::Image(bytes)),
         Captured::Dib(bytes) => image::dib_to_bmp(&bytes).map(Copied::Image),
+        Captured::Files(paths) => Some(Copied::Files(paths)),
     }
 }
 
@@ -286,6 +350,50 @@ fn set_clipboard_data(format: u32, global: HGLOBAL) -> io::Result<()> {
     }
 }
 
+/// Marks the open clipboard as written by SnapLauncher. The caller must keep
+/// the clipboard open; failure is ignored because the primary format is what matters.
+fn set_marker() {
+    // SAFETY: RegisterClipboardFormatW only registers or returns a format id.
+    let format = unsafe { RegisterClipboardFormatW(w!("SnapLauncherClipboardOwned")) };
+    if format == 0 {
+        return;
+    }
+    let Ok(global) = alloc_global(&[1u8]) else {
+        return;
+    };
+    let _ = set_clipboard_data(format, global);
+}
+
+/// Whether the open clipboard carries the SnapLauncher ownership marker.
+fn marker_available() -> bool {
+    // SAFETY: RegisterClipboardFormatW only registers or returns a format id.
+    let format = unsafe { RegisterClipboardFormatW(w!("SnapLauncherClipboardOwned")) };
+    if format == 0 {
+        return false;
+    }
+    // SAFETY: clipboard is open on this thread when this helper is called.
+    unsafe { IsClipboardFormatAvailable(format) }.is_ok()
+}
+
+/// Whether the clipboard currently holds content written by SnapLauncher.
+pub fn clipboard_owned_by_launcher() -> bool {
+    let Ok(_guard) = open_clipboard() else {
+        return false;
+    };
+    marker_available()
+}
+
+/// Empties the clipboard when SnapLauncher wrote it. Returns whether it was cleared.
+pub fn clear_if_owned() -> bool {
+    let Ok(_guard) = open_clipboard() else {
+        return false;
+    };
+    if !marker_available() {
+        return false;
+    }
+    empty_clipboard().is_ok()
+}
+
 /// Replace the clipboard with Unicode text, normalizing newlines for Windows.
 pub fn set_clipboard_text(text: &str) -> io::Result<()> {
     let wide = windows_text(text);
@@ -295,7 +403,11 @@ pub fn set_clipboard_text(text: &str) -> io::Result<()> {
         free_global(global);
         return Err(error);
     }
-    set_clipboard_data(CF_UNICODETEXT, global)
+    let result = set_clipboard_data(CF_UNICODETEXT, global);
+    if result.is_ok() {
+        set_marker();
+    }
+    result
 }
 
 /// Replace the clipboard with a 32-bit bitmap and its PNG bytes.
@@ -328,7 +440,56 @@ pub fn set_clipboard_image(pixels: &Pixels, png: &[u8]) -> io::Result<()> {
     }
     // Either format alone still pastes, and each call takes or frees its memory.
     let png = set_clipboard_data(png_format, png_global);
-    set_clipboard_data(CF_DIB, dib_global).or(png)
+    let dib = set_clipboard_data(CF_DIB, dib_global);
+    let result = dib.or(png);
+    if result.is_ok() {
+        set_marker();
+    }
+    result
+}
+
+fn dropfiles_payload(paths: &[PathBuf]) -> Vec<u8> {
+    let mut wide_units = 0usize;
+    for path in paths {
+        wide_units += path.as_os_str().encode_wide().count() + 1;
+    }
+    // One NUL terminates each path and a second terminates the list.
+    let mut payload = Vec::with_capacity(DROPFILES_HEADER_BYTES + (wide_units + 1) * 2);
+    payload.extend_from_slice(&(DROPFILES_HEADER_BYTES as u32).to_le_bytes());
+    payload.extend_from_slice(&0i32.to_le_bytes());
+    payload.extend_from_slice(&0i32.to_le_bytes());
+    payload.extend_from_slice(&0i32.to_le_bytes());
+    payload.extend_from_slice(&1i32.to_le_bytes());
+    for path in paths {
+        for unit in path.as_os_str().encode_wide() {
+            payload.extend_from_slice(&unit.to_le_bytes());
+        }
+        payload.extend_from_slice(&0u16.to_le_bytes());
+    }
+    payload.extend_from_slice(&0u16.to_le_bytes());
+    payload
+}
+
+/// Replace the clipboard with a file list (CF_HDROP).
+pub fn set_clipboard_files(paths: &[PathBuf]) -> io::Result<()> {
+    if paths.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no files to copy",
+        ));
+    }
+    let payload = dropfiles_payload(paths);
+    let _guard = open_clipboard()?;
+    let global = alloc_global(&payload)?;
+    if let Err(error) = empty_clipboard() {
+        free_global(global);
+        return Err(error);
+    }
+    let result = set_clipboard_data(CF_HDROP, global);
+    if result.is_ok() {
+        set_marker();
+    }
+    result
 }
 
 fn dib_from_pixels(pixels: &Pixels) -> io::Result<Vec<u8>> {
@@ -379,6 +540,44 @@ fn dib_from_pixels(pixels: &Pixels) -> io::Result<Vec<u8>> {
 pub fn clipboard_text() -> Option<String> {
     let _guard = open_clipboard().ok()?;
     read_unicode_text(usize::MAX)
+}
+
+/// File name of the process owning the foreground window, lowercased.
+pub fn foreground_process_name() -> Option<String> {
+    // SAFETY: GetForegroundWindow has no preconditions.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    // SAFETY: hwnd is a live window; pid is a valid out-pointer.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: OpenProcess returns a valid handle or an error.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let _guard = OwnedHandle(handle);
+    let mut buffer = vec![0u16; 32768];
+    let mut length = buffer.len() as u32;
+    // SAFETY: handle is a valid process handle; buffer and length are valid for writing.
+    unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+    }
+    .ok()?;
+    let full = String::from_utf16_lossy(&buffer[..length as usize]);
+    let name = Path::new(&full)
+        .file_name()?
+        .to_string_lossy()
+        .to_lowercase();
+    (!name.is_empty()).then_some(name)
 }
 
 fn modifier(released: &mut Vec<INPUT>, vk: VIRTUAL_KEY) {
@@ -445,9 +644,38 @@ fn send_ctrl_v() -> io::Result<()> {
     Ok(())
 }
 
+fn send_left_presses(target: HWND, left: usize) -> io::Result<()> {
+    if left == 0 {
+        return Ok(());
+    }
+    thread::sleep(PASTE_LEFT_DELAY);
+    for _ in 0..left {
+        // SAFETY: GetForegroundWindow has no preconditions.
+        if unsafe { GetForegroundWindow() } != target {
+            break;
+        }
+        let inputs = [
+            keyboard_input(VK_LEFT, KEYBD_EVENT_FLAGS(0)),
+            keyboard_input(VK_LEFT, KEYEVENTF_KEYUP),
+        ];
+        // SAFETY: inputs is a valid array of INPUT structs with the correct size.
+        let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+        if sent != inputs.len() as u32 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// Focuses `hwnd`, waits until it is in front (at most 500 ms), releases held
 /// modifiers and sends Ctrl+V. Call off the UI thread.
 pub fn paste_into(hwnd: isize) -> io::Result<()> {
+    paste_into_with_left(hwnd, 0)
+}
+
+/// Like [`paste_into`], then after the paste moves the caret left `left`
+/// times when the target is still in front.
+pub fn paste_into_with_left(hwnd: isize, left: usize) -> io::Result<()> {
     let target = HWND(hwnd as *mut c_void);
     // SAFETY: IsWindow validates the caller-provided handle.
     if !unsafe { IsWindow(Some(target)) }.as_bool() {
@@ -480,7 +708,8 @@ pub fn paste_into(hwnd: isize) -> io::Result<()> {
         ));
     }
     release_modifiers()?;
-    send_ctrl_v()
+    send_ctrl_v()?;
+    send_left_presses(target, left)
 }
 
 #[cfg(test)]
@@ -511,5 +740,37 @@ mod tests {
     fn clipboard_normalizes_line_endings() {
         set_clipboard_text("one\r\ntwo\nthree\rfour").expect("set clipboard");
         assert_eq!(clipboard_text().as_deref(), Some("one\ntwo\nthree\nfour"));
+    }
+
+    #[test]
+    fn dropfiles_payload_has_wide_header_and_terminators() {
+        let paths = vec![PathBuf::from(r"C:\one.txt"), PathBuf::from(r"C:\two b.txt")];
+        let payload = dropfiles_payload(&paths);
+        assert_eq!(&payload[..4], &20u32.to_le_bytes());
+        assert_eq!(&payload[4..8], &0i32.to_le_bytes());
+        assert_eq!(&payload[8..12], &0i32.to_le_bytes());
+        assert_eq!(&payload[12..16], &0i32.to_le_bytes());
+        assert_eq!(&payload[16..20], &1i32.to_le_bytes());
+        let units: Vec<u16> = payload[20..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_le_bytes(*chunk))
+            .collect();
+        let expected: Vec<u16> = paths
+            .iter()
+            .flat_map(|path| path.as_os_str().encode_wide().chain(std::iter::once(0)))
+            .chain(std::iter::once(0))
+            .collect();
+        assert_eq!(units, expected);
+        assert_eq!(&units[units.len() - 2..], &[0, 0]);
+    }
+
+    #[test]
+    fn foreground_process_name_is_lowercase_or_missing() {
+        if let Some(name) = foreground_process_name() {
+            assert!(!name.is_empty());
+            assert_eq!(name, name.to_lowercase());
+        }
     }
 }

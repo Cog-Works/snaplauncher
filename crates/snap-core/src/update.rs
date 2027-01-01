@@ -2,6 +2,8 @@
 use serde::{Deserialize, Serialize};
 
 const RELEASE_URL_PREFIX: &str = "https://github.com/Cog-Works/snaplauncher/releases/";
+const ASSET_URL_PREFIX: &str = "https://github.com/Cog-Works/snaplauncher/releases/download/";
+const SETUP_PREFIX: &str = "SnapLauncher-Setup-";
 
 /// A published release from GitHub's latest-release endpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -10,6 +12,15 @@ pub struct Release {
     pub version: [u32; 3],
     /// The release's web page.
     pub url: String,
+    /// Download URL of the verified Windows installer, when the release has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
+    /// Lower-case SHA-256 hex digest of the installer, when the release has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    /// Installer size in bytes, 0 when unknown.
+    #[serde(default)]
+    pub size: u64,
 }
 
 #[derive(Deserialize)]
@@ -20,6 +31,17 @@ struct RawRelease {
     draft: bool,
     #[serde(default)]
     prerelease: bool,
+    #[serde(default)]
+    assets: Vec<RawAsset>,
+}
+
+#[derive(Deserialize)]
+struct RawAsset {
+    name: Option<String>,
+    browser_download_url: Option<String>,
+    digest: Option<String>,
+    #[serde(default)]
+    size: u64,
 }
 
 /// Reads GitHub's latest-release JSON, refusing drafts, prereleases and
@@ -34,7 +56,49 @@ pub fn parse(bytes: &[u8]) -> Option<Release> {
     if !url.starts_with(RELEASE_URL_PREFIX) {
         return None;
     }
-    Some(Release { version, url })
+    let (download_url, digest, size) = match download(&raw.assets) {
+        Some((url, digest, size)) => (Some(url), Some(digest), size),
+        None => (None, None, 0),
+    };
+    Some(Release {
+        version,
+        url,
+        download_url,
+        digest,
+        size,
+    })
+}
+
+fn download(assets: &[RawAsset]) -> Option<(String, String, u64)> {
+    for asset in assets {
+        let Some(name) = asset.name.as_deref() else {
+            continue;
+        };
+        if !name.starts_with(SETUP_PREFIX) || !name.ends_with(".exe") {
+            continue;
+        }
+        let Some(url) = asset.browser_download_url.as_deref() else {
+            continue;
+        };
+        if !url.starts_with(ASSET_URL_PREFIX) {
+            continue;
+        }
+        let Some(digest) = asset.digest.as_deref().and_then(sha256) else {
+            continue;
+        };
+        return Some((url.to_owned(), digest, asset.size));
+    }
+    None
+}
+
+fn sha256(digest: &str) -> Option<String> {
+    let lower = digest.to_ascii_lowercase();
+    let hex = lower.strip_prefix("sha256:")?;
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex.to_owned())
+    } else {
+        None
+    }
 }
 
 impl Release {
@@ -93,5 +157,62 @@ mod tests {
         let prerelease = r#"{"tag_name":"v0.4.1","html_url":"https://github.com/Cog-Works/snaplauncher/releases/tag/v0.4.1","prerelease":true}"#;
         assert!(parse(prerelease.as_bytes()).is_none());
         assert!(release("v0.4", URL).is_none());
+    }
+
+    const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const ASSET_URL: &str = "https://github.com/Cog-Works/snaplauncher/releases/download/v0.4.1/SnapLauncher-Setup-0.4.1.exe";
+
+    fn with_assets(assets: &str) -> Option<Release> {
+        let json = format!(r#"{{"tag_name":"v0.4.1","html_url":"{URL}","assets":[{assets}]}}"#);
+        parse(json.as_bytes())
+    }
+
+    #[test]
+    fn setup_asset_is_picked_with_its_digest_and_size() {
+        let release = with_assets(&format!(
+            r#"{{"name":"other.zip","browser_download_url":"https://example.com/a.zip","digest":"sha256:{DIGEST}","size":5}},
+               {{"name":"SnapLauncher-Setup-0.4.1.exe","browser_download_url":"{ASSET_URL}","digest":"SHA256:{}","size":12345}}"#,
+            DIGEST.to_ascii_uppercase()
+        ))
+        .unwrap();
+        assert_eq!(release.download_url.as_deref(), Some(ASSET_URL));
+        assert_eq!(release.digest.as_deref(), Some(DIGEST));
+        assert_eq!(release.size, 12345);
+    }
+
+    #[test]
+    fn foreign_urls_and_bad_digests_are_ignored() {
+        let foreign = with_assets(&format!(
+            r#"{{"name":"SnapLauncher-Setup-0.4.1.exe","browser_download_url":"https://example.com/SnapLauncher-Setup-0.4.1.exe","digest":"sha256:{DIGEST}","size":1}}"#
+        ))
+        .unwrap();
+        assert_eq!(foreign.download_url, None);
+        assert_eq!(foreign.digest, None);
+        assert_eq!(foreign.size, 0);
+
+        let bad = with_assets(
+            r#"{"name":"SnapLauncher-Setup-0.4.1.exe","browser_download_url":"https://github.com/Cog-Works/snaplauncher/releases/download/v0.4.1/SnapLauncher-Setup-0.4.1.exe","digest":"sha256:abcd","size":1}"#,
+        )
+        .unwrap();
+        assert_eq!(bad.download_url, None);
+        assert_eq!(bad.digest, None);
+        assert_eq!(bad.size, 0);
+
+        let missing = with_assets(
+            r#"{"name":"SnapLauncher-Setup-0.4.1.msi","browser_download_url":"https://github.com/Cog-Works/snaplauncher/releases/download/v0.4.1/SnapLauncher-Setup-0.4.1.exe","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","size":1}"#,
+        )
+        .unwrap();
+        assert!(missing.download_url.is_none());
+    }
+
+    #[test]
+    fn cached_releases_without_asset_fields_still_load() {
+        let release: Release = serde_json::from_str(
+            r#"{"version":[0,4,1],"url":"https://github.com/Cog-Works/snaplauncher/releases/tag/v0.4.1"}"#,
+        )
+        .unwrap();
+        assert_eq!(release.download_url, None);
+        assert_eq!(release.digest, None);
+        assert_eq!(release.size, 0);
     }
 }

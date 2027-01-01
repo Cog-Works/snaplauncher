@@ -2,6 +2,7 @@
 
 mod app;
 mod file_search;
+mod i18n;
 mod icons;
 mod library;
 mod settings;
@@ -17,11 +18,13 @@ use std::{
 };
 
 use snap_core::{
+    calc_history::CalcHistory,
     clipboard::History,
     config::Config,
+    currency::Rates,
     engine::{Engine, Sources},
     frecency::Frecency,
-    script, storage,
+    storage,
 };
 use snap_win::{gpu, host::Host, shell};
 use zgx::compose::column;
@@ -29,10 +32,30 @@ use zgx_desktop::{Application, FontData, WindowContext, WindowLevel, WindowOptio
 
 fn main() -> Result<(), Box<dyn Error>> {
     gpu::use_direct3d_11();
+    // Read the saved appearance and window size before the first window exists,
+    // so the launcher opens at the right size and with the chosen font.
+    let config = storage::load::<Config>(&shell::data_dir().join("config.json"))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    i18n::apply(&config.language);
+    let window_width = if config.window.width.is_finite() {
+        config.window.width
+    } else {
+        app::WIDTH
+    }
+    .clamp(600., 1600.);
+    let window_height = if config.window.height.is_finite() {
+        config.window.height
+    } else {
+        app::HEIGHT
+    }
+    .clamp(360., 1200.);
+    theme::set_text_scale(config.appearance.font_scale);
     let options = WindowOptions {
         title: "SnapLauncher".into(),
-        width: f64::from(app::WIDTH),
-        height: f64::from(app::HEIGHT),
+        width: f64::from(window_width),
+        height: f64::from(window_height),
         decorations: false,
         resizable: false,
         visible: false,
@@ -42,14 +65,26 @@ fn main() -> Result<(), Box<dyn Error>> {
         ..Default::default()
     };
     let geist = Arc::<[u8]>::from(include_bytes!("../fonts/Geist.ttf").as_slice());
-    Application::new()
-        .font(FontData::new(geist)?)
+    let mut application = Application::new().font(FontData::new(geist)?);
+    let mut family = config.appearance.font.clone();
+    if let Some(font) = &config.appearance.font
+        && !font.trim().is_empty()
+        && let Ok(bytes) = std::fs::read(font)
+        && let Ok(data) = FontData::new(Arc::<[u8]>::from(bytes))
+    {
+        if let Some(loaded) = data.families().first() {
+            family = Some(loaded.clone());
+        }
+        application = application.font(data);
+    }
+    theme::set_font_family(family);
+    application
         .window(options)
         .quit_on_last_window_close(false)
-        .run(build)
+        .run(move |cx| build(cx, window_width, window_height))
 }
 
-fn build(cx: &mut WindowContext) {
+fn build(cx: &mut WindowContext, window_width: f32, window_height: f32) {
     let runtime = cx.ui.runtime.clone();
 
     let (tx, rx) = mpsc::channel::<app::Incoming>();
@@ -96,10 +131,16 @@ fn build(cx: &mut WindowContext) {
         updates: data_dir.join("updates.json"),
         rates: data_dir.join("rates.json"),
         clips: data_dir.join("clips"),
+        calc_history: data_dir.join("calc_history.json"),
+        vars: data_dir.join("vars.json"),
+        plugins: data_dir.join("plugins"),
+        rates_history: data_dir.join("rates_history.json"),
     };
     let mut errors = Vec::new();
-    if let Err(e) = std::fs::create_dir_all(&paths.scripts) {
-        errors.push(format!("{}: {e}", paths.scripts.display()));
+    for dir in [&paths.scripts, &paths.plugins] {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            errors.push(format!("{}: {e}", dir.display()));
+        }
     }
 
     let (config, config_error) = app::load_config(&paths.config, Config::default);
@@ -108,15 +149,20 @@ fn build(cx: &mut WindowContext) {
     }
 
     if let Ok(Some(host)) = &host
-        && config.clipboard.enabled
-        && let Err(e) = host.set_clipboard(true, config.clipboard.images)
+        && let Err(e) = host.set_clipboard(app::clipboard_options(&config.clipboard))
     {
         errors.push(format!("Clipboard history: {e}"));
     }
 
     let blurred = runtime.signal(false);
-    let appearance = runtime.signal(config.appearance);
-    let look = theme::install(&runtime, cx.ui.theme(), blurred.clone(), appearance.clone());
+    let appearance = runtime.signal(config.appearance.clone());
+    let look = theme::install(
+        &runtime,
+        cx.ui.theme(),
+        blurred.clone(),
+        appearance.clone(),
+        cx.tasks.clone(),
+    );
 
     let (history, create_clipboard, cleanup_clips) =
         match storage::load::<History>(&paths.clipboard) {
@@ -136,7 +182,20 @@ fn build(cx: &mut WindowContext) {
         }
     };
 
-    let scripts = script::discover(&paths.scripts);
+    let scripts = app::discover_scripts(&paths, &config);
+    let calc_history = storage::load::<CalcHistory>(&paths.calc_history)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let variables = storage::load::<std::collections::HashMap<String, f64>>(&paths.vars)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let historical_rates =
+        storage::load::<std::collections::HashMap<String, Rates>>(&paths.rates_history)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
     let time = shell::local_time();
     let today =
         snap_core::dates::Date::new(i32::from(time.year), time.month, time.day).unwrap_or_default();
@@ -151,6 +210,10 @@ fn build(cx: &mut WindowContext) {
         today,
         update: None,
         rates: None,
+        processes: Vec::new(),
+        calc_history,
+        variables,
+        historical_rates,
     };
     let engine = Engine::new(sources);
 
@@ -172,6 +235,8 @@ fn build(cx: &mut WindowContext) {
         create_clipboard,
         create_frecency,
         cleanup_clips,
+        window_width,
+        window_height,
     });
     app.keep(look);
     *app_cell.borrow_mut() = Rc::downgrade(&app);
@@ -187,6 +252,7 @@ fn build(cx: &mut WindowContext) {
         if let Some(host) = app.host.borrow().as_ref() {
             if let Err(e) = host.set_hotkey(&config.hotkey) {
                 app.add_startup_error(format!("Hotkey {:?}: {e}", config.hotkey));
+                app.set_hotkey_ok(false);
             }
             let hotkeys: Vec<String> = config
                 .hotkeys
@@ -198,11 +264,17 @@ fn build(cx: &mut WindowContext) {
                     for (entry, result) in config.hotkeys.iter().zip(results) {
                         if let Err(e) = result {
                             app.add_startup_error(format!("Shortcut {:?}: {e}", entry.hotkey));
+                            app.set_hotkey_ok(false);
                         }
                     }
                 }
-                Err(e) => app.add_startup_error(format!("Shortcuts: {e}")),
+                Err(e) => {
+                    app.add_startup_error(format!("Shortcuts: {e}"));
+                    app.set_hotkey_ok(false);
+                }
             }
+        } else {
+            app.set_hotkey_ok(false);
         }
         if let Err(e) = shell::set_launch_at_login(config.launch_at_login) {
             app.add_startup_error(format!("Launch at login: {e}"));

@@ -1,6 +1,7 @@
 //! Inline calculator and unit conversion.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::f64::consts::{E, PI};
 
 /// A complete, finite calculation or unit conversion.
@@ -23,16 +24,90 @@ pub struct Answer {
 /// time and data (KB = 1000, KiB = 1024). Division by zero is None.
 pub fn evaluate(input: &str) -> Option<Answer> {
     let text = input.trim();
+    let value = value_of(text, None, true)?;
+    finish(text, value)
+}
+
+/// Like [`evaluate`], also resolving identifiers found in `vars`. A name that
+/// is otherwise a unit stays a unit whenever [`evaluate`] itself succeeds.
+pub fn evaluate_with_vars(input: &str, vars: &HashMap<String, f64>) -> Option<Answer> {
+    let text = input.trim();
+    if let Some(answer) = evaluate(text) {
+        return Some(answer);
+    }
     if text.is_empty() {
         return None;
     }
-    let tokens = tokenize(text)?;
-    let value = match conversion(text, &tokens) {
-        Conversion::Value(value) => value,
-        Conversion::Invalid => return None,
-        Conversion::NoUnits => arithmetic(&tokens, true)?,
-    };
+    let value = value_of(text, Some(vars), true)?;
     finish(text, value)
+}
+
+/// Parses `<name> = <expr>`, evaluating `expr` with `vars` and returning the
+/// name, its value, and the answer to display and copy.
+pub fn assign(input: &str, vars: &HashMap<String, f64>) -> Option<(String, f64, Answer)> {
+    let text = input.trim();
+    let eq = text.find('=')?;
+    if text.as_bytes()[..eq]
+        .last()
+        .is_some_and(|b| matches!(b, b'<' | b'>' | b'!' | b'='))
+        || text[eq + 1..].starts_with('=')
+    {
+        return None;
+    }
+    let name = text[..eq].trim();
+    if !is_variable_name(name) || is_reserved_name(name) {
+        return None;
+    }
+    let rhs = text[eq + 1..].trim();
+    if rhs.is_empty() {
+        return None;
+    }
+    // Units and ordinary arithmetic take precedence over variables, as in
+    // evaluate_with_vars; a lone literal is still a valid right-hand side.
+    let value = value_of(rhs, None, true).or_else(|| value_of(rhs, Some(vars), false))?;
+    let (displayed, copy) = format_number(value)?;
+    let answer = Answer {
+        expression: text.to_string(),
+        display: format!("{name} = {displayed}"),
+        copy,
+    };
+    Some((name.to_string(), value, answer))
+}
+
+fn is_variable_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn is_reserved_name(name: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "pi", "e", "to", "in", "as", "of", "sqrt", "sin", "cos", "tan", "ln", "log", "abs",
+        "round", "floor", "ceil",
+    ];
+    KEYWORDS
+        .iter()
+        .any(|keyword| name.eq_ignore_ascii_case(keyword))
+        || parse_unit(name).is_some()
+}
+
+fn value_of(
+    input: &str,
+    vars: Option<&HashMap<String, f64>>,
+    require_meaningful: bool,
+) -> Option<f64> {
+    if input.is_empty() {
+        return None;
+    }
+    let tokens = tokenize_with_vars(input, vars)?;
+    match conversion_with_vars(input, &tokens, vars) {
+        Conversion::Value(value) => Some(value),
+        Conversion::Invalid => None,
+        Conversion::NoUnits => arithmetic_with_vars(&tokens, require_meaningful, vars),
+    }
 }
 
 fn finish(expression: &str, value: f64) -> Option<Answer> {
@@ -90,6 +165,13 @@ struct Token<'a> {
 }
 
 fn tokenize(input: &str) -> Option<Vec<Token<'_>>> {
+    tokenize_with_vars(input, None)
+}
+
+fn tokenize_with_vars<'a>(
+    input: &'a str,
+    vars: Option<&HashMap<String, f64>>,
+) -> Option<Vec<Token<'a>>> {
     let mut tokens = Vec::new();
     let mut pos = 0;
     while pos < input.len() {
@@ -120,18 +202,6 @@ fn tokenize(input: &str) -> Option<Vec<Token<'_>>> {
         }
         if ch.is_alphabetic() || matches!(ch, '_' | '°' | 'µ' | 'μ' | 'π' | '℃' | '℉' | '²' | '³')
         {
-            if matches!(ch, 'x' | 'X') {
-                let next = input[start + 1..].chars().next();
-                if !next.is_some_and(|c| c.is_alphabetic() || c == '_') {
-                    tokens.push(Token {
-                        kind: TokenKind::Star,
-                        start,
-                        end: start + 1,
-                    });
-                    pos += 1;
-                    continue;
-                }
-            }
             let mut end = start + ch.len_utf8();
             while end < input.len() {
                 let c = input[end..].chars().next()?;
@@ -139,6 +209,21 @@ fn tokenize(input: &str) -> Option<Vec<Token<'_>>> {
                     end += c.len_utf8();
                 } else {
                     break;
+                }
+            }
+            if matches!(ch, 'x' | 'X') {
+                let known = vars.is_some_and(|vars| vars.contains_key(&input[start..end]));
+                if !known {
+                    let next = input[start + 1..].chars().next();
+                    if !next.is_some_and(|c| c.is_alphabetic() || c == '_') {
+                        tokens.push(Token {
+                            kind: TokenKind::Star,
+                            start,
+                            end: start + 1,
+                        });
+                        pos += 1;
+                        continue;
+                    }
                 }
             }
             tokens.push(Token {
@@ -270,11 +355,20 @@ pub(crate) fn amount(input: &str) -> Option<f64> {
 }
 
 fn arithmetic(tokens: &[Token<'_>], require_meaningful: bool) -> Option<f64> {
+    arithmetic_with_vars(tokens, require_meaningful, None)
+}
+
+fn arithmetic_with_vars(
+    tokens: &[Token<'_>],
+    require_meaningful: bool,
+    vars: Option<&HashMap<String, f64>>,
+) -> Option<f64> {
     if tokens.is_empty() {
         return None;
     }
     let mut parser = Parser {
         tokens,
+        vars,
         pos: 0,
         meaningful: false,
     };
@@ -291,6 +385,7 @@ fn arithmetic(tokens: &[Token<'_>], require_meaningful: bool) -> Option<f64> {
 
 struct Parser<'a, 't> {
     tokens: &'t [Token<'a>],
+    vars: Option<&'t HashMap<String, f64>>,
     pos: usize,
     meaningful: bool,
 }
@@ -421,6 +516,16 @@ impl<'a, 't> Parser<'a, 't> {
                 if name.eq_ignore_ascii_case("e") {
                     self.pos += 1;
                     return Some(Val::Plain(E));
+                }
+                if let Some(vars) = self.vars
+                    && let Some(&value) = vars.get(name)
+                {
+                    if !value.is_finite() {
+                        return None;
+                    }
+                    self.pos += 1;
+                    self.meaningful = true;
+                    return Some(Val::Plain(value));
                 }
                 let function = Function::parse(name)?;
                 self.pos += 1;
@@ -638,7 +743,11 @@ enum Conversion {
     Value(f64),
 }
 
-fn conversion(input: &str, tokens: &[Token<'_>]) -> Conversion {
+fn conversion_with_vars(
+    input: &str,
+    tokens: &[Token<'_>],
+    vars: Option<&HashMap<String, f64>>,
+) -> Conversion {
     for (idx, token) in tokens.iter().enumerate().rev() {
         let TokenKind::Ident(word) = token.kind else {
             continue;
@@ -660,7 +769,7 @@ fn conversion(input: &str, tokens: &[Token<'_>]) -> Conversion {
             let Some(source) = parse_unit(&input[unit.start..token.start]) else {
                 continue;
             };
-            let Some(value) = arithmetic(&tokens[..split], false) else {
+            let Some(value) = arithmetic_with_vars(&tokens[..split], false, vars) else {
                 continue;
             };
             let Some(result) = convert(value, source, target) else {
@@ -1172,5 +1281,39 @@ mod tests {
         assert!(evaluate(&unary).is_none());
         let flat = format!("{}1", "1+".repeat(2_000));
         assert_eq!(copy(&flat), "2001");
+    }
+
+    #[test]
+    fn variables_and_assignment() {
+        let mut vars = HashMap::new();
+        let (name, value, answer) = assign("x = 10", &vars).expect("assignment");
+        assert_eq!(name, "x");
+        assert_eq!(value, 10.0);
+        assert_eq!(answer.expression, "x = 10");
+        assert_eq!(answer.display, "x = 10");
+        assert_eq!(answer.copy, "10");
+        vars.insert(name, value);
+
+        let result = evaluate_with_vars("x * 2 + 5", &vars).expect("variable expression");
+        assert_eq!(result.copy, "25");
+        assert_eq!(result.display, "25");
+        assert!(evaluate_with_vars("y + 1", &vars).is_none());
+
+        let (name, _, answer) = assign("total = 1000 + 234.5", &vars).expect("grouped assignment");
+        assert_eq!(name, "total");
+        assert_eq!(answer.display, "total = 1,234.5");
+        assert_eq!(answer.copy, "1234.5");
+
+        assert!(assign("y = x * 2 + 5", &vars).is_some());
+        assert!(assign("2 = 3", &vars).is_none());
+        assert!(assign("x == 2", &vars).is_none());
+        assert!(assign("km = 5", &vars).is_none());
+        assert!(assign("e = 5", &vars).is_none());
+        assert!(assign("x = ", &vars).is_none());
+
+        // Existing meanings stay first.
+        assert_eq!(copy("10 / 5"), "2");
+        assert_eq!(copy("15% of 80"), "12");
+        close("10 km to mi", 10000.0 / 1609.344);
     }
 }

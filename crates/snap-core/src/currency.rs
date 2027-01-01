@@ -11,6 +11,21 @@ pub const CODES: &[&str] = &[
     "THB", "TRY", "USD", "ZAR",
 ];
 
+/// CoinGecko coin ids for the crypto codes accepted in conversions.
+pub const CRYPTO_IDS: &[(&str, &str)] = &[
+    ("BTC", "bitcoin"),
+    ("ETH", "ethereum"),
+    ("SOL", "solana"),
+    ("XRP", "ripple"),
+    ("DOGE", "dogecoin"),
+    ("ADA", "cardano"),
+    ("DOT", "polkadot"),
+    ("LTC", "litecoin"),
+    ("LINK", "chainlink"),
+    ("USDT", "tether"),
+    ("USDC", "usd-coin"),
+];
+
 /// A parsed currency conversion request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Conversion {
@@ -20,6 +35,8 @@ pub struct Conversion {
     pub from: String,
     /// Upper-case code of the target currency.
     pub to: String,
+    /// Requested historical rate day, `YYYY-MM-DD`, when one was given.
+    pub date: Option<String>,
 }
 
 /// Exchange rates per one US dollar, with the day they were published.
@@ -54,12 +71,46 @@ impl Rates {
             rates,
         })
     }
+
+    /// Merges CoinGecko's `{ "bitcoin": { "usd": 49040 } }` prices into the
+    /// rates as units per US dollar. Returns whether any crypto rate was added;
+    /// malformed input leaves the rates unchanged.
+    pub fn merge_crypto(&mut self, bytes: &[u8], now: u64) -> bool {
+        #[derive(Deserialize)]
+        struct Coin {
+            usd: f64,
+        }
+        let Ok(prices) = serde_json::from_slice::<HashMap<String, Coin>>(bytes) else {
+            return false;
+        };
+        let mut inserted = false;
+        for (code, coin_id) in CRYPTO_IDS {
+            let Some(coin) = prices.get(*coin_id) else {
+                continue;
+            };
+            let usd = coin.usd;
+            if !usd.is_finite() || usd <= 0.0 {
+                continue;
+            }
+            let rate = 1.0 / usd;
+            if !rate.is_finite() || rate <= 0.0 || rate > 1e12 {
+                continue;
+            }
+            self.rates.insert((*code).to_owned(), rate);
+            inserted = true;
+        }
+        if inserted {
+            self.fetched_at = now;
+        }
+        inserted
+    }
 }
 
 /// Parses `<amount> CODE to|in|as CODE` or a currency symbol before the
 /// amount. The amount may be any arithmetic the calculator understands.
 pub fn parse(input: &str) -> Option<Conversion> {
     let text = input.trim();
+    let (text, date) = strip_date(text)?;
     let first = text.chars().next()?;
     let fixed_from = match first {
         '$' => Some("USD"),
@@ -90,7 +141,45 @@ pub fn parse(input: &str) -> Option<Conversion> {
         (amount_text, code(from_word)?)
     };
     let amount = calc::amount(amount_text)?;
-    Some(Conversion { amount, from, to })
+    Some(Conversion {
+        amount,
+        from,
+        to,
+        date,
+    })
+}
+
+fn strip_date(text: &str) -> Option<(&str, Option<String>)> {
+    let Some((before_last, last)) = split_last_word(text) else {
+        return Some((text, None));
+    };
+    let Some((before_on, word)) = split_last_word(before_last) else {
+        return Some((text, None));
+    };
+    if !word.eq_ignore_ascii_case("on") {
+        return Some((text, None));
+    }
+    let date = parse_date(last)?;
+    Some((before_on, Some(date)))
+}
+
+fn parse_date(word: &str) -> Option<String> {
+    let bytes = word.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+    {
+        return None;
+    }
+    let year = word[0..4].parse::<i32>().ok()?;
+    let month = word[5..7].parse::<u8>().ok()?;
+    let day = word[8..10].parse::<u8>().ok()?;
+    crate::dates::Date::new(year, month, day)?;
+    Some(word.to_owned())
 }
 
 /// Formats a conversion using rates per US dollar, without rounding the
@@ -103,8 +192,9 @@ pub fn answer(conversion: &Conversion, rates: &Rates) -> Option<calc::Answer> {
         return None;
     }
     let value = if value == 0.0 { 0.0 } else { value };
-    let no_decimals = matches!(conversion.to.as_str(), "JPY" | "KRW" | "IDR");
-    let raw = if no_decimals {
+    let raw = if is_crypto(&conversion.to) {
+        format_crypto(value)
+    } else if matches!(conversion.to.as_str(), "JPY" | "KRW" | "IDR") {
         format!("{value:.0}")
     } else {
         format!("{value:.2}")
@@ -134,7 +224,24 @@ fn split_last_word(text: &str) -> Option<(&str, &str)> {
 
 fn code(word: &str) -> Option<String> {
     let upper = word.to_ascii_uppercase();
-    CODES.contains(&upper.as_str()).then_some(upper)
+    let known =
+        CODES.contains(&upper.as_str()) || CRYPTO_IDS.iter().any(|(coin, _)| *coin == upper);
+    known.then_some(upper)
+}
+
+fn is_crypto(code: &str) -> bool {
+    CRYPTO_IDS.iter().any(|(coin, _)| *coin == code)
+}
+
+fn format_crypto(value: f64) -> String {
+    let raw = format!("{value:.8}");
+    let trimmed = raw.trim_end_matches('0');
+    let trimmed = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if trimmed.contains('.') {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}.00")
+    }
 }
 
 fn group_number(raw: &str) -> String {
@@ -245,5 +352,60 @@ mod tests {
         assert!(Rates::parse(br#"{"date":"2026-12-30","rates":{"EUR":0}}"#, 1).is_none());
         assert!(Rates::parse(br#"{"date":"2026-12-30","rates":{"EUR":-1.5}}"#, 1).is_none());
         assert!(Rates::parse(br#"not json"#, 1).is_none());
+    }
+
+    #[test]
+    fn crypto_conversions_format_from_merged_prices() {
+        let mut rates = sample();
+        assert!(rates.merge_crypto(
+            br#"{"bitcoin":{"usd":49040},"ethereum":{"usd":2450},"dogecoin":{"usd":0}}"#,
+            20
+        ));
+        assert_eq!(rates.fetched_at, 20);
+        let btc = parse("50 usd to btc").unwrap();
+        let result = answer(&btc, &rates).unwrap();
+        assert_eq!(result.display, "0.00101958 BTC");
+        assert_eq!(result.copy, "0.00101958");
+        assert_eq!(result.expression, "50 USD · rate of 30 Dec 2026");
+
+        let usd = parse("1 btc to usd").unwrap();
+        let result = answer(&usd, &rates).unwrap();
+        assert_eq!(result.display, "49,040.00 USD");
+        assert_eq!(result.copy, "49040.00");
+
+        let one = parse("49040 usd to btc").unwrap();
+        let result = answer(&one, &rates).unwrap();
+        assert_eq!(result.display, "1.00 BTC");
+        assert_eq!(result.copy, "1.00");
+    }
+
+    #[test]
+    fn crypto_merge_refuses_wrong_shape_and_leaves_rates() {
+        let mut rates = sample();
+        let before = rates.clone();
+        assert!(!rates.merge_crypto(br#"not json"#, 99));
+        assert!(!rates.merge_crypto(br#"{"bitcoin":49040}"#, 99));
+        assert!(!rates.merge_crypto(br#"{"unknown":{"usd":5}}"#, 99));
+        assert!(!rates.merge_crypto(br#"{"bitcoin":{"usd":-1}}"#, 99));
+        assert!(!rates.merge_crypto(br#"{"bitcoin":{"usd":1e-30}}"#, 99));
+        assert_eq!(rates, before);
+    }
+
+    #[test]
+    fn historical_date_is_parsed_and_the_answer_labels_the_rates_date() {
+        let conversion = parse("50 usd to btc on 2024-01-02").unwrap();
+        assert_eq!(conversion.from, "USD");
+        assert_eq!(conversion.to, "BTC");
+        assert_eq!(conversion.amount, 50.0);
+        assert_eq!(conversion.date.as_deref(), Some("2024-01-02"));
+        let mut rates = sample();
+        assert!(rates.merge_crypto(br#"{"bitcoin":{"usd":49040}}"#, 20));
+        let result = answer(&conversion, &rates).unwrap();
+        assert_eq!(result.expression, "50 USD · rate of 30 Dec 2026");
+
+        assert!(parse("$50 in inr on 2024-01-02").unwrap().date.is_some());
+        assert!(parse("50 usd to inr on 2024-02-30").is_none());
+        assert!(parse("50 usd to inr on 2024-1-2").is_none());
+        assert!(parse("50 usd to inr on fixture").is_none());
     }
 }

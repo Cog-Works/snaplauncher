@@ -1,18 +1,63 @@
 //! The look: warm accents over glass, in a dark and a light theme that follow Windows.
-use std::rc::Rc;
+use std::{
+    rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 
-use snap_core::config::{Accent, Appearance, Background, ThemeChoice};
+use snap_core::config::{Accent, Appearance, Background, ThemeChoice, ThemeSchedule};
+use snap_win::shell;
 use zgx::{
     reactive::{Effect, Runtime, Signal},
     scene::Color,
     text_layout::FontFamily,
     theme::{ColorToken, NumberToken, Theme, ThemeKind, Themes, alpha, mix, tok, token},
 };
+use zgx_desktop::TaskSpawner;
 
 const DARK: &str = "snap-dark";
 const LIGHT: &str = "snap-light";
 const WHITE: Color = Color(255, 255, 255, 255);
 const BLACK: Color = Color(0, 0, 0, 255);
+
+/// Interface text size multiplier, stored as `f32` bits so any thread can read it.
+static TEXT_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+/// Optional interface font family; `None` keeps the bundled Geist.
+static FONT_FAMILY: Mutex<Option<Arc<str>>> = Mutex::new(None);
+
+/// Sets the interface text size multiplier, clamped to a readable range.
+pub fn set_text_scale(scale: f32) {
+    if scale.is_finite() {
+        TEXT_SCALE.store(scale.clamp(0.8, 1.5).to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// A font size scaled by the user's text size preference.
+pub fn text_size(base: f32) -> f32 {
+    base * f32::from_bits(TEXT_SCALE.load(Ordering::Relaxed))
+}
+
+/// Chooses the interface font family; `None` keeps the bundled Geist.
+pub fn set_font_family(family: Option<String>) {
+    let family = family.filter(|name| !name.trim().is_empty());
+    let mut stored = FONT_FAMILY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *stored = family.map(|name| Arc::from(name.as_str()));
+}
+
+fn font_family() -> FontFamily {
+    let stored = FONT_FAMILY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match stored.as_ref() {
+        Some(name) => FontFamily::Named(Arc::clone(name)),
+        None => FontFamily::from("Geist"),
+    }
+}
 
 /// What the panel and the action bar lay over the blurred desktop.
 pub fn glass() -> ColorToken {
@@ -101,7 +146,19 @@ pub fn install(
     themes: &Rc<Themes>,
     blurred: Signal<bool>,
     appearance: Signal<Appearance>,
+    tasks: TaskSpawner,
 ) -> Effect {
+    // A quarter minute keeps a scheduled switch within a few seconds of its
+    // time without waking the UI thread more often than necessary.
+    let tick = runtime.signal(0_u32);
+    let ticker = tick.clone();
+    tasks.spawn(async move {
+        loop {
+            zgx::timer::sleep(Duration::from_secs(15)).await;
+            let next = ticker.with_untracked(|value| value.wrapping_add(1));
+            ticker.set(next);
+        }
+    });
     for (token, default) in [
         (glass(), tok::BACKGROUND),
         (glow(), tok::BACKGROUND),
@@ -126,6 +183,7 @@ pub fn install(
     runtime.effect(move || {
         let preferences = themes.system_preferences();
         let appearance = appearance.get();
+        let _ = tick.get();
         let solid = preferences.reduced_transparency
             || !blurred.get()
             || appearance.background == Background::Solid;
@@ -133,21 +191,61 @@ pub fn install(
         // sets, and follows its changes.
         let Color(r, g, b, _) = themes.color(tok::SELECTION);
         let windows = Color(r, g, b, 255);
-        if registered != Some((appearance, solid, windows)) {
-            registered = Some((appearance, solid, windows));
-            for theme in palettes(appearance, solid, windows) {
+        let key = (appearance.clone(), solid, windows);
+        if registered.as_ref() != Some(&key) {
+            registered = Some(key);
+            for theme in palettes(&appearance, solid, windows) {
                 themes.register(theme);
             }
         }
+        let time = shell::local_time();
+        let minute = u16::from(time.hour) * 60 + u16::from(time.minute);
+        let choice = appearance
+            .schedule
+            .as_ref()
+            .and_then(|schedule| scheduled_theme(schedule, minute))
+            .unwrap_or(appearance.theme);
         themes.follow_system(Some(if preferences.increased_contrast {
             (zgx::theme::DARK, zgx::theme::LIGHT)
         } else {
-            match appearance.theme {
+            match choice {
                 ThemeChoice::System => (DARK, LIGHT),
                 ThemeChoice::Dark => (DARK, DARK),
                 ThemeChoice::Light => (LIGHT, LIGHT),
             }
         }));
+    })
+}
+
+/// Parses `HH:MM` into minutes after midnight, refusing impossible times.
+fn parse_hhmm(text: &str) -> Option<u16> {
+    let (hour, minute) = text.trim().split_once(':')?;
+    if hour.is_empty() || hour.len() > 2 || minute.len() != 2 {
+        return None;
+    }
+    let hour: u16 = hour.parse().ok()?;
+    let minute: u16 = minute.parse().ok()?;
+    (hour < 24 && minute < 60).then_some(hour * 60 + minute)
+}
+
+/// Which fixed palette a schedule picks at `minute_of_day`, or `None` when the
+/// schedule is invalid and the chosen theme should apply. The light window
+/// wraps past midnight when `light_at` is later than `dark_at`.
+pub fn scheduled_theme(schedule: &ThemeSchedule, minute_of_day: u16) -> Option<ThemeChoice> {
+    let light_at = parse_hhmm(&schedule.light_at)?;
+    let dark_at = parse_hhmm(&schedule.dark_at)?;
+    if light_at == dark_at || minute_of_day >= 24 * 60 {
+        return None;
+    }
+    let is_light = if light_at <= dark_at {
+        minute_of_day >= light_at && minute_of_day < dark_at
+    } else {
+        minute_of_day >= light_at || minute_of_day < dark_at
+    };
+    Some(if is_light {
+        ThemeChoice::Light
+    } else {
+        ThemeChoice::Dark
     })
 }
 
@@ -221,10 +319,31 @@ fn contrast(a: Color, b: Color) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-fn palettes(appearance: Appearance, solid: bool, windows: Color) -> [Theme; 2] {
+fn background_colors(accent: Accent, windows: Color) -> (Color, Color) {
+    let base = match accent {
+        Accent::Windows => windows,
+        Accent::Custom([r, g, b]) => Color(r, g, b, 255),
+        Accent::Orange => hex(0xff8054),
+        Accent::Blue => hex(0x8ab7ff),
+        Accent::Teal => hex(0x65d5c8),
+        Accent::Violet => hex(0xc6afff),
+        Accent::Slate => hex(0xc2cbe0),
+    };
+    (mix(base, BLACK, 0.78), mix(base, WHITE, 0.84))
+}
+
+fn palettes(appearance: &Appearance, solid: bool, windows: Color) -> [Theme; 2] {
     let (dark_accent, light_accent) = accent_colors(appearance.accent, windows);
     let (dark_dots, light_dots) =
         dot_colors(appearance.dots_color.unwrap_or(appearance.accent), windows);
+    let background = appearance
+        .background_color
+        .map(|accent| background_colors(accent, windows));
+    let dark_background = background.map_or(hex(0x1b1c23), |(dark, _)| dark);
+    let light_background = background.map_or(hex(0xffffff), |(_, light)| light);
+    let dark_glass = background.map_or(Color(18, 19, 23, 255), |(dark, _)| dark);
+    let light_glass = background.map_or(Color(250, 251, 253, 255), |(_, light)| light);
+    let family = font_family();
     let through = f32::from(appearance.transparency.min(Appearance::MAX_TRANSPARENCY)) / 100.;
     let tint = if solid {
         255
@@ -242,8 +361,8 @@ fn palettes(appearance: Appearance, solid: bool, windows: Color) -> [Theme; 2] {
         .with(tok::BORDER_SUBTLE, Color(255, 255, 255, 28))
         .with(tok::BORDER, hex(0x303139))
         .with(tok::BORDER_STRONG, hex(0x5b5e6b))
-        .with(tok::SURFACE_RAISED, hex(0x1f2027))
-        .with(tok::SURFACE_BASE, hex(0x1b1c23))
+        .with(tok::SURFACE_RAISED, dark_background)
+        .with(tok::SURFACE_BASE, dark_background)
         .with(tok::ACCENT, dark_accent)
         .with(tok::ACCENT_HOVER, mix(dark_accent, WHITE, 0.08))
         .with(tok::ACCENT_TEXT, hex(0x101115))
@@ -251,7 +370,10 @@ fn palettes(appearance: Appearance, solid: bool, windows: Color) -> [Theme; 2] {
         .with(tok::SELECTION_ITEM, alpha(dark_accent, 0.19))
         .with(tok::DANGER, hex(0xff8b86))
         .with(tok::SCROLLBAR_THUMB, Color(255, 255, 255, 64))
-        .with(glass(), Color(18, 19, 23, tint))
+        .with(
+            glass(),
+            Color(dark_glass.0, dark_glass.1, dark_glass.2, tint),
+        )
         .with(glow(), shown(appearance.glow, dark_dots))
         .with(dots(), shown(appearance.has_dots(), dark_dots))
         .with(wash(), Color(255, 255, 255, 20))
@@ -272,8 +394,8 @@ fn palettes(appearance: Appearance, solid: bool, windows: Color) -> [Theme; 2] {
         .with(tok::BORDER_SUBTLE, Color(10, 18, 32, 31))
         .with(tok::BORDER, hex(0xbcc8d8))
         .with(tok::BORDER_STRONG, hex(0x8796ab))
-        .with(tok::SURFACE_RAISED, hex(0xffffff))
-        .with(tok::SURFACE_BASE, hex(0xffffff))
+        .with(tok::SURFACE_RAISED, light_background)
+        .with(tok::SURFACE_BASE, light_background)
         .with(tok::ACCENT, light_accent)
         .with(tok::ACCENT_HOVER, mix(light_accent, BLACK, 0.08))
         .with(tok::ACCENT_TEXT, hex(0xffffff))
@@ -289,7 +411,10 @@ fn palettes(appearance: Appearance, solid: bool, windows: Color) -> [Theme; 2] {
         )
         .with(tok::DANGER, hex(0xc42121))
         .with(tok::SCROLLBAR_THUMB, Color(10, 18, 32, 72))
-        .with(glass(), Color(250, 251, 253, tint))
+        .with(
+            glass(),
+            Color(light_glass.0, light_glass.1, light_glass.2, tint),
+        )
         .with(glow(), shown(appearance.glow, light_dots))
         .with(dots(), shown(appearance.has_dots(), light_dots))
         .with(wash(), Color(10, 18, 32, 15))
@@ -307,8 +432,8 @@ fn palettes(appearance: Appearance, solid: bool, windows: Color) -> [Theme; 2] {
             .with(grain(), f32::from(frost) / 100.)
             // About half the launcher's size, over a wallpaper to match.
             .with(blur(), frost_sigma(frost) * 0.3)
-            .with(tok::FONT_SANS, FontFamily::from("Geist"))
-            .with(tok::FONT_MONO, FontFamily::from("Geist"))
+            .with(tok::FONT_SANS, family.clone())
+            .with(tok::FONT_MONO, family.clone())
     })
 }
 
@@ -331,6 +456,33 @@ mod tests {
     }
 
     #[test]
+    fn schedule_picks_light_and_dark_windows_including_overnight() {
+        let day = ThemeSchedule {
+            light_at: "07:00".to_owned(),
+            dark_at: "19:00".to_owned(),
+        };
+        assert_eq!(scheduled_theme(&day, 7 * 60), Some(ThemeChoice::Light));
+        assert_eq!(
+            scheduled_theme(&day, 18 * 60 + 59),
+            Some(ThemeChoice::Light)
+        );
+        assert_eq!(scheduled_theme(&day, 19 * 60), Some(ThemeChoice::Dark));
+        assert_eq!(scheduled_theme(&day, 6 * 60 + 59), Some(ThemeChoice::Dark));
+        let night = ThemeSchedule {
+            light_at: "19:00".to_owned(),
+            dark_at: "07:00".to_owned(),
+        };
+        assert_eq!(scheduled_theme(&night, 20 * 60), Some(ThemeChoice::Light));
+        assert_eq!(scheduled_theme(&night, 6 * 60), Some(ThemeChoice::Light));
+        assert_eq!(scheduled_theme(&night, 8 * 60), Some(ThemeChoice::Dark));
+        let broken = ThemeSchedule {
+            light_at: "25:00".to_owned(),
+            dark_at: "07:00".to_owned(),
+        };
+        assert_eq!(scheduled_theme(&broken, 0), None);
+    }
+
+    #[test]
     fn dots_keep_the_chosen_color_or_match_the_accent() {
         let blue = Color(0, 120, 212, 255);
         assert_eq!(dot_colors(Accent::Windows, blue), (blue, blue));
@@ -338,5 +490,15 @@ mod tests {
             dot_colors(Accent::Orange, blue).0,
             accent_colors(Accent::Orange, blue).0
         );
+    }
+
+    #[test]
+    fn text_scale_multiplies_and_clamps() {
+        set_text_scale(2.0);
+        assert_eq!(text_size(10.), 15.);
+        set_text_scale(0.5);
+        assert_eq!(text_size(10.), 8.);
+        set_text_scale(1.0);
+        assert_eq!(text_size(10.), 10.);
     }
 }

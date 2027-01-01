@@ -6,16 +6,20 @@ A keyboard launcher for Windows. Press `Alt+Space`, type a few letters, press `E
 
 ## What it does
 
-- **Apps, commands and windows:** finds them as you type and ranks what you use most first. Windows Settings pages show up too, and a window's actions include **End Task** for an app that has frozen.
-- **Files:** searches Desktop, Documents, Downloads, Pictures, Music and Videos, or the folders you choose.
-- **Calculator:** math, percentages, units, dates and currencies, such as `15% of 80`, `10 km to mi`, `days until 25 dec`, `today + 45 days` or `50 usd to inr`.
-- **Clipboard history:** search, pin and paste the text and images you copied. It stays on your PC, and skips what password managers mark as private. Images take up to 200 MB, plus pinned ones.
-- **Emoji and symbols:** search by name and paste.
-- **Snippets:** paste saved text, with `{date}`, `{time}`, `{datetime}` and `{clipboard}` filled in.
+- **Apps, commands and windows:** finds them as you type and ranks what you use most first. Windows Settings pages show up too. Window actions include **Minimize**, **Always on Top**, **Full Screen**, **Move to Display** and **End Task** for an app that has frozen. A **Processes** view lists running processes and can end any of them.
+- **Files:** searches Desktop, Documents, Downloads, Pictures, Music and Videos, or the folders you choose, keeping up with changes live and skipping excluded folders. Results also appear in the main search. Actions include **Open With**, **Copy to Folder…**, **Move to Folder…**, **Compress to ZIP**, **Delete** (to the Recycle Bin) and **Run as Administrator**.
+- **Calculator:** math, percentages, units, dates, variables and currencies, such as `15% of 80`, `10 km to mi`, `x = 12 + 3`, `days until 25 dec`, `today + 45 days`, `50 usd to inr`, `1 usd to btc`, `50 usd to inr on 2024-01-02` or `255 to hex`. It also has bitwise and base conversions and a **Calculator History** view.
+- **Clipboard history:** search, pin, edit and paste the text, images and files you copied, up to 200 MB of images plus pinned ones. Undo removes with `Ctrl+Z` or **Restore Deleted Clips**. It skips what password managers mark as private and apps you list, and can clear what it copied after a set time.
+- **Emoji and symbols:** search by name and paste, with skin-tone choices under `Ctrl+K`.
+- **Snippets:** paste saved text, with `{date}`, `{time}`, `{datetime}` and `{clipboard}` filled in. `{prompt:Label}` asks for a value when pasting, `{prompt:Label?}` makes it optional, and `{|}` sets where the cursor lands.
+- **Pins:** choose **Pin to Top** in `Ctrl+K` on any app, command, file or snippet to keep it at the top of the empty launcher.
 - **Window placement:** halves, thirds, corners, maximize, center and next display.
 - **Web searches and quicklinks:** Google, DuckDuckGo and GitHub to start with, plus your own.
-- **Scripts:** `.ps1`, `.bat`, `.cmd`, `.py`, `.js` and `.exe` files in the scripts folder show up as commands. They can ask for input and show their output.
-- **Your own shortcuts:** select an app, command, script or quicklink, press `Ctrl+K` and choose **Set Shortcut…**.
+- **Scripts and plugins:** `.ps1`, `.bat`, `.cmd`, `.py`, `.js` and `.exe` scripts ask for input (up to ten arguments), stream output while running, can time out, and run silently in the background. Scripts and plugin commands can also be defined in `config.json` and plugin manifests.
+- **Your own shortcuts:** select an app, command, script or quicklink, press `Ctrl+K` and choose **Set Shortcut…**. If Windows refuses a shortcut because another app uses it, Settings shows a **Try Again** button.
+- **Processes:** a **Processes** view shows running apps and background processes with memory use. **End Process** stops them.
+- **System toggles:** **Brightness Up/Down**, **Wi-Fi**, **Bluetooth**, **Night Light** and **Display Off** are built-in commands. Night Light falls back to its Settings page when Windows has no stored Night Light state yet.
+- **Localization:** English, Spanish, German and French are built in, and custom language packs are supported (see **Languages** below).
 
 ![250 US dollars converted to euros, with the date of the rate](docs/calculator.png)
 
@@ -40,42 +44,89 @@ If another app already uses `Alt+Space`, open Settings from the tray icon and ch
 
 ## Settings
 
-Run **Open Settings**, or use the tray icon. You can change the shortcut, theme, accent (including Windows' own accent or any color), frosted glass, transparency, the corner dots and glow and their color, launch at login and clipboard history, and edit snippets, quicklinks and aliases. Changes apply right away.
+Run **Open Settings**, or use the tray icon. You can change the shortcut, theme, accent (including Windows' own accent or any color), frosted glass, transparency, background color, text size and font, a light/dark schedule, window size and which display the launcher opens on, launch at login, clipboard history (including files, images, clear-after time and skipped apps), and edit snippets, quicklinks, aliases, web searches, search folders, excluded folders and clipboard skipped apps. Changes apply right away, except window size, display, text size and custom font files, which take effect after restart. You can also export, import and reset settings, and sync through a folder.
 
 ![The settings window, with shortcuts and appearance](docs/settings.png)
 
-Web searches and search folders are only in `%APPDATA%\SnapLauncher\config.json`, with everything else. Run **Edit Config File** to open it, and **Reload** after changing it:
+Everything else is in `%APPDATA%\SnapLauncher\config.json`. Run **Edit Config File** to open it, and **Reload** after changing it:
 
 ```json
 {
-  "snippets": [{ "name": "Sign-off", "text": "Best regards,\nSam" }],
+  "snippets": [{ "name": "Sign-off", "text": "Best regards,\n{prompt:Name}{|}" }],
   "quicklinks": [{ "name": "Issues", "target": "https://github.com/search?type=issues&q={query}" }],
   "aliases": [{ "alias": "np", "title": "Notepad" }],
-  "file_roots": ["D:\\Projects"]
+  "web_searches": [{ "name": "Google", "target": "https://www.google.com/search?q={query}" }],
+  "file_roots": ["D:\\Projects"],
+  "file_excludes": ["D:\\Projects\\node_modules"],
+  "pinned": ["app:shell:AppsFolder\\Notepad"],
+  "clipboard": { "clear_after_seconds": 30, "excluded_apps": ["keepass.exe"] },
+  "window": { "width": 750.0, "height": 480.0, "display": "cursor" },
+  "appearance": { "font": "C:\\Windows\\Fonts\\segoeui.ttf", "font_scale": 1.0 },
+  "sync": { "folder": "D:\\OneDrive\\SnapLauncher", "clipboard": false }
 }
 ```
 
 ### Scripts with input and output
 
-Comments at the top of a script say what it's called, what it asks for (up to three arguments) and whether to show its output:
+Comments at the top of a script say what it's called, what it asks for (up to ten arguments), whether to show its output, its timeout and icon or keywords:
 
 ```powershell
 # @snap.title Look Up Host
 # @snap.argument1 {"placeholder": "Host name"}
 # @snap.argument2 {"placeholder": "Server", "optional": true}
 # @snap.mode fullOutput
+# @snap.timeout 30
+# @snap.keywords dns, lookup
 param([string]$Name, [string]$Server)
 Resolve-DnsName $Name
 ```
 
-Raycast's `@raycast.` names work too. Without `fullOutput`, `compact` or `inline`, a script runs without showing anything.
+Raycast's `@raycast.` names work too. Modes are `fullOutput`, `compact`, `inline`, `silent` and `background` (runs without showing a window). Without one, a script runs silently.
+
+Scripts can also be defined in `config.json` under `custom_scripts`: each has `name`, `path`, optional `arguments`, `keywords`, `icon` (an emoji or a file path), `output`, `background`, `working_dir`, `environment` and `timeout_seconds`.
+
+### Plugins
+
+A plugin is a folder in `%APPDATA%\SnapLauncher\plugins\<name>\` with a `plugin.json`:
+
+```json
+{
+  "name": "My Tools",
+  "description": "Commands from a folder",
+  "commands": [
+    { "name": "Look Up Host", "path": "lookup.ps1", "output": true,
+      "arguments": [{ "placeholder": "Host name" }], "keywords": ["dns"] }
+  ]
+}
+```
+
+Plugin commands are added to search with the plugin name as a keyword. Relative paths in commands resolve against the plugin folder.
+
+### Sync and backup
+
+Set a **Sync folder** in Settings (for example a OneDrive or Dropbox folder) to keep settings, usage and optionally clipboard history in sync across PCs. SnapLauncher pushes changes as they happen and picks up newer files while it runs. **Export Settings…** and **Import Settings…** save or restore settings, clipboard history and usage as one JSON backup. **Reset Settings…** restores defaults.
+
+### Languages
+
+English, Español, Deutsch and Français are built in. Choose one in **Settings**, under **General**, then restart SnapLauncher to apply it.
+
+For another language, save a JSON file at `%APPDATA%\SnapLauncher\languages\<code>.json` that maps English interface text to your own:
+
+```json
+{
+  "Settings": "Nastavení",
+  "Open": "Otevřít"
+}
+```
+
+Set `"language"` to that `<code>` in `%APPDATA%\SnapLauncher\config.json`, then restart. Text not listed in the file stays in English.
 
 ## What goes online
 
 Both of these can be turned off in Settings, under **Online**:
 
-- **Updates:** once a day it asks GitHub for the latest version, sending its own version number. It only tells you about a new one, and never downloads or installs it.
-- **Currency rates:** after you type a conversion, it fetches the European Central Bank's daily rates from [frankfurter.dev](https://frankfurter.dev), at most every 12 hours. What you typed isn't sent.
+- **Updates:** once a day it asks GitHub for the latest version, sending its own version number. It announces a new version and offers **Download and Install** as an action on the update row; the download is checked against the release's SHA-256 checksum before the setup runs.
+- **Currency rates:** after you type a conversion, it fetches the European Central Bank's daily rates from [frankfurter.dev](https://frankfurter.dev) (and cryptocurrency prices from CoinGecko for coin conversions), at most every 12 hours. What you typed isn't sent.
 
 ## Speed
 

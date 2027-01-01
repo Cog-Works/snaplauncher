@@ -8,8 +8,8 @@ use zgx::{
     canvas::Canvas,
     compose::{
         NodeHandle, ScrollbarStyle, VariableHeights, View, button, canvas, column, component, div,
-        image_signal, row, scroll, svg, switch, switch_or_none, text, text_input, text_signal,
-        variable_virtual_list,
+        image_signal, row, scroll, svg, switch, switch_or_none, text, text_area, text_input,
+        text_signal, variable_virtual_list,
     },
     image::ImageData,
     input::{EventPhase, InputEvent, PointerButton},
@@ -23,9 +23,10 @@ use zgx::{
 
 use crate::{
     app::{
-        ANSWER_HEIGHT, App, BAR_HEIGHT, GAP, HEADER_HEIGHT, ITEM_HEIGHT, PANEL_HEIGHT, RADIUS, Row,
-        ScriptPhase, ScriptRun, WIDTH, now_secs, view_name,
+        ANSWER_HEIGHT, App, BAR_HEIGHT, GAP, HEADER_HEIGHT, ITEM_HEIGHT, RADIUS, Row, ScriptPhase,
+        ScriptRun, now_secs, view_name,
     },
+    i18n::{t, t_args},
     icons::{self, Mark},
     theme::{self, Tone},
 };
@@ -41,7 +42,7 @@ pub fn root(app: Rc<App>) -> View {
         .h_full()
         .gap(GAP)
         .text_color(tok::TEXT_PRIMARY)
-        .text_size(14.)
+        .text_size(theme::text_size(14.))
         .on_event(move |cx| {
             if cx.phase != EventPhase::Capture {
                 return;
@@ -88,7 +89,7 @@ pub fn corners(width: f32) -> View {
             .absolute()
             .left(0.)
             .bottom(0.)
-            .size(width, icons::CORNERS_HEIGHT * width / (WIDTH - 2.))
+            .size(width, icons::CORNERS_HEIGHT * width / width.max(1.))
             .text_color(color)
     };
     div()
@@ -97,8 +98,8 @@ pub fn corners(width: f32) -> View {
         .top(0.)
         .right(0.)
         .bottom(0.)
-        .child(layer(icons::glow_svg(WIDTH - 2.), theme::glow()))
-        .child(layer(icons::dots_svg(WIDTH - 2.), theme::dots()))
+        .child(layer(icons::glow_svg(width), theme::glow()))
+        .child(layer(icons::dots_svg(width), theme::dots()))
         .pointer_events(false)
         .accessible_hidden()
 }
@@ -117,9 +118,10 @@ fn glass(view: View) -> View {
 
 fn panel(app: Rc<App>) -> View {
     let open_app = app.clone();
+    let panel_height = (app.window_height - GAP - BAR_HEIGHT).max(0.);
     glass(column())
-        .h(PANEL_HEIGHT)
-        .child(corners(WIDTH - 2.))
+        .h(panel_height)
+        .child(corners(app.window_width - 2.))
         .child(header(app.clone()))
         .child(rule())
         .child(
@@ -151,7 +153,7 @@ pub fn mark(mark: Mark, size: f32) -> View {
 
 fn caption(title: View) -> View {
     title
-        .text_size(11.)
+        .text_size(theme::text_size(11.))
         .font_weight(600)
         .letter_spacing(1.2)
         .text_color(tok::TEXT_SECONDARY)
@@ -169,7 +171,7 @@ fn caption_line(inset: f32) -> View {
 }
 
 fn caption_row(title: &str, inset: f32) -> View {
-    caption_line(inset).child(caption(text(title.to_uppercase())))
+    caption_line(inset).child(caption(text(t(title).to_uppercase())))
 }
 
 fn header(app: Rc<App>) -> View {
@@ -202,7 +204,7 @@ fn view_title(app: Rc<App>) -> View {
         })
         .child(
             button()
-                .accessible_label("Back")
+                .accessible_label(t("Back"))
                 .size(32., 32.)
                 .p(0.)
                 .items_center()
@@ -215,8 +217,8 @@ fn view_title(app: Rc<App>) -> View {
                 .child(mark(Mark::Back, 16.)),
         )
         .child(
-            text_signal(move || view_name(title_app.view.get()).to_owned())
-                .text_size(17.)
+            text_signal(move || t(view_name(title_app.view.get())))
+                .text_size(theme::text_size(17.))
                 .font_weight(600)
                 .letter_spacing(-0.3),
         )
@@ -231,7 +233,7 @@ fn field(label: &'static str, value: Signal<String>, size: f32) -> View {
             .grow()
             .min_w(0.)
             .px(0.)
-            .text_size(size)
+            .text_size(theme::text_size(size))
             .bg(CLEAR)
             .border(0.)
             .rounded(0.)
@@ -245,6 +247,7 @@ fn search_field(app: Rc<App>) -> View {
     let placeholder_app = app.clone();
     let key_app = app.clone();
     let mount_app = app.clone();
+    let hidden_app = app.clone();
     field("Search", app.query.clone(), 16.)
         .placeholder_when(move || {
             let view = placeholder_app.view.get();
@@ -259,27 +262,39 @@ fn search_field(app: Rc<App>) -> View {
                         .unwrap_or_default()
                 });
             }
-            match view {
+            t(match view {
                 ModelView::Root => "Search for apps and commands…",
                 ModelView::Clipboard => "Search clipboard history…",
                 ModelView::Files => "Search files…",
                 ModelView::Windows => "Search windows…",
                 ModelView::Snippets => "Search snippets…",
                 ModelView::Emoji => "Search emoji and symbols…",
+                ModelView::Prompt => return placeholder_app.prompt_placeholder(),
                 ModelView::Script => "",
-            }
-            .into()
+                ModelView::Processes => "Search processes…",
+                ModelView::CalcHistory => "Search calculator history…",
+            })
         })
         .on_event(move |cx| key_app.on_key(cx))
         .on_mount(move |handle: NodeHandle| {
             *mount_app.field.borrow_mut() = Some(handle.clone());
             handle.focus();
         })
+        .reactive_style(move || {
+            let multiline =
+                hidden_app.view.get() == ModelView::Prompt && hidden_app.prompt_multiline();
+            if multiline {
+                Styles::new().hidden()
+            } else {
+                Styles::new()
+            }
+        })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResultsKind {
     Script,
+    Prompt,
     Empty,
     List,
 }
@@ -293,8 +308,11 @@ fn results(app: Rc<App>) -> View {
         .child(
             switch(
                 move || {
-                    if select_app.view.get() == ModelView::Script {
+                    let view = select_app.view.get();
+                    if view == ModelView::Script {
                         ResultsKind::Script
+                    } else if view == ModelView::Prompt {
+                        ResultsKind::Prompt
                     } else if select_app.rows.with(Vec::is_empty) {
                         ResultsKind::Empty
                     } else {
@@ -303,6 +321,7 @@ fn results(app: Rc<App>) -> View {
                 },
                 move |kind, _| match kind {
                     ResultsKind::Script => script_results(app.clone()),
+                    ResultsKind::Prompt => prompt_results(app.clone()),
                     ResultsKind::Empty => no_results(app.clone()),
                     ResultsKind::List => result_list(app.clone()),
                 },
@@ -325,14 +344,13 @@ fn no_results(app: Rc<App>) -> View {
         .child(
             text_signal(move || {
                 if title_app.query.with(|query| query.trim().is_empty()) {
-                    "Nothing here yet"
+                    t("Nothing here yet")
                 } else {
-                    "No results"
+                    t("No results")
                 }
-                .to_owned()
             })
             .mt(8.)
-            .text_size(16.)
+            .text_size(theme::text_size(16.))
             .font_weight(600)
             .letter_spacing(-0.4),
         )
@@ -346,15 +364,23 @@ fn no_results(app: Rc<App>) -> View {
                     ModelView::Snippets => ("snippets", "Add snippets in Settings."),
                     ModelView::Emoji => ("symbols", "No emoji found."),
                     ModelView::Script => ("outputs", "Script output appears here."),
+                    ModelView::Prompt => ("inputs", "Enter a value."),
+                    ModelView::Processes => ("processes", "No processes found."),
+                    ModelView::CalcHistory => {
+                        ("calculations", "Your calculator history appears here.")
+                    }
                 };
                 app.query.with(|query| match query.trim() {
-                    "" => empty.to_owned(),
-                    query => format!("No {what} match “{query}”."),
+                    "" => t(empty),
+                    query => t_args(
+                        "No {what} match “{query}”.",
+                        &[("what", &t(what)), ("query", query)],
+                    ),
                 })
             })
             .max_w(420.)
             .truncate()
-            .text_size(13.)
+            .text_size(theme::text_size(13.))
             .text_color(tok::TEXT_SECONDARY),
         )
 }
@@ -370,7 +396,7 @@ fn script_stage(app: &App) -> ScriptStage {
     app.script
         .with(|run| match run.as_deref().map(|run| &run.phase) {
             Some(ScriptPhase::Asking) | None => ScriptStage::Asking,
-            Some(ScriptPhase::Running) => ScriptStage::Running,
+            Some(ScriptPhase::Running { .. }) => ScriptStage::Running,
             Some(ScriptPhase::Done { .. }) => ScriptStage::Done,
         })
 }
@@ -391,15 +417,17 @@ fn script_detail(app: &App) -> String {
             return String::new();
         };
         match &run.phase {
-            ScriptPhase::Asking => format!(
-                "Argument {} of {}",
-                run.values.len() + 1,
-                run.script.arguments.len()
+            ScriptPhase::Asking => t_args(
+                "Argument {n} of {m}",
+                &[
+                    ("n", &(run.values.len() + 1).to_string()),
+                    ("m", &run.script.arguments.len().to_string()),
+                ],
             ),
-            ScriptPhase::Running => "Running…".to_owned(),
+            ScriptPhase::Running { .. } => t("Running…"),
             ScriptPhase::Done { code, .. } => match code {
-                None | Some(0) => "Finished".to_owned(),
-                Some(code) => format!("Exit code {code}"),
+                None | Some(0) => t("Finished"),
+                Some(code) => t_args("Exit code {code}", &[("code", &code.to_string())]),
             },
         }
     })
@@ -419,9 +447,127 @@ fn script_button_label(app: &App) -> &'static str {
                 }
             }
             ScriptPhase::Done { .. } => "Copy Output",
-            ScriptPhase::Running => "",
+            ScriptPhase::Running { .. } => "",
         }
     })
+}
+
+fn script_live_text(app: &App) -> String {
+    app.script.with(|run| match run.as_deref() {
+        Some(ScriptRun {
+            phase: ScriptPhase::Running { text },
+            ..
+        }) => text.clone(),
+        _ => String::new(),
+    })
+}
+
+fn prompt_results(app: Rc<App>) -> View {
+    let title_app = app.clone();
+    let hint_app = app.clone();
+    let hint_style_app = app.clone();
+    let values_select_app = app.clone();
+    let values_build_app = app.clone();
+    let text_app = app.clone();
+    let area_app = app.clone();
+    column()
+        .w_full()
+        .h_full()
+        .px(16.)
+        .pt(12.)
+        .pb(8.)
+        .gap(10.)
+        .child(
+            text_signal(move || t(&title_app.prompt_title()))
+                .shrink_0()
+                .text_size(theme::text_size(16.))
+                .font_weight(600),
+        )
+        .child(
+            text_signal(move || t(&hint_app.prompt_hint()))
+                .shrink_0()
+                .text_wrap(true)
+                .text_size(theme::text_size(13.))
+                .text_color(tok::TEXT_SECONDARY)
+                .reactive_style(move || {
+                    if hint_style_app.prompt_hint().is_empty() {
+                        Styles::new().hidden()
+                    } else {
+                        Styles::new()
+                    }
+                }),
+        )
+        .child(
+            switch_or_none(
+                move || values_select_app.prompt_answers().len(),
+                move |count, _| {
+                    if count == 0 {
+                        return None;
+                    }
+                    let values = values_build_app.prompt_answers();
+                    let mut list = column().w_full().shrink_0().gap(4.);
+                    for (label, value) in values.into_iter().take(count) {
+                        list = list.child(
+                            row()
+                                .w_full()
+                                .gap(8.)
+                                .items_center()
+                                .child(
+                                    text(label)
+                                        .shrink_0()
+                                        .text_size(theme::text_size(12.))
+                                        .font_weight(500)
+                                        .text_color(tok::TEXT_SECONDARY),
+                                )
+                                .child(
+                                    text(value)
+                                        .grow()
+                                        .flex_basis(0.)
+                                        .min_w(0.)
+                                        .truncate()
+                                        .text_size(theme::text_size(14.)),
+                                ),
+                        );
+                    }
+                    Some(list)
+                },
+            )
+            .w_full()
+            .shrink_0(),
+        )
+        .child(
+            switch(
+                move || text_app.prompt_multiline(),
+                move |multiline, _| {
+                    if multiline {
+                        let mount = app.clone();
+                        div().w_full().h_full().child(
+                            text_area("Prompt text".to_owned(), area_app.prompt_text.clone())
+                                .placeholder(area_app.prompt_placeholder())
+                                .w_full()
+                                .h_full()
+                                .px(10.)
+                                .py(8.)
+                                .rounded(10.)
+                                .text_size(theme::text_size(14.))
+                                .line_height(21.)
+                                .bg(CLEAR)
+                                .border(1.)
+                                .border_color(tok::BORDER_STRONG)
+                                .on_mount(move |handle: NodeHandle| {
+                                    *mount.prompt_field.borrow_mut() = Some(handle.clone());
+                                    handle.focus();
+                                }),
+                        )
+                    } else {
+                        div().w_full().h_full()
+                    }
+                },
+            )
+            .w_full()
+            .grow()
+            .min_h(0.),
+        )
 }
 
 fn script_results(app: Rc<App>) -> View {
@@ -469,7 +615,7 @@ fn script_results(app: Rc<App>) -> View {
                                 .child(
                                     text(placeholder)
                                         .shrink_0()
-                                        .text_size(12.)
+                                        .text_size(theme::text_size(12.))
                                         .font_weight(500)
                                         .text_color(tok::TEXT_SECONDARY),
                                 )
@@ -479,7 +625,7 @@ fn script_results(app: Rc<App>) -> View {
                                         .flex_basis(0.)
                                         .min_w(0.)
                                         .truncate()
-                                        .text_size(14.),
+                                        .text_size(theme::text_size(14.)),
                                 ),
                         );
                     }
@@ -494,11 +640,41 @@ fn script_results(app: Rc<App>) -> View {
                 move || script_stage(&stage_select_app),
                 move |stage, _| match stage {
                     ScriptStage::Asking => div().w_full().h_full(),
-                    ScriptStage::Running => column().w_full().h_full().child(
-                        text("Running…")
-                            .text_size(14.)
-                            .text_color(tok::TEXT_SECONDARY),
-                    ),
+                    ScriptStage::Running => {
+                        let live_app = stage_build_app.clone();
+                        column()
+                            .w_full()
+                            .h_full()
+                            .gap(6.)
+                            .child(
+                                text(t("Running…"))
+                                    .shrink_0()
+                                    .text_size(theme::text_size(13.))
+                                    .text_color(tok::TEXT_SECONDARY),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .grow()
+                                    .min_h(0.)
+                                    .child(
+                                        scroll(stage_build_app.preview_offset.clone())
+                                            .w_full()
+                                            .h_full()
+                                            .scrollbar_style(rail())
+                                            .child(
+                                                text_signal(move || script_live_text(&live_app))
+                                                    .w_full()
+                                                    .text_wrap(true)
+                                                    .selectable(true)
+                                                    .line_height(21.)
+                                                    .text_size(theme::text_size(14.)),
+                                            ),
+                                    )
+                                    .child(veil()),
+                            )
+                    }
                     ScriptStage::Done => {
                         let output_app = stage_build_app.clone();
                         div()
@@ -516,7 +692,7 @@ fn script_results(app: Rc<App>) -> View {
                                             .text_wrap(true)
                                             .selectable(true)
                                             .line_height(21.)
-                                            .text_size(14.),
+                                            .text_size(theme::text_size(14.)),
                                     ),
                             )
                             .child(veil())
@@ -602,7 +778,7 @@ pub fn rail() -> ScrollbarStyle {
 fn section_row(app: Rc<App>, index: usize) -> View {
     caption_line(16.).child(caption(text_signal(move || {
         app.rows.with(|rows| match rows.get(index) {
-            Some(Row::Header(title)) => title.to_uppercase(),
+            Some(Row::Header(title)) => t(title).to_uppercase(),
             _ => String::new(),
         })
     })))
@@ -691,7 +867,7 @@ fn item_row(app: Rc<App>, index: usize) -> View {
         .child(icon_view)
         .child(
             text_signal(move || {
-                item_at(&title_app, index, |item| item.title.clone()).unwrap_or_default()
+                item_at(&title_app, index, |item| t(&item.title)).unwrap_or_default()
             })
             .grow()
             .flex_basis(0.)
@@ -701,12 +877,12 @@ fn item_row(app: Rc<App>, index: usize) -> View {
         .child(
             text_signal(move || {
                 let view = label_app.view.get();
-                item_at(&label_app, index, |item| row_label(view, item)).unwrap_or_default()
+                item_at(&label_app, index, |item| t(&row_label(view, item))).unwrap_or_default()
             })
             .max_w(300.)
             .shrink_0()
             .truncate()
-            .text_size(12.)
+            .text_size(theme::text_size(12.))
             .font_weight(400)
             .text_color(tok::TEXT_SECONDARY),
         )
@@ -737,12 +913,16 @@ fn row_label(view: ModelView, item: &Item) -> String {
             name.unwrap_or_default().to_owned()
         }
         ModelView::Emoji => item.subtitle.clone(),
-        ModelView::Clipboard | ModelView::Snippets | ModelView::Script => String::new(),
+        ModelView::Processes => item.subtitle.clone(),
+        ModelView::CalcHistory => item.subtitle.clone(),
+        ModelView::Clipboard | ModelView::Snippets | ModelView::Script | ModelView::Prompt => {
+            String::new()
+        }
     }
 }
 
 fn answer_row(app: Rc<App>, index: usize) -> View {
-    let half = |value: fn(&Item) -> String, label: &'static str| {
+    let half = |value: fn(&Item) -> String, label: String| {
         let app = app.clone();
         let sized = app.clone();
         column()
@@ -761,20 +941,20 @@ fn answer_row(app: Rc<App>, index: usize) -> View {
                     .reactive_style(move || {
                         let long = item_at(&sized, index, value)
                             .is_some_and(|text| text.chars().count() > 22);
-                        Styles::new().text_size(if long { 20. } else { 26. })
+                        Styles::new().text_size(theme::text_size(if long { 20. } else { 26. }))
                     })
                     .font_weight(600)
                     .letter_spacing(-0.6),
             )
             .child(
                 text(label)
-                    .text_size(12.)
+                    .text_size(theme::text_size(12.))
                     .font_weight(400)
                     .text_color(tok::TEXT_SECONDARY),
             )
     };
-    let expression = half(|item| item.subtitle.clone(), "Expression");
-    let result = half(|item| item.title.clone(), "Result");
+    let expression = half(|item| item.subtitle.clone(), t("Expression"));
+    let result = half(|item| item.title.clone(), t("Result"));
     option_row(app, index)
         .h(ANSWER_HEIGHT)
         .child(expression)
@@ -884,7 +1064,7 @@ fn result_icon(mut select: impl FnMut(&mut IconSlot) -> IconContent + 'static) -
                 .justify_center()
                 .child(
                     text(value.as_ref())
-                        .text_size(20.)
+                        .text_size(theme::text_size(20.))
                         .line_height(24.)
                         .font_family("Segoe UI Emoji"),
                 ),
@@ -908,6 +1088,9 @@ fn fallback_glyph(kind: &str) -> Glyph {
         "Window" => Glyph::Window,
         "Calculator" => Glyph::Calculator,
         "Emoji" => Glyph::Emoji,
+        "Process" => Glyph::Process,
+        "Windows Setting" => Glyph::Settings,
+        "Update" => Glyph::Globe,
         "Application" => Glyph::Window,
         _ => Glyph::Command,
     }
@@ -935,6 +1118,7 @@ fn preview(app: Rc<App>) -> View {
 
 fn preview_panel(app: Rc<App>, title: &str) -> View {
     let select_app = app.clone();
+    let width = (app.window_width * 0.5).min(PREVIEW_WIDTH);
     let body = switch(
         move || select_app.selected_image_file(),
         move |image_file, _| match image_file {
@@ -943,7 +1127,7 @@ fn preview_panel(app: Rc<App>, title: &str) -> View {
         },
     );
     column()
-        .w(PREVIEW_WIDTH)
+        .w(width)
         .h_full()
         .shrink_0()
         .border_edges(Insets {
@@ -972,7 +1156,7 @@ fn clip_text_preview(app: Rc<App>) -> View {
         .text_wrap(true)
         .selectable(true)
         .line_height(21.)
-        .text_size(14.);
+        .text_size(theme::text_size(14.));
     scroll(app.preview_offset.clone())
         .w_full()
         .h_full()
@@ -1015,8 +1199,8 @@ fn clip_image_preview(app: Rc<App>) -> View {
                 .items_center()
                 .justify_center()
                 .child(
-                    text("Image file is missing")
-                        .text_size(13.)
+                    text(t("Image file is missing"))
+                        .text_size(theme::text_size(13.))
                         .text_color(tok::TEXT_SECONDARY),
                 ),
         },
@@ -1034,14 +1218,13 @@ fn clip_details(app: Rc<App>) -> View {
                 .h(33.)
                 .items_center()
                 .justify_between()
-                .text_size(13.)
+                .text_size(theme::text_size(13.))
                 .child(
                     text_signal(move || {
                         label_app
                             .with_selected(|item| label_app.with_clip(item, label))
                             .flatten()
-                            .unwrap_or_default()
-                            .to_owned()
+                            .map_or_else(String::new, t)
                     })
                     .text_color(tok::TEXT_SECONDARY),
                 )
@@ -1080,7 +1263,7 @@ fn clip_details(app: Rc<App>) -> View {
         ))
         .child(detail(
             |_| "Pinned",
-            |clip| if clip.pinned { "Yes" } else { "No" }.to_owned(),
+            |clip| t(if clip.pinned { "Yes" } else { "No" }),
         ))
 }
 
@@ -1139,7 +1322,7 @@ fn actions_menu(app: Rc<App>) -> View {
                 .child(
                     row().w_full().h(40.).px(16.).items_center().child(
                         field("Search actions", panel_query, 13.)
-                            .placeholder("Search actions…")
+                            .placeholder(t("Search actions…"))
                             .on_event(move |cx| key_app.on_key(cx))
                             .on_mount(move |handle: NodeHandle| {
                                 *mount_app.panel_field.borrow_mut() = Some(handle.clone());
@@ -1158,6 +1341,10 @@ fn destroys(effect: &Effect) -> bool {
             | Effect::ClearClips
             | Effect::System(SystemCommand::EmptyRecycleBin)
             | Effect::EndTask(_)
+            | Effect::EndProcess(_)
+            | Effect::RecyclePath(_)
+            | Effect::MovePathsTo(_)
+            | Effect::RestoreClips
     )
 }
 
@@ -1169,8 +1356,8 @@ fn action_list(app: Rc<App>, actions: Rc<[Action]>, whole: bool) -> View {
             .px(16.)
             .items_center()
             .child(
-                text("No results")
-                    .text_size(13.)
+                text(t("No results"))
+                    .text_size(theme::text_size(13.))
                     .text_color(tok::TEXT_SECONDARY),
             );
     }
@@ -1204,7 +1391,7 @@ fn action_row(app: Rc<App>, index: usize, action: &Action) -> View {
         .gap(10.)
         .items_center()
         .rounded(8.)
-        .text_size(13.)
+        .text_size(theme::text_size(13.))
         .text_color(if destroys(&action.effect) {
             tok::DANGER
         } else {
@@ -1240,7 +1427,7 @@ fn action_row(app: Rc<App>, index: usize, action: &Action) -> View {
         })
         .child(mark(icons::effect_mark(&action.effect, action.title), 16.))
         .child(
-            text(action.title)
+            text(t(action.title))
                 .grow()
                 .flex_basis(0.)
                 .min_w(0.)
@@ -1263,7 +1450,7 @@ pub fn key_cap(content: View) -> View {
         .rounded(5.)
         .border(1.)
         .border_color(tok::BORDER_SUBTLE)
-        .text_size(11.)
+        .text_size(theme::text_size(11.))
         .font_weight(500)
         .text_color(tok::TEXT_SECONDARY)
         .child(content)
@@ -1276,10 +1463,14 @@ enum BarAction {
     ScriptNext,
     ScriptRun,
     ScriptCopy,
+    Prompt,
     None,
 }
 
 fn bar_action(app: &App) -> BarAction {
+    if app.view.with(|view| *view) == ModelView::Prompt {
+        return BarAction::Prompt;
+    }
     if app.view.with(|view| *view) == ModelView::Script {
         return app.script.with(|run| {
             let Some(run) = run.as_deref() else {
@@ -1294,7 +1485,7 @@ fn bar_action(app: &App) -> BarAction {
                     }
                 }
                 ScriptPhase::Done { .. } => BarAction::ScriptCopy,
-                ScriptPhase::Running => BarAction::None,
+                ScriptPhase::Running { .. } => BarAction::None,
             }
         });
     }
@@ -1324,6 +1515,7 @@ fn action_bar(app: Rc<App>) -> View {
                 BarAction::ScriptNext | BarAction::ScriptRun | BarAction::ScriptCopy => {
                     script_action_button(button_app.clone())
                 }
+                BarAction::Prompt => prompt_action_button(button_app.clone()),
                 BarAction::None => div(),
             },
         ))
@@ -1343,6 +1535,9 @@ fn bar_icon(app: Rc<App>) -> View {
                     ModelView::Snippets => Glyph::Snippet,
                     ModelView::Emoji => Glyph::Emoji,
                     ModelView::Script => Glyph::Terminal,
+                    ModelView::Prompt => Glyph::Command,
+                    ModelView::Processes => Glyph::Process,
+                    ModelView::CalcHistory => Glyph::History,
                 })
             })
     })
@@ -1373,19 +1568,21 @@ fn bar_text(app: Rc<App>) -> View {
                             .unwrap_or_default()
                     });
                 }
+                if title_app.view.get() == ModelView::Prompt {
+                    return t(&title_app.prompt_title());
+                }
                 title_app
-                    .with_selected(|item| item.title.clone())
+                    .with_selected(|item| t(&item.title))
                     .unwrap_or_else(|| {
-                        match title_app.view.get() {
+                        t(match title_app.view.get() {
                             ModelView::Root => "Search",
                             view => view_name(view),
-                        }
-                        .to_owned()
+                        })
                     })
             })
             .w_full()
             .truncate()
-            .text_size(13.)
+            .text_size(theme::text_size(13.))
             .line_height(18.)
             .font_weight(600)
             .reactive_style(move || {
@@ -1410,19 +1607,22 @@ fn bar_text(app: Rc<App>) -> View {
                 if app.view.get() == ModelView::Script {
                     return script_detail(&app);
                 }
+                if app.view.get() == ModelView::Prompt {
+                    return app.prompt_detail();
+                }
                 app.with_selected(|item| {
                     // Store app shell identifiers aren't readable paths.
                     if item.subtitle.is_empty() || item.subtitle.starts_with("shell:") {
-                        item.kind.to_owned()
+                        t(item.kind)
                     } else {
                         item.subtitle.clone()
                     }
                 })
-                .unwrap_or_else(|| "0 results".to_owned())
+                .unwrap_or_else(|| t("0 results"))
             })
             .w_full()
             .truncate()
-            .text_size(12.)
+            .text_size(theme::text_size(12.))
             .line_height(16.)
             .text_color(tok::TEXT_SECONDARY),
         )
@@ -1437,7 +1637,7 @@ fn bar_button(app: Rc<App>, run: fn(&App)) -> View {
         .shrink_0()
         .border(0.)
         .rounded(10.)
-        .text_size(13.)
+        .text_size(theme::text_size(13.))
         .font_weight(600)
         .on_click(move || run(&app))
 }
@@ -1451,9 +1651,24 @@ fn script_action_button(app: Rc<App>) -> View {
         .bg(tok::ACCENT)
         .hover(|style| style.bg(tok::ACCENT_HOVER))
         .text_color(tok::ACCENT_TEXT)
-        .child(text_signal(move || {
-            script_button_label(&label_app).to_owned()
-        }))
+        .child(text_signal(move || t(script_button_label(&label_app))))
+        .child(
+            key_cap(mark(Mark::Enter, 12.))
+                .text_color(tok::ACCENT_TEXT)
+                .border_color(tok::ACCENT_TEXT),
+        )
+}
+
+fn prompt_action_button(app: Rc<App>) -> View {
+    let label_app = app.clone();
+    bar_button(app, App::prompt_accept)
+        .pl(14.)
+        .pr(10.)
+        .gap(10.)
+        .bg(tok::ACCENT)
+        .hover(|style| style.bg(tok::ACCENT_HOVER))
+        .text_color(tok::ACCENT_TEXT)
+        .child(text_signal(move || t(label_app.prompt_button_label())))
         .child(
             key_cap(mark(Mark::Enter, 12.))
                 .text_color(tok::ACCENT_TEXT)
@@ -1475,7 +1690,7 @@ fn bar_actions(app: Rc<App>) -> View {
                 .bg(CLEAR)
                 .hover(|style| style.bg(theme::wash()))
                 .text_color(tok::TEXT_PRIMARY)
-                .child(text("Actions"))
+                .child(text(t("Actions")))
                 .child(key_cap(text("Ctrl")))
                 .child(key_cap(text("K"))),
         )
@@ -1496,7 +1711,7 @@ fn bar_actions(app: Rc<App>) -> View {
                     }
                 })
                 .child(text_signal(move || {
-                    title_app.enter_title().unwrap_or_default().to_owned()
+                    t(title_app.enter_title().unwrap_or_default())
                 }))
                 .child(
                     key_cap(mark(Mark::Enter, 12.))
@@ -1517,13 +1732,12 @@ fn escape_hint(app: Rc<App>) -> View {
         .text_color(tok::TEXT_SECONDARY)
         .child(text_signal(move || {
             if !label_app.query.with(String::is_empty) {
-                "Clear"
+                t("Clear")
             } else if label_app.view.get() == ModelView::Root {
-                "Close"
+                t("Close")
             } else {
-                "Back"
+                t("Back")
             }
-            .to_owned()
         }))
         .child(key_cap(text("Esc")))
 }

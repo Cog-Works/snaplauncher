@@ -8,6 +8,8 @@ use std::path::PathBuf;
 pub struct Config {
     /// "Alt+Space", "Ctrl+Shift+K", "Win+J"…
     pub hotkey: String,
+    /// Interface language code: `"en"`, `"es"`, `"de"` or `"fr"`.
+    pub language: String,
     /// Start the background host at sign-in.
     pub launch_at_login: bool,
     /// Text history capture and retention.
@@ -28,6 +30,18 @@ pub struct Config {
     pub appearance: Appearance,
     /// Online features; both on by default.
     pub online: OnlineConfig,
+    /// Clipboard entries pinned by the user.
+    pub pinned: Vec<String>,
+    /// Folders and files left out of file search.
+    pub file_excludes: Vec<PathBuf>,
+    /// Launcher window size and target display.
+    pub window: WindowConfig,
+    /// Scripts defined by the user in Settings.
+    pub custom_scripts: Vec<CustomScript>,
+    /// Optional folder shared between machines.
+    pub sync: SyncConfig,
+    /// Plugin folder names that are turned off.
+    pub disabled_plugins: Vec<String>,
 }
 
 /// Online features the launcher may contact the network for.
@@ -49,7 +63,7 @@ impl Default for OnlineConfig {
 }
 
 /// Visual preferences shared by the launcher and settings preview.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Appearance {
     /// Whether to follow Windows or use a fixed palette.
@@ -71,6 +85,17 @@ pub struct Appearance {
     /// The dots' and the glow's colour. `None` matches the accent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dots_color: Option<Accent>,
+    /// Optional interface font family; `None` uses the system font.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
+    /// Multiplier applied to the interface font size.
+    pub font_scale: f32,
+    /// Optional solid panel background colour.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_color: Option<Accent>,
+    /// Optional times when the palette switches between light and dark.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<ThemeSchedule>,
 }
 impl Appearance {
     /// Whether the corners have dots.
@@ -91,8 +116,100 @@ impl Default for Appearance {
             glow: true,
             dots: None,
             dots_color: None,
+            font: None,
+            font_scale: 1.0,
+            background_color: None,
+            schedule: None,
         }
     }
+}
+
+/// Which display the launcher opens on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DisplayChoice {
+    /// The display under the mouse cursor.
+    #[default]
+    Cursor,
+    /// The display holding the focused window.
+    Focused,
+    /// The primary display.
+    Primary,
+}
+
+/// Launcher window size and target display.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowConfig {
+    /// Window width in logical pixels.
+    pub width: f32,
+    /// Window height in logical pixels.
+    pub height: f32,
+    /// Display on which the launcher opens.
+    pub display: DisplayChoice,
+}
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self {
+            width: 750.0,
+            height: 480.0,
+            display: DisplayChoice::Cursor,
+        }
+    }
+}
+
+/// Times of day for the automatic light and dark palettes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeSchedule {
+    /// Time the light palette starts, as `HH:MM`.
+    pub light_at: String,
+    /// Time the dark palette starts, as `HH:MM`.
+    pub dark_at: String,
+}
+impl Default for ThemeSchedule {
+    fn default() -> Self {
+        Self {
+            light_at: "07:00".to_owned(),
+            dark_at: "19:00".to_owned(),
+        }
+    }
+}
+
+/// Optional folder synchronized between machines.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncConfig {
+    /// Folder used for synchronization; `None` disables it.
+    pub folder: Option<PathBuf>,
+    /// Also synchronize clipboard history.
+    pub clipboard: bool,
+}
+
+/// A script defined by the user in Settings.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomScript {
+    /// Searchable title.
+    pub name: String,
+    /// Script path.
+    pub path: String,
+    /// Arguments asked for before running.
+    pub arguments: Vec<crate::script::Argument>,
+    /// Extra search terms.
+    pub keywords: Vec<String>,
+    /// Optional icon name or path.
+    pub icon: Option<String>,
+    /// Whether to show the script's output.
+    pub output: bool,
+    /// Whether to run it in the background.
+    pub background: bool,
+    /// Optional working directory.
+    pub working_dir: Option<String>,
+    /// Extra environment variables.
+    pub environment: std::collections::BTreeMap<String, String>,
+    /// Optional time limit in seconds.
+    pub timeout_seconds: Option<u64>,
 }
 
 /// How to select the light or dark palette.
@@ -194,6 +311,12 @@ pub struct ClipboardConfig {
     pub max_items: usize,
     /// Capture copied pictures and screenshots.
     pub images: bool,
+    /// Capture copied files and folders.
+    pub files: bool,
+    /// Clear the history after this many seconds; 0 disables it.
+    pub clear_after_seconds: u64,
+    /// Executables whose clipboard content is never recorded.
+    pub excluded_apps: Vec<String>,
 }
 impl Default for ClipboardConfig {
     fn default() -> Self {
@@ -201,6 +324,9 @@ impl Default for ClipboardConfig {
             enabled: true,
             max_items: 200,
             images: true,
+            files: true,
+            clear_after_seconds: 0,
+            excluded_apps: Vec::new(),
         }
     }
 }
@@ -315,6 +441,7 @@ impl Default for Config {
         Self {
             hotkey: "Alt+Space".to_owned(),
             launch_at_login: false,
+            language: "en".to_owned(),
             clipboard: ClipboardConfig::default(),
             file_roots: Vec::new(),
             quicklinks: Vec::new(),
@@ -337,6 +464,12 @@ impl Default for Config {
             hotkeys: Vec::new(),
             appearance: Appearance::default(),
             online: OnlineConfig::default(),
+            pinned: Vec::new(),
+            file_excludes: Vec::new(),
+            window: WindowConfig::default(),
+            custom_scripts: Vec::new(),
+            sync: SyncConfig::default(),
+            disabled_plugins: Vec::new(),
         }
     }
 }
@@ -372,6 +505,149 @@ pub fn expand_snippet(text: &str, clipboard: &str, now: LocalTime) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// One input a snippet asks for before it is pasted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prompt {
+    /// Label shown in the prompt.
+    pub label: String,
+    /// Whether an empty value may be submitted.
+    pub optional: bool,
+}
+
+fn parse_prompt_label(raw: &str) -> Option<(&str, bool)> {
+    let trimmed = raw.trim();
+    let (label, optional) = match trimmed.strip_suffix('?') {
+        Some(label) => (label.trim_end(), true),
+        None => (trimmed, false),
+    };
+    if label.is_empty() || label.contains('{') || label.contains('}') {
+        return None;
+    }
+    Some((label, optional))
+}
+
+/// The `{prompt:Label}` and `{prompt:Label?}` prompts in a snippet, in first-seen
+/// order. Labels are compared case-sensitively; any required use makes the
+/// prompt required.
+pub fn snippet_prompts(text: &str) -> Vec<Prompt> {
+    let mut prompts: Vec<Prompt> = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("{prompt:") {
+        let after = &rest[start + "{prompt:".len()..];
+        let mut close = None;
+        let mut invalid = false;
+        for (index, ch) in after.char_indices() {
+            match ch {
+                '}' => {
+                    close = Some(index);
+                    break;
+                }
+                '{' => {
+                    invalid = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(index) = close.filter(|_| !invalid) else {
+            rest = after;
+            continue;
+        };
+        if let Some((label, optional)) = parse_prompt_label(&after[..index]) {
+            if let Some(existing) = prompts.iter_mut().find(|prompt| prompt.label == label) {
+                if !optional {
+                    existing.optional = false;
+                }
+            } else {
+                prompts.push(Prompt {
+                    label: label.to_owned(),
+                    optional,
+                });
+            }
+        }
+        rest = &after[index + 1..];
+    }
+    prompts
+}
+
+fn prompt_end(text: &str) -> Option<(&str, &str)> {
+    let mut close = None;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '}' => {
+                close = Some(index);
+                break;
+            }
+            '{' => return None,
+            _ => {}
+        }
+    }
+    let index = close?;
+    let (label, _) = parse_prompt_label(&text[..index])?;
+    Some((label, &text[index + 1..]))
+}
+
+/// Like [`expand_snippet`], and also replaces each snippet prompt with its
+/// answer (`answers` is label/value pairs; a missing answer is empty). Removes
+/// the first `{|}` cursor marker and returns the number of UTF-16 code units
+/// after it in the final text, or 0 when there is no marker.
+pub fn expand_snippet_with(
+    text: &str,
+    clipboard: &str,
+    now: LocalTime,
+    answers: &[(String, String)],
+) -> (String, usize) {
+    use std::cell::LazyCell;
+
+    let date = LazyCell::new(|| format!("{:04}-{:02}-{:02}", now.year, now.month, now.day));
+    let time = LazyCell::new(|| format!("{:02}:{:02}", now.hour, now.minute));
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = None;
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('{') {
+        out.push_str(before);
+        rest = if let Some(tail) = after.strip_prefix("date}") {
+            out.push_str(&date);
+            tail
+        } else if let Some(tail) = after.strip_prefix("time}") {
+            out.push_str(&time);
+            tail
+        } else if let Some(tail) = after.strip_prefix("datetime}") {
+            out.push_str(&date);
+            out.push(' ');
+            out.push_str(&time);
+            tail
+        } else if let Some(tail) = after.strip_prefix("clipboard}") {
+            out.push_str(clipboard);
+            tail
+        } else if let Some(tail) = after.strip_prefix("prompt:") {
+            if let Some((label, tail)) = prompt_end(tail) {
+                if let Some((_, answer)) = answers.iter().find(|(name, _)| name == label) {
+                    out.push_str(answer);
+                }
+                tail
+            } else {
+                out.push('{');
+                after
+            }
+        } else if let Some(tail) = after.strip_prefix("|}") {
+            if cursor.is_none() {
+                cursor = Some(out.len());
+                tail
+            } else {
+                out.push('{');
+                after
+            }
+        } else {
+            out.push('{');
+            after
+        };
+    }
+    out.push_str(rest);
+    let cursor = cursor.map_or(0, |byte| out[byte..].encode_utf16().count());
+    (out, cursor)
 }
 /// Local wall-clock time, from the platform crate.
 #[derive(Clone, Copy, Debug)]
@@ -577,5 +853,122 @@ mod tests {
         );
         assert_eq!(config.item_hotkey_conflict("Alt+Space", None), None);
         assert_eq!(config.hotkey_conflict("Ctrl+Shift+K", None), None);
+    }
+
+    #[test]
+    fn old_config_without_new_fields_uses_defaults() {
+        let config: Config =
+            serde_json::from_str(r#"{"hotkey":"Ctrl+Space","clipboard":{"max_items":5}}"#).unwrap();
+        assert!(config.clipboard.files);
+        assert_eq!(config.language, "en");
+        assert_eq!(config.clipboard.clear_after_seconds, 0);
+        assert!(config.clipboard.excluded_apps.is_empty());
+        assert!(config.pinned.is_empty());
+        assert!(config.file_excludes.is_empty());
+        assert_eq!(config.window, WindowConfig::default());
+        assert_eq!(config.window.width, 750.0);
+        assert_eq!(config.window.height, 480.0);
+        assert_eq!(config.window.display, DisplayChoice::Cursor);
+        assert!(config.custom_scripts.is_empty());
+        assert_eq!(config.sync, SyncConfig::default());
+        assert!(config.sync.folder.is_none());
+        assert!(!config.sync.clipboard);
+        assert!(config.disabled_plugins.is_empty());
+        assert_eq!(config.appearance.font, None);
+        assert_eq!(config.appearance.font_scale, 1.0);
+        assert_eq!(config.appearance.background_color, None);
+        assert_eq!(config.appearance.schedule, None);
+        let schedule = ThemeSchedule::default();
+        assert_eq!(schedule.light_at, "07:00");
+        assert_eq!(schedule.dark_at, "19:00");
+    }
+
+    #[test]
+    fn new_config_fields_round_trip() {
+        let mut config = Config::default();
+        config.pinned.push("first".to_owned());
+        config.file_excludes.push(PathBuf::from("C:\\temp"));
+        config.window.display = DisplayChoice::Primary;
+        config.window.width = 900.0;
+        config.custom_scripts.push(CustomScript {
+            name: "Build".to_owned(),
+            path: "build.ps1".to_owned(),
+            output: true,
+            timeout_seconds: Some(30),
+            ..CustomScript::default()
+        });
+        config.sync.folder = Some(PathBuf::from("C:\\sync"));
+        config.sync.clipboard = true;
+        config.disabled_plugins.push("old-plugin".to_owned());
+        config.appearance.font = Some("Cascadia Mono".to_owned());
+        config.appearance.font_scale = 1.2;
+        config.appearance.background_color = Some(Accent::Teal);
+        config.appearance.schedule = Some(ThemeSchedule {
+            light_at: "06:30".to_owned(),
+            dark_at: "20:00".to_owned(),
+        });
+        config.clipboard.files = false;
+        config.clipboard.clear_after_seconds = 60;
+        config
+            .clipboard
+            .excluded_apps
+            .push("keepass.exe".to_owned());
+        let text = serde_json::to_string(&config).unwrap();
+        assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), config);
+    }
+
+    #[test]
+    fn snippet_prompts_parse_dedupe_and_keep_required() {
+        let prompts = snippet_prompts(
+            "Hi {prompt:Name?}, {prompt:Project} and {prompt:Name} \
+             {prompt:  City  ?} {prompt:} {prompt:a{b} {not:a}",
+        );
+        assert_eq!(
+            prompts,
+            vec![
+                Prompt {
+                    label: "Name".to_owned(),
+                    optional: false,
+                },
+                Prompt {
+                    label: "Project".to_owned(),
+                    optional: false,
+                },
+                Prompt {
+                    label: "City".to_owned(),
+                    optional: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn snippet_prompts_expand_and_report_the_cursor() {
+        let now = LocalTime {
+            year: 2026,
+            month: 12,
+            day: 30,
+            hour: 9,
+            minute: 5,
+        };
+        let answers = [
+            ("Name".to_owned(), "Ada".to_owned()),
+            ("City".to_owned(), "Zürich".to_owned()),
+        ];
+        let (text, cursor) = expand_snippet_with(
+            "Hi {prompt:Name} from {prompt:City?} {prompt:Missing}: {|}\u{1f600}{date}",
+            "clip",
+            now,
+            &answers,
+        );
+        assert_eq!(text, "Hi Ada from Zürich : \u{1f600}2026-12-30");
+        assert_eq!(cursor, 12);
+        let (text, cursor) = expand_snippet_with("x {prompt:Name}", "", now, &[]);
+        assert_eq!(text, "x ");
+        assert_eq!(cursor, 0);
+        assert_eq!(
+            expand_snippet("x {prompt:Name} {|}", "c", now),
+            "x {prompt:Name} {|}"
+        );
     }
 }

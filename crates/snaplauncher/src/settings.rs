@@ -1,11 +1,13 @@
 //! The settings window. Every change applies and is saved as it is made.
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc};
 
 use snap_core::{
-    config::{Accent, Appearance, Background, ItemHotkey, ThemeChoice},
+    config::{
+        Accent, Appearance, Background, DisplayChoice, ItemHotkey, ThemeChoice, ThemeSchedule,
+    },
     model::Glyph,
 };
-use snap_win::{host::is_hotkey, window};
+use snap_win::{host::is_hotkey, shell, window};
 use zgx::{
     canvas::GradientStop,
     compose::{
@@ -22,6 +24,7 @@ use zgx_desktop::{Titlebar, WindowContext, WindowFactory, WindowHandle, WindowOp
 
 use crate::{
     app::App,
+    i18n::{t, t_args},
     icons::Mark,
     library::{self, Editing, Entry, Library},
     theme,
@@ -60,13 +63,26 @@ pub(crate) struct Settings {
     frost: Signal<f32>,
     accent_hex: Signal<String>,
     dots_hex: Signal<String>,
+    background_hex: Signal<String>,
+    font: Signal<Option<String>>,
+    font_scale: Signal<f32>,
+    schedule_light: Signal<String>,
+    schedule_dark: Signal<String>,
     hotkey: Signal<String>,
+    hotkey_ok: Signal<bool>,
     hotkeys: Signal<Vec<ItemHotkey>>,
     recording: Signal<Option<Recording>>,
+    language: Signal<String>,
+    window_size: Signal<(f32, f32)>,
+    window_display: Signal<DisplayChoice>,
     login: Signal<bool>,
     clipboard: Signal<bool>,
     images: Signal<bool>,
+    clipboard_files: Signal<bool>,
+    clear_after: Signal<u64>,
     clips: Signal<usize>,
+    sync_folder: Signal<Option<PathBuf>>,
+    sync_clipboard: Signal<bool>,
     updates: Signal<bool>,
     currency: Signal<bool>,
     pub(crate) library: Signal<Library>,
@@ -82,18 +98,31 @@ pub(crate) struct Settings {
     /// The unsaved row added by a shortcut assignment from the launcher.
     pending: RefCell<Option<String>>,
     error: Signal<Option<String>>,
+    notice: Signal<Option<String>>,
+    resetting: Signal<bool>,
 }
 
 fn build(cx: &mut WindowContext, app: Rc<App>) {
     let runtime = cx.ui.runtime.clone();
+    let hotkey_ok = !app.hotkey_failed();
     let engine = app.engine.borrow();
     let config = &engine.sources.config;
-    let appearance = runtime.signal(config.appearance);
+    let appearance = runtime.signal(config.appearance.clone());
     let accent_hex = runtime.signal(hex_text(Some(config.appearance.accent)));
     let dots_hex = runtime.signal(hex_text(config.appearance.dots_color));
+    let background_hex = runtime.signal(hex_text(config.appearance.background_color));
+    let font = runtime.signal(config.appearance.font.clone());
+    let font_scale = runtime.signal(config.appearance.font_scale);
+    let schedule = config.appearance.schedule.clone().unwrap_or_default();
     // The preview has a wallpaper of its own to show through.
     let see_through = runtime.signal(true);
-    let look = theme::install(&runtime, cx.ui.theme(), see_through, appearance.clone());
+    let look = theme::install(
+        &runtime,
+        cx.ui.theme(),
+        see_through,
+        appearance.clone(),
+        cx.tasks.clone(),
+    );
     let settings = Rc::new(Settings {
         app: app.clone(),
         themes: cx.ui.theme().clone(),
@@ -101,14 +130,27 @@ fn build(cx: &mut WindowContext, app: Rc<App>) {
         frost: runtime.signal(f32::from(config.appearance.frost)),
         accent_hex,
         dots_hex,
+        background_hex,
+        font,
+        font_scale,
+        schedule_light: runtime.signal(schedule.light_at),
+        schedule_dark: runtime.signal(schedule.dark_at),
         appearance,
         hotkey: runtime.signal(config.hotkey.clone()),
+        hotkey_ok: runtime.signal(hotkey_ok),
         hotkeys: runtime.signal(config.hotkeys.clone()),
         recording: runtime.signal(None),
+        language: runtime.signal(config.language.clone()),
+        window_size: runtime.signal((config.window.width, config.window.height)),
+        window_display: runtime.signal(config.window.display),
         login: runtime.signal(config.launch_at_login),
         clipboard: runtime.signal(config.clipboard.enabled),
         images: runtime.signal(config.clipboard.images),
+        clipboard_files: runtime.signal(config.clipboard.files),
+        clear_after: runtime.signal(config.clipboard.clear_after_seconds),
         clips: runtime.signal(config.clipboard.max_items),
+        sync_folder: runtime.signal(config.sync.folder.clone()),
+        sync_clipboard: runtime.signal(config.sync.clipboard),
         updates: runtime.signal(config.online.updates),
         currency: runtime.signal(config.online.currency),
         library: runtime.signal(Library::from_config(config)),
@@ -120,6 +162,8 @@ fn build(cx: &mut WindowContext, app: Rc<App>) {
         recorders: RefCell::new(HashMap::new()),
         pending: RefCell::new(None),
         error: runtime.signal(None),
+        notice: runtime.signal(None),
+        resetting: runtime.signal(false),
     });
 
     drop(engine);
@@ -157,6 +201,45 @@ fn build(cx: &mut WindowContext, app: Rc<App>) {
             field.restyle(|a| a.dots_color = Some(accent));
         }
     });
+    let field = settings.clone();
+    let background_field = runtime.effect(move || {
+        let text = field.background_hex.get();
+        if let Some(accent) = Accent::from_hex(&text)
+            && field.appearance.with_untracked(|a| a.background_color) != Some(accent)
+        {
+            field.restyle(|a| a.background_color = Some(accent));
+        }
+    });
+    let field = settings.clone();
+    let light_field = runtime.effect(move || {
+        let text = field.schedule_light.get();
+        let text = text.trim().to_owned();
+        if valid_time(&text)
+            && let Some(schedule) = field.appearance.with_untracked(|a| a.schedule.clone())
+            && schedule.light_at != text
+        {
+            field.save_appearance(|a| {
+                if let Some(schedule) = a.schedule.as_mut() {
+                    schedule.light_at = text;
+                }
+            });
+        }
+    });
+    let field = settings.clone();
+    let dark_field = runtime.effect(move || {
+        let text = field.schedule_dark.get();
+        let text = text.trim().to_owned();
+        if valid_time(&text)
+            && let Some(schedule) = field.appearance.with_untracked(|a| a.schedule.clone())
+            && schedule.dark_at != text
+        {
+            field.save_appearance(|a| {
+                if let Some(schedule) = a.schedule.as_mut() {
+                    schedule.dark_at = text;
+                }
+            });
+        }
+    });
     // Left for another app's window, it no longer records: the hotkey works again.
     let left = settings.clone();
     settings
@@ -189,24 +272,114 @@ fn build(cx: &mut WindowContext, app: Rc<App>) {
         closing.app.on_left(None);
         closing.app.on_hotkey_assigned(None);
         closing.stop_recording();
-        drop((look, slide, accent_field, dots_field, front));
+        drop((
+            look,
+            slide,
+            accent_field,
+            dots_field,
+            background_field,
+            light_field,
+            dark_field,
+            front,
+        ));
     });
     cx.render(root(settings));
 }
 
 impl Settings {
     fn restyle(&self, change: impl FnOnce(&mut Appearance)) {
-        let mut appearance = self.appearance.with_untracked(|a| *a);
+        let mut appearance = self.appearance.with_untracked(|a| a.clone());
         change(&mut appearance);
-        self.appearance.set(appearance);
+        self.appearance.set(appearance.clone());
         self.app.change_appearance(appearance);
+    }
+
+    /// Saves appearance changes that apply at once, such as the font or the
+    /// light and dark schedule.
+    fn save_appearance(&self, change: impl FnOnce(&mut Appearance)) {
+        let mut appearance = self.appearance.with_untracked(|a| a.clone());
+        change(&mut appearance);
+        let changed = self.app.change_config(|config| {
+            config.appearance = appearance.clone();
+            Ok(())
+        });
+        if self.accept(changed) {
+            self.appearance.set(appearance);
+        } else {
+            self.appearance.set(self.app.config().appearance);
+        }
+    }
+
+    fn refresh_hotkey_ok(&self) {
+        self.hotkey_ok.set(!self.app.hotkey_failed());
+    }
+
+    /// Updates every control from the config in use, after an import or reset.
+    fn refresh_from_config(&self) {
+        let config = self.app.config();
+        let appearance = config.appearance;
+        self.appearance.set(appearance.clone());
+        self.transparency.set(f32::from(appearance.transparency));
+        self.frost.set(f32::from(appearance.frost));
+        self.accent_hex.set(hex_text(Some(appearance.accent)));
+        self.dots_hex.set(hex_text(appearance.dots_color));
+        self.background_hex
+            .set(hex_text(appearance.background_color));
+        self.font.set(appearance.font);
+        self.font_scale.set(appearance.font_scale);
+        let schedule = appearance.schedule.unwrap_or_default();
+        self.schedule_light.set(schedule.light_at);
+        self.schedule_dark.set(schedule.dark_at);
+        self.hotkey.set(config.hotkey.clone());
+        self.hotkey_ok.set(!self.app.hotkey_failed());
+        self.hotkeys.set(config.hotkeys.clone());
+        *self.pending.borrow_mut() = None;
+        self.language.set(config.language.clone());
+        self.window_size
+            .set((config.window.width, config.window.height));
+        self.window_display.set(config.window.display);
+        self.login.set(config.launch_at_login);
+        self.clipboard.set(config.clipboard.enabled);
+        self.images.set(config.clipboard.images);
+        self.clipboard_files.set(config.clipboard.files);
+        self.clear_after.set(config.clipboard.clear_after_seconds);
+        self.clips.set(config.clipboard.max_items);
+        self.sync_folder.set(config.sync.folder.clone());
+        self.sync_clipboard.set(config.sync.clipboard);
+        self.updates.set(config.online.updates);
+        self.currency.set(config.online.currency);
+        self.editing.set(None);
+        self.entry_name.set(String::new());
+        self.entry_detail.set(String::new());
+        self.deleting.set(None);
+        library::refresh_library(self);
+        self.resetting.set(false);
     }
 
     /// Shows why `result` failed, or that nothing is wrong. Whether it held.
     pub(crate) fn accept(&self, result: Result<(), String>) -> bool {
         let held = result.is_ok();
         self.error.set(result.err());
+        if held {
+            self.notice.set(None);
+        }
+        self.resetting.set(false);
         held
+    }
+
+    /// Shows a message on success, or the reason in the error bar.
+    fn accept_result(&self, result: Result<String, String>) {
+        self.resetting.set(false);
+        match result {
+            Ok(message) => {
+                self.error.set(None);
+                self.notice.set(Some(message));
+            }
+            Err(reason) => {
+                self.notice.set(None);
+                self.error.set(Some(reason));
+            }
+        }
     }
 
     fn start_recording(&self, target: Recording) {
@@ -228,6 +401,7 @@ impl Settings {
         }
         let resumed = self.app.resume_hotkey();
         self.accept(resumed);
+        self.refresh_hotkey_ok();
     }
 
     /// Shows the item assignment from the launcher as a new row recording.
@@ -287,6 +461,7 @@ impl Settings {
         if pending.as_deref() == Some(id) {
             self.discard_pending(id);
             let _ = self.accept(self.app.resume_hotkey());
+            self.refresh_hotkey_ok();
             return;
         }
         let changed = self.app.change_config(|config| {
@@ -301,6 +476,7 @@ impl Settings {
         } else if was_recording {
             let _ = self.app.resume_hotkey();
         }
+        self.refresh_hotkey_ok();
     }
 
     fn record(&self, cx: &mut EventContext) {
@@ -324,7 +500,7 @@ impl Settings {
         let hotkey = match shortcut {
             Ok(hotkey) => hotkey,
             Err(reason) => {
-                self.error.set(Some(reason.to_owned()));
+                self.error.set(Some(t(reason)));
                 return;
             }
         };
@@ -347,6 +523,7 @@ impl Settings {
                 self.discard_pending(id);
             }
             let _ = self.accept(self.app.resume_hotkey());
+            self.refresh_hotkey_ok();
             return;
         }
         let skip = match &target {
@@ -354,8 +531,10 @@ impl Settings {
             Recording::Item(id) => Some(id.as_str()),
         };
         if let Some(title) = config.hotkey_conflict(&hotkey, skip) {
-            self.error
-                .set(Some(format!("{hotkey} already opens {title}.")));
+            self.error.set(Some(t_args(
+                "{hotkey} already opens {title}.",
+                &[("hotkey", &hotkey), ("title", title)],
+            )));
             return;
         }
         match target {
@@ -371,6 +550,7 @@ impl Settings {
                 } else {
                     let _ = self.app.resume_hotkey();
                 }
+                self.refresh_hotkey_ok();
             }
             Recording::Item(id) => {
                 let title = self
@@ -409,6 +589,7 @@ impl Settings {
                     self.discard_pending(&id);
                     let _ = self.app.resume_hotkey();
                 }
+                self.refresh_hotkey_ok();
             }
         }
     }
@@ -471,13 +652,14 @@ fn hotkey_keys(hotkey: &str) -> Vec<String> {
 
 fn root(settings: Rc<Settings>) -> View {
     let error = settings.clone();
+    let notice = settings.clone();
     let record = settings.clone();
     column()
         .w_full()
         .h_full()
         .bg(tok::BACKGROUND)
         .text_color(tok::TEXT_PRIMARY)
-        .text_size(14.)
+        .text_size(theme::text_size(14.))
         .child(
             row()
                 .w_full()
@@ -487,8 +669,8 @@ fn root(settings: Rc<Settings>) -> View {
                 .shrink_0()
                 .window_drag()
                 .child(
-                    text("Settings")
-                        .text_size(17.)
+                    text(t("Settings"))
+                        .text_size(theme::text_size(17.))
                         .font_weight(600)
                         .letter_spacing(-0.3),
                 ),
@@ -521,8 +703,39 @@ fn root(settings: Rc<Settings>) -> View {
                 )
                 .child(veil()),
         )
+        .child_when(
+            move || notice.notice.get(),
+            |message, _| notice_bar(message),
+        )
         .child_when(move || error.error.get(), |reason, _| error_bar(reason))
         .on_event(move |cx| record.record(cx))
+}
+
+fn notice_bar(message: String) -> View {
+    column()
+        .role(Role::Status)
+        .live(Live::Polite)
+        .w_full()
+        .shrink_0()
+        .bg(tok::SURFACE_BASE)
+        .child(rule())
+        .child(
+            row()
+                .w_full()
+                .px(EDGE)
+                .py(14.)
+                .text_color(tok::TEXT_SECONDARY)
+                .child(
+                    text(message)
+                        .grow()
+                        .flex_basis(0.)
+                        .min_w(0.)
+                        .text_wrap(true)
+                        .text_size(theme::text_size(13.))
+                        .line_height(18.)
+                        .font_weight(500),
+                ),
+        )
 }
 
 fn error_bar(reason: String) -> View {
@@ -548,7 +761,7 @@ fn error_bar(reason: String) -> View {
                         .flex_basis(0.)
                         .min_w(0.)
                         .text_wrap(true)
-                        .text_size(13.)
+                        .text_size(theme::text_size(13.))
                         .line_height(18.)
                         .font_weight(500),
                 ),
@@ -573,9 +786,9 @@ pub(crate) fn section(title: &str, rows: Vec<View>) -> View {
         .w_full()
         .gap(8.)
         .child(
-            text(title.to_owned())
+            text(t(title))
                 .heading(2)
-                .text_size(14.)
+                .text_size(theme::text_size(14.))
                 .font_weight(600),
         )
         .child(card)
@@ -583,19 +796,23 @@ pub(crate) fn section(title: &str, rows: Vec<View>) -> View {
 
 /// A setting: what it is, what it does if that isn't plain, and its control.
 pub(crate) fn setting(label: &str, hint: &str, control: View) -> View {
-    let hint = (!hint.is_empty()).then(|| hint_text(text(hint.to_owned())));
-    setting_row(label, hint, control)
+    let hint = (!hint.is_empty()).then(|| hint_text(text(t(hint))));
+    setting_row(&t(label), hint, control)
 }
 
 /// Like [`setting`], with a hint that follows what it reads.
-fn setting_live(label: &str, hint: impl FnMut() -> String + 'static, control: View) -> View {
-    setting_row(label, Some(hint_text(text_signal(hint))), control)
+fn setting_live(label: &str, mut hint: impl FnMut() -> String + 'static, control: View) -> View {
+    setting_row(
+        &t(label),
+        Some(hint_text(text_signal(move || t(&hint())))),
+        control,
+    )
 }
 
 pub(crate) fn hint_text(view: View) -> View {
     view.w_full()
         .text_wrap(true)
-        .text_size(12.)
+        .text_size(theme::text_size(12.))
         .line_height(17.)
         .text_color(tok::TEXT_SECONDARY)
 }
@@ -624,17 +841,20 @@ pub(crate) fn setting_row(label: &str, hint: Option<View>, control: View) -> Vie
 fn shortcuts_section(settings: Rc<Settings>) -> View {
     let read = settings.clone();
     zgx::compose::switch(
-        move || read.hotkeys.get(),
-        move |hotkeys, _| {
-            let mut rows = Vec::with_capacity(hotkeys.len() + 2);
+        move || (read.hotkeys.get(), read.hotkey_ok.get()),
+        move |(hotkeys, ok), _| {
+            let mut rows = Vec::with_capacity(hotkeys.len() + 3);
             rows.push(shortcut_row(settings.clone()));
+            if !ok {
+                rows.push(shortcut_warning(settings.clone()));
+            }
             for entry in &hotkeys {
                 rows.push(item_shortcut_row(settings.clone(), entry));
             }
             rows.push(
-                row().w_full().px(16.).py(12.).child(hint_text(text(
+                row().w_full().px(16.).py(12.).child(hint_text(text(t(
                     "To add one, select an app or command in SnapLauncher, press Ctrl+K and choose Set Shortcut.",
-                ))),
+                )))),
             );
             section("Shortcuts", rows)
         },
@@ -642,12 +862,41 @@ fn shortcuts_section(settings: Rc<Settings>) -> View {
 }
 
 fn shortcut_row(settings: Rc<Settings>) -> View {
-    let recorder = recorder(settings, Recording::Main, "Open SnapLauncher".to_owned());
+    let recorder = recorder(settings, Recording::Main, t("Open SnapLauncher"));
     setting(
         "Open SnapLauncher",
         "Click, then press the keys. If nothing happens, another app is using them.",
         recorder,
     )
+}
+
+fn shortcut_warning(settings: Rc<Settings>) -> View {
+    let retry = settings;
+    let button = plain_button("Try Again", move || {
+        let result = retry.app.retry_hotkey();
+        if retry.accept(result) {
+            retry.refresh_from_config();
+            retry.hotkey_ok.set(true);
+        } else {
+            retry.hotkey_ok.set(false);
+        }
+    });
+    column()
+        .w_full()
+        .gap(8.)
+        .px(16.)
+        .py(12.)
+        .child(
+            text(t(
+                "Another app is using this shortcut. Close it, then click Try Again, or record another.",
+            ))
+            .w_full()
+            .text_wrap(true)
+            .text_size(theme::text_size(12.))
+            .line_height(17.)
+            .text_color(tok::DANGER),
+        )
+        .child(row().w_full().child(button))
 }
 
 fn item_shortcut_row(settings: Rc<Settings>, entry: &ItemHotkey) -> View {
@@ -704,7 +953,7 @@ fn recorder(settings: Rc<Settings>, target: Recording, label: String) -> View {
         })
         .accessible_label_when(move || {
             if spoken.recording.get().as_ref() == Some(&speak_target) {
-                "Press the new shortcut, or Escape to cancel".to_owned()
+                t("Press the new shortcut, or Escape to cancel")
             } else {
                 format!("{label}: {}. Change", shown_hotkey(&spoken, &speak_target))
             }
@@ -719,7 +968,7 @@ fn recorder(settings: Rc<Settings>, target: Recording, label: String) -> View {
         .justify_center()
         .rounded(10.)
         .border(1.)
-        .text_size(13.)
+        .text_size(theme::text_size(13.))
         .font_weight(500)
         .hover(|s| s.bg(theme::wash()))
         .reactive_style(move || {
@@ -751,7 +1000,7 @@ fn recorder(settings: Rc<Settings>, target: Recording, label: String) -> View {
             },
             |hotkey, _| {
                 if hotkey.is_empty() {
-                    return text("Press a shortcut…");
+                    return text(t("Press a shortcut…"));
                 }
                 let mut caps = row().gap(4.).items_center();
                 for key in hotkey_keys(&hotkey) {
@@ -788,7 +1037,7 @@ fn appearance_section(settings: Rc<Settings>) -> View {
             settings.themes.clone(),
             "Accent",
             "Custom accent color",
-            false,
+            None,
             settings.accent_hex.clone(),
             value,
             choose,
@@ -822,12 +1071,95 @@ fn appearance_section(settings: Rc<Settings>) -> View {
             move |background| write.restyle(|a| a.background = background),
         )
     };
+    let background_color = {
+        let value = settings.clone();
+        let value = move || value.appearance.get().background_color;
+        let choose = settings.clone();
+        let choose = move |choice: Option<Accent>| {
+            choose.restyle(|a| a.background_color = choice);
+        };
+        let controls = accents(
+            settings.themes.clone(),
+            "Background color",
+            "Custom background color",
+            Some("Same as theme"),
+            settings.background_hex.clone(),
+            value,
+            choose,
+        );
+        let read = settings.clone();
+        setting_live(
+            "Background color",
+            move || {
+                let text = read.background_hex.get();
+                if hex_invalid(&text) {
+                    "Not a color yet: use #RRGGBB".to_owned()
+                } else {
+                    "Used with the solid background.".to_owned()
+                }
+            },
+            controls,
+        )
+    };
+    let font = {
+        let read = settings.clone();
+        let choose_settings = settings.clone();
+        let default_settings = settings.clone();
+        zgx::compose::switch(
+            move || read.font.get(),
+            move |font, _| {
+                let label = t(&font.clone().unwrap_or_else(|| "Geist (default)".to_owned()));
+                let pick = choose_settings.clone();
+                let choose = plain_button("Choose Font…", move || {
+                    let Some(path) =
+                        shell::pick_open_file("Choose font file", "Font files\0*.ttf;*.otf")
+                    else {
+                        return;
+                    };
+                    let path = path.to_string_lossy().into_owned();
+                    pick.save_appearance(|a| a.font = Some(path));
+                });
+                let controls = row()
+                    .gap(8.)
+                    .items_center()
+                    .child(
+                        text(label)
+                            .max_w(150.)
+                            .truncate()
+                            .text_size(theme::text_size(13.))
+                            .text_color(tok::TEXT_SECONDARY),
+                    )
+                    .child(choose);
+                if font.is_some() {
+                    let reset = default_settings.clone();
+                    let default = plain_button("Default", move || {
+                        reset.save_appearance(|a| a.font = None);
+                    });
+                    controls.child(default)
+                } else {
+                    controls
+                }
+            },
+        )
+    };
+    let font_scale = {
+        let (read, write) = (settings.clone(), settings.clone());
+        let options = font_scale_options(settings.font_scale.with_untracked(|scale| *scale));
+        segmented(
+            "Text size",
+            options,
+            move || read.font_scale.get(),
+            move |scale| write.save_appearance(|a| a.font_scale = scale),
+        )
+    };
     let glass_rows = {
         let shown = settings.clone();
         let sliders = settings.clone();
         column()
             .w_full()
             .child(setting("Background", "", background))
+            .child(rule())
+            .child(background_color)
             .child_when(
                 move || (shown.appearance.get().background == Background::Glass).then_some(()),
                 move |(), _| {
@@ -857,6 +1189,90 @@ fn appearance_section(settings: Rc<Settings>) -> View {
             move || read.appearance.get().has_dots(),
             move |on| write.restyle(|a| a.dots = Some(on)),
         )
+    };
+    let schedule_rows = {
+        let use_schedule = {
+            let read = settings.clone();
+            let write = settings.clone();
+            toggle(
+                "Use schedule",
+                move || read.appearance.get().schedule.is_some(),
+                move |on| {
+                    if on {
+                        let light = write.schedule_light.with_untracked(|text| text.clone());
+                        let light = if valid_time(&light) {
+                            light.trim().to_owned()
+                        } else {
+                            ThemeSchedule::default().light_at
+                        };
+                        let dark = write.schedule_dark.with_untracked(|text| text.clone());
+                        let dark = if valid_time(&dark) {
+                            dark.trim().to_owned()
+                        } else {
+                            ThemeSchedule::default().dark_at
+                        };
+                        write.save_appearance(|a| {
+                            a.schedule = Some(ThemeSchedule {
+                                light_at: light.clone(),
+                                dark_at: dark.clone(),
+                            });
+                        });
+                        write.schedule_light.set(light);
+                        write.schedule_dark.set(dark);
+                    } else {
+                        write.save_appearance(|a| a.schedule = None);
+                    }
+                },
+            )
+        };
+        let visible = settings.clone();
+        let rows = settings.clone();
+        column()
+            .w_full()
+            .child(setting(
+                "Use schedule",
+                "Overrides the theme at these times.",
+                use_schedule,
+            ))
+            .child_when(
+                move || visible.appearance.get().schedule.is_some().then_some(()),
+                move |(), _| {
+                    let light = rows.clone();
+                    let light_field = time_field("Light from", light.schedule_light.clone());
+                    let light_hint = light;
+                    let light_row = setting_live(
+                        "Light from",
+                        move || {
+                            if valid_time(&light_hint.schedule_light.get()) {
+                                "Overrides the theme at these times.".to_owned()
+                            } else {
+                                "Use HH:MM, such as 07:00".to_owned()
+                            }
+                        },
+                        light_field,
+                    );
+                    let dark = rows.clone();
+                    let dark_field = time_field("Dark from", dark.schedule_dark.clone());
+                    let dark_hint = dark;
+                    let dark_row = setting_live(
+                        "Dark from",
+                        move || {
+                            if valid_time(&dark_hint.schedule_dark.get()) {
+                                "Overrides the theme at these times.".to_owned()
+                            } else {
+                                "Use HH:MM, such as 07:00".to_owned()
+                            }
+                        },
+                        dark_field,
+                    );
+                    column()
+                        .w_full()
+                        .child(rule())
+                        .child(light_row)
+                        .child(rule())
+                        .child(dark_row)
+                },
+            )
     };
     let glow = {
         let (read, write) = (settings.clone(), settings.clone());
@@ -891,7 +1307,7 @@ fn appearance_section(settings: Rc<Settings>) -> View {
                         color.themes.clone(),
                         "Dot and glow color",
                         "Custom dot and glow color",
-                        true,
+                        Some("Match accent"),
                         color.dots_hex.clone(),
                         value,
                         choose,
@@ -925,8 +1341,11 @@ fn appearance_section(settings: Rc<Settings>) -> View {
                 "System follows Windows' light or dark mode.",
                 theme,
             ),
+            setting("Font", "Restart SnapLauncher to use it.", font),
+            setting("Text size", "Restart SnapLauncher to apply.", font_scale),
             accent,
             glass_rows,
+            schedule_rows,
             setting("Dots", "", dots),
             corner_rows,
         ],
@@ -940,7 +1359,7 @@ fn preview() -> View {
         offset,
         color: rgb(color),
     };
-    let line = |icon: Glyph, title: &'static str, kind: &'static str| {
+    let line = |icon: Glyph, title: &str, kind: &str| {
         row()
             .relative()
             .w_full()
@@ -948,10 +1367,14 @@ fn preview() -> View {
             .px(14.)
             .gap(10.)
             .items_center()
-            .text_size(13.)
+            .text_size(theme::text_size(13.))
             .child(glyph_tile(icon))
-            .child(text(title).grow().font_weight(500))
-            .child(text(kind).text_size(11.).text_color(tok::TEXT_SECONDARY))
+            .child(text(title.to_owned()).grow().font_weight(500))
+            .child(
+                text(kind.to_owned())
+                    .text_size(theme::text_size(11.))
+                    .text_color(tok::TEXT_SECONDARY),
+            )
     };
     row()
         .relative()
@@ -1014,13 +1437,13 @@ fn preview() -> View {
                         .gap(10.)
                         .items_center()
                         .text_color(tok::TEXT_SECONDARY)
-                        .text_size(13.)
+                        .text_size(theme::text_size(13.))
                         .child(mark(Mark::Search, 15.))
-                        .child(text("Search for apps and commands…")),
+                        .child(text(t("Search for apps and commands…"))),
                 )
                 .child(rule())
                 .child(
-                    line(Glyph::Clipboard, "Clipboard History", "Command")
+                    line(Glyph::Clipboard, &t("Clipboard History"), &t("Command"))
                         .bg(tok::SELECTION_ITEM)
                         .child(
                             div()
@@ -1032,7 +1455,7 @@ fn preview() -> View {
                                 .bg(tok::ACCENT),
                         ),
                 )
-                .child(line(Glyph::Window, "Switch Windows", "Command")),
+                .child(line(Glyph::Window, &t("Switch Windows"), &t("Command"))),
         )
 }
 
@@ -1069,7 +1492,7 @@ fn percent_slider(
         .gap(12.)
         .items_center()
         .child(
-            slider(label, value, range)
+            slider(t(label), value, range)
                 .w(180.)
                 .bg(CLEAR)
                 .border(0.)
@@ -1078,7 +1501,7 @@ fn percent_slider(
         .child(
             row().w(36.).justify_end().child(
                 text_signal(move || format!("{:.0}%", shown.get()))
-                    .text_size(13.)
+                    .text_size(theme::text_size(13.))
                     .text_color(tok::TEXT_SECONDARY),
             ),
         )
@@ -1098,16 +1521,24 @@ fn accents(
     themes: Rc<Themes>,
     label: &'static str,
     hex_label: &'static str,
-    allow_match: bool,
+    none_label: Option<&'static str>,
     hex: Signal<String>,
     value: impl Fn() -> Option<Accent> + Clone + 'static,
     choose: impl Fn(Option<Accent>) + Clone + 'static,
 ) -> View {
-    let mut swatches = row().role(Role::RadioGroup).accessible_label(label).gap(4.);
+    let mut swatches = row()
+        .role(Role::RadioGroup)
+        .accessible_label(t(label))
+        .gap(4.);
     for (option, name) in SWATCHES {
-        if option.is_none() && !allow_match {
+        if option.is_none() && none_label.is_none() {
             continue;
         }
+        let name = if option.is_none() {
+            none_label.unwrap_or(name)
+        } else {
+            name
+        };
         let checked = value.clone();
         let ring = value.clone();
         let choose = choose.clone();
@@ -1116,7 +1547,7 @@ fn accents(
         swatches = swatches.child(
             button()
                 .role(Role::RadioButton)
-                .accessible_label(name)
+                .accessible_label(t(name))
                 .checked_when(move || checked() == option)
                 .size(32., 32.)
                 .p(0.)
@@ -1197,12 +1628,12 @@ fn hex_border(text: &str) -> ColorToken {
 fn hex_field(label: &'static str, value: Signal<String>) -> View {
     let border = value.clone();
     let focus = value.clone();
-    text_input(label, value)
+    text_input(t(label), value)
         .w(92.)
         .h(34.)
         .px(8.)
         .rounded(9.)
-        .text_size(13.)
+        .text_size(theme::text_size(13.))
         .bg(CLEAR)
         .border(1.)
         .placeholder("#RRGGBB")
@@ -1220,7 +1651,159 @@ fn hex_field(label: &'static str, value: Signal<String>) -> View {
         })
 }
 
+fn time_field(label: &'static str, value: Signal<String>) -> View {
+    text_input(t(label), value)
+        .w(84.)
+        .h(34.)
+        .px(8.)
+        .rounded(9.)
+        .text_size(theme::text_size(13.))
+        .bg(CLEAR)
+        .border(1.)
+        .border_color(tok::BORDER_STRONG)
+        .placeholder("07:00")
+}
+
+fn valid_time(text: &str) -> bool {
+    let bytes = text.trim().as_bytes();
+    if bytes.len() != 5 || bytes[2] != b':' {
+        return false;
+    }
+    let digits = [bytes[0], bytes[1], bytes[3], bytes[4]];
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let hours = (bytes[0] - b'0') * 10 + (bytes[1] - b'0');
+    let minutes = (bytes[3] - b'0') * 10 + (bytes[4] - b'0');
+    hours < 24 && minutes < 60
+}
+
+const FONT_SCALES: [(f32, &str); 4] = [(0.9, "90%"), (1.0, "100%"), (1.15, "115%"), (1.3, "130%")];
+
+fn font_scale_options(current: f32) -> Vec<(f32, String)> {
+    let mut options: Vec<(f32, String)> = FONT_SCALES
+        .iter()
+        .map(|(scale, label)| (*scale, (*label).to_owned()))
+        .collect();
+    if !options.iter().any(|(scale, _)| *scale == current) {
+        options.push((current, format!("{:.0}%", current * 100.0)));
+    }
+    options.sort_by(|a, b| a.0.total_cmp(&b.0));
+    options
+}
+
+const CLEAR_AFTER: [(u64, &str); 4] = [(0, "Never"), (30, "30 s"), (60, "1 min"), (300, "5 min")];
+
+fn clear_after_options(current: u64) -> Vec<(u64, String)> {
+    let mut options: Vec<(u64, String)> = CLEAR_AFTER
+        .iter()
+        .map(|(seconds, label)| (*seconds, (*label).to_owned()))
+        .collect();
+    if !options.iter().any(|(seconds, _)| *seconds == current) {
+        options.push((current, format!("{current} s")));
+    }
+    options.sort_by_key(|(seconds, _)| *seconds);
+    options
+}
+
+const WINDOW_SIZES: [(f32, f32, &str); 4] = [
+    (620., 420., "Small"),
+    (750., 480., "Default"),
+    (900., 600., "Large"),
+    (1100., 680., "Wide"),
+];
+
+fn window_size_options(current: (f32, f32)) -> Vec<((f32, f32), String)> {
+    let mut options: Vec<((f32, f32), String)> = WINDOW_SIZES
+        .iter()
+        .map(|(width, height, label)| ((*width, *height), (*label).to_owned()))
+        .collect();
+    if !options.iter().any(|(known, _)| *known == current) {
+        options.push((current, format!("{}×{}", current.0, current.1)));
+    }
+    options
+}
+
+fn language_options(current: &str) -> Vec<(String, String)> {
+    let mut codes: Vec<String> = snap_core::i18n::languages()
+        .iter()
+        .map(|(code, _)| (*code).to_owned())
+        .collect();
+    if !codes.iter().any(|code| code == current) {
+        codes.push(current.to_owned());
+    }
+    codes
+        .into_iter()
+        .map(|code| {
+            let name = snap_core::i18n::languages()
+                .iter()
+                .find(|(known, _)| *known == code)
+                .map_or_else(|| code.clone(), |(_, name)| (*name).to_owned());
+            (code, name)
+        })
+        .collect()
+}
+
 fn general_section(settings: Rc<Settings>) -> View {
+    let language = {
+        let (read, write) = (settings.clone(), settings.clone());
+        let options = language_options(&settings.language.with_untracked(|code| code.clone()));
+        segmented(
+            "Language",
+            options,
+            move || read.language.get(),
+            move |chosen| {
+                let changed = write.app.change_config(|config| {
+                    config.language = chosen.clone();
+                    Ok(())
+                });
+                if write.accept(changed) {
+                    write.language.set(chosen);
+                }
+            },
+        )
+    };
+    let window_size = {
+        let (read, write) = (settings.clone(), settings.clone());
+        let options = window_size_options(settings.window_size.with_untracked(|size| *size));
+        segmented(
+            "Window size",
+            options,
+            move || read.window_size.get(),
+            move |size| {
+                let (width, height) = size;
+                let changed = write.app.change_config(|config| {
+                    config.window.width = width;
+                    config.window.height = height;
+                    Ok(())
+                });
+                if write.accept(changed) {
+                    write.window_size.set(size);
+                }
+            },
+        )
+    };
+    let window_display = {
+        let (read, write) = (settings.clone(), settings.clone());
+        segmented(
+            "Open on display",
+            vec![
+                (DisplayChoice::Cursor, "Pointer".to_owned()),
+                (DisplayChoice::Focused, "Active window".to_owned()),
+                (DisplayChoice::Primary, "Primary".to_owned()),
+            ],
+            move || read.window_display.get(),
+            move |display| {
+                let changed = write.app.change_config(|config| {
+                    config.window.display = display;
+                    Ok(())
+                });
+                if write.accept(changed) {
+                    write.window_display.set(display);
+                }
+            },
+        )
+    };
     let login = {
         let (read, write) = (settings.clone(), settings.clone());
         toggle(
@@ -1293,20 +1876,167 @@ fn general_section(settings: Rc<Settings>) -> View {
             },
         )
     };
-    let config = {
-        let settings = settings.clone();
-        plain_button("Edit config file", move || {
-            let opened = settings.app.open_path(&settings.app.paths.config);
-            settings.accept(opened);
+    let clipboard_files = {
+        let (read, write) = (settings.clone(), settings.clone());
+        toggle(
+            "Keep copied files",
+            move || read.clipboard_files.get(),
+            move |on| {
+                let changed = write.app.change_config(|config| {
+                    config.clipboard.files = on;
+                    Ok(())
+                });
+                if write.accept(changed) {
+                    write.clipboard_files.set(on);
+                }
+            },
+        )
+    };
+    let clear_after = {
+        let (read, write) = (settings.clone(), settings.clone());
+        let options = clear_after_options(settings.clear_after.with_untracked(|seconds| *seconds));
+        segmented(
+            "Clear copied text after",
+            options,
+            move || read.clear_after.get(),
+            move |seconds| {
+                let changed = write.app.change_config(|config| {
+                    config.clipboard.clear_after_seconds = seconds;
+                    Ok(())
+                });
+                if write.accept(changed) {
+                    write.clear_after.set(seconds);
+                }
+            },
+        )
+    };
+    let sync_folder = {
+        let read = settings.clone();
+        let choose_settings = settings.clone();
+        let clear_settings = settings.clone();
+        zgx::compose::switch(
+            move || read.sync_folder.get(),
+            move |folder, _| {
+                let label = match &folder {
+                    Some(path) => path.display().to_string(),
+                    None => t("Not set"),
+                };
+                let pick = choose_settings.clone();
+                let choose = plain_button("Choose Folder…", move || {
+                    let Some(path) = shell::pick_folder(&t("Choose sync folder")) else {
+                        return;
+                    };
+                    let changed = pick.app.change_config(|config| {
+                        config.sync.folder = Some(path.clone());
+                        Ok(())
+                    });
+                    if pick.accept(changed) {
+                        pick.sync_folder.set(Some(path));
+                    }
+                });
+                let controls = row()
+                    .gap(8.)
+                    .items_center()
+                    .child(
+                        text(label)
+                            .max_w(160.)
+                            .truncate()
+                            .text_size(theme::text_size(13.))
+                            .text_color(tok::TEXT_SECONDARY),
+                    )
+                    .child(choose);
+                if folder.is_some() {
+                    let reset = clear_settings.clone();
+                    let clear = plain_button("Clear", move || {
+                        let changed = reset.app.change_config(|config| {
+                            config.sync.folder = None;
+                            Ok(())
+                        });
+                        if reset.accept(changed) {
+                            reset.sync_folder.set(None);
+                        }
+                    });
+                    controls.child(clear)
+                } else {
+                    controls
+                }
+            },
+        )
+    };
+    let sync_clipboard = {
+        let (read, write) = (settings.clone(), settings.clone());
+        toggle(
+            "Sync clipboard history",
+            move || read.sync_clipboard.get(),
+            move |on| {
+                let changed = write.app.change_config(|config| {
+                    config.sync.clipboard = on;
+                    Ok(())
+                });
+                if write.accept(changed) {
+                    write.sync_clipboard.set(on);
+                }
+            },
+        )
+    };
+    let sync_now = {
+        let run = settings.clone();
+        plain_button("Sync Now", move || {
+            let result = run.app.sync_now();
+            run.accept_result(result);
         })
     };
-    let scripts = plain_button("Open folder", move || {
-        let opened = settings.app.open_path(&settings.app.paths.scripts);
-        settings.accept(opened);
-    });
+    let config = {
+        let run = settings.clone();
+        plain_button("Edit config file", move || {
+            let opened = run.app.open_path(&run.app.paths.config);
+            run.accept(opened);
+        })
+    };
+    let scripts = {
+        let run = settings.clone();
+        plain_button("Open folder", move || {
+            let opened = run.app.open_path(&run.app.paths.scripts);
+            run.accept(opened);
+        })
+    };
+    let plugins = {
+        let run = settings.clone();
+        plain_button("Open Plugins Folder", move || {
+            let opened = run.app.open_path(&run.app.plugins_folder());
+            run.accept(opened);
+        })
+    };
+    let export = {
+        let run = settings.clone();
+        plain_button("Export Settings…", move || {
+            run.resetting.set(false);
+            let result = run.app.export_backup();
+            run.accept_result(result);
+        })
+    };
+    let import = {
+        let run = settings.clone();
+        plain_button("Import Settings…", move || {
+            run.resetting.set(false);
+            let result = run.app.import_backup();
+            if result.is_ok() {
+                run.refresh_from_config();
+            }
+            run.accept_result(result);
+        })
+    };
+    let reset = reset_button(settings);
     section(
         "General",
         vec![
+            setting("Language", "Restart SnapLauncher to apply.", language),
+            setting("Window size", "Restart SnapLauncher to apply.", window_size),
+            setting(
+                "Open on display",
+                "Which display the launcher appears on.",
+                window_display,
+            ),
             setting(
                 "Open at login",
                 "SnapLauncher starts with Windows and waits out of sight.",
@@ -1323,13 +2053,34 @@ fn general_section(settings: Rc<Settings>) -> View {
                 images,
             ),
             setting(
+                "Keep copied files",
+                "Files copied in Explorer show up in clipboard history.",
+                clipboard_files,
+            ),
+            setting(
+                "Clear copied text after",
+                "SnapLauncher clears what it copied if it is still on the clipboard.",
+                clear_after,
+            ),
+            setting(
                 "Clips to keep",
                 "Pinned clips stay whatever the number.",
                 clips,
             ),
             setting(
-                "Web searches and search folders",
-                "They live in the config file. Run Reload in SnapLauncher after editing it.",
+                "Sync folder",
+                "Keep settings, usage and optionally clipboard history in sync through a cloud folder.",
+                sync_folder,
+            ),
+            setting(
+                "Sync clipboard history",
+                "Also sync copied text and images. On by default only if you turn it on.",
+                sync_clipboard,
+            ),
+            setting("Sync now", "", sync_now),
+            setting(
+                "Config file",
+                "Everything else lives in the config file. Run Reload in SnapLauncher after editing it.",
                 config,
             ),
             setting(
@@ -1337,8 +2088,76 @@ fn general_section(settings: Rc<Settings>) -> View {
                 "Scripts in this folder show up as commands.",
                 scripts,
             ),
+            setting("Plugins", "Open the folder plugins live in.", plugins),
+            setting(
+                "Export Settings",
+                "Save your settings to a backup file.",
+                export,
+            ),
+            setting(
+                "Import Settings",
+                "Load settings from a backup file.",
+                import,
+            ),
+            setting(
+                "Reset Settings",
+                "Restore all settings to their defaults.",
+                reset,
+            ),
         ],
     )
+}
+
+fn reset_button(settings: Rc<Settings>) -> View {
+    let click = settings.clone();
+    let label = settings.clone();
+    let style = settings;
+    button()
+        .h(34.)
+        .py(0.)
+        .px(14.)
+        .items_center()
+        .justify_center()
+        .rounded(9.)
+        .border(1.)
+        .bg(CLEAR)
+        .hover(|s| s.bg(theme::wash()))
+        .text_size(theme::text_size(13.))
+        .font_weight(500)
+        .reactive_style(move || {
+            if style.resetting.get() {
+                Styles::new()
+                    .border_color(tok::DANGER)
+                    .text_color(tok::DANGER)
+            } else {
+                Styles::new()
+                    .border_color(tok::BORDER_STRONG)
+                    .text_color(tok::TEXT_PRIMARY)
+            }
+        })
+        .on_click(move || click_reset(&click))
+        .child(text_signal(move || {
+            if label.resetting.get() {
+                t("Reset?")
+            } else {
+                t("Reset Settings…")
+            }
+        }))
+}
+
+fn click_reset(settings: &Settings) {
+    if !settings.resetting.with_untracked(|armed| *armed) {
+        settings.resetting.set(true);
+        settings.error.set(None);
+        settings.notice.set(None);
+        return;
+    }
+    settings.resetting.set(false);
+    let result = settings.app.reset_settings();
+    if result.is_ok() {
+        settings.refresh_from_config();
+    }
+    settings.accept_result(result);
 }
 
 fn online_section(settings: Rc<Settings>) -> View {
@@ -1353,7 +2172,7 @@ fn online_section(settings: Rc<Settings>) -> View {
                     Ok(())
                 });
                 if write.accept(changed) {
-                    write.updates.set(on);
+                    write.refresh_from_config();
                 }
             },
         )
@@ -1376,7 +2195,7 @@ fn online_section(settings: Rc<Settings>) -> View {
                     Ok(())
                 });
                 if write.accept(changed) {
-                    write.currency.set(on);
+                    write.refresh_from_config();
                 }
             },
         )
@@ -1407,13 +2226,13 @@ pub(crate) fn plain_button(label: &str, run: impl FnMut() + 'static) -> View {
         .bg(CLEAR)
         .hover(|s| s.bg(theme::wash()))
         .text_color(tok::TEXT_PRIMARY)
-        .text_size(13.)
+        .text_size(theme::text_size(13.))
         .font_weight(500)
         .on_click(run)
-        .child(text(label.to_owned()))
+        .child(text(t(label)))
 }
 
-fn segmented<T: Copy + PartialEq + 'static>(
+fn segmented<T: Clone + PartialEq + 'static>(
     label: &str,
     options: Vec<(T, String)>,
     value: impl Fn() -> T + Clone + 'static,
@@ -1421,17 +2240,18 @@ fn segmented<T: Copy + PartialEq + 'static>(
 ) -> View {
     let mut group = row()
         .role(Role::RadioGroup)
-        .accessible_label(label)
+        .accessible_label(t(label))
         .p(3.)
         .gap(2.)
         .rounded(10.)
         .bg(theme::wash());
     for (option, name) in options {
         let (checked, style, choose) = (value.clone(), value.clone(), choose.clone());
+        let (checked_value, style_value, click_value) = (option.clone(), option.clone(), option);
         group = group.child(
             button()
                 .role(Role::RadioButton)
-                .checked_when(move || checked() == option)
+                .checked_when(move || checked() == checked_value)
                 .h(30.)
                 .py(0.)
                 .px(14.)
@@ -1439,10 +2259,10 @@ fn segmented<T: Copy + PartialEq + 'static>(
                 .justify_center()
                 .rounded(8.)
                 .border(0.)
-                .text_size(13.)
+                .text_size(theme::text_size(13.))
                 .hover(|s| s.bg(theme::wash()))
                 .reactive_style(move || {
-                    if style() == option {
+                    if style() == style_value {
                         Styles::new()
                             .font_weight(600)
                             .bg(tok::SELECTION_ITEM)
@@ -1454,8 +2274,8 @@ fn segmented<T: Copy + PartialEq + 'static>(
                             .text_color(tok::TEXT_SECONDARY)
                     }
                 })
-                .on_click(move || choose(option))
-                .child(text(name)),
+                .on_click(move || choose(click_value.clone()))
+                .child(text(t(&name))),
         );
     }
     group
@@ -1469,7 +2289,7 @@ fn toggle(
     let (checked, track, thumb) = (value.clone(), value.clone(), value.clone());
     button()
         .role(Role::Switch)
-        .accessible_label(label)
+        .accessible_label(t(label))
         .checked_when(checked)
         .relative()
         .size(44., 24.)
@@ -1543,5 +2363,79 @@ mod tests {
     fn the_plus_key_is_a_key_of_its_own() {
         assert_eq!(hotkey_keys("Ctrl++"), ["Ctrl", "+"]);
         assert_eq!(hotkey_keys("Ctrl+Alt+J"), ["Ctrl", "Alt", "J"]);
+    }
+
+    #[test]
+    fn schedule_times_are_hh_mm() {
+        for valid in ["00:00", "07:00", "23:59", " 19:30 "] {
+            assert!(valid_time(valid), "{valid:?}");
+        }
+        for invalid in [
+            "", "7:00", "07:0", "24:00", "07:60", "ab:cd", "07-00", "07:00:00",
+        ] {
+            assert!(!valid_time(invalid), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn clear_after_options_map_seconds_to_labels() {
+        assert_eq!(
+            clear_after_options(0),
+            [
+                (0, "Never".to_owned()),
+                (30, "30 s".to_owned()),
+                (60, "1 min".to_owned()),
+                (300, "5 min".to_owned()),
+            ]
+        );
+        assert_eq!(
+            clear_after_options(45),
+            [
+                (0, "Never".to_owned()),
+                (30, "30 s".to_owned()),
+                (45, "45 s".to_owned()),
+                (60, "1 min".to_owned()),
+                (300, "5 min".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn window_size_options_include_a_custom_size() {
+        assert_eq!(
+            window_size_options((750., 480.)),
+            [
+                ((620., 420.), "Small".to_owned()),
+                ((750., 480.), "Default".to_owned()),
+                ((900., 600.), "Large".to_owned()),
+                ((1100., 680.), "Wide".to_owned()),
+            ]
+        );
+        let options = window_size_options((768., 500.));
+        assert_eq!(options.len(), 5);
+        assert_eq!(options.last(), Some(&((768., 500.), "768×500".to_owned())));
+    }
+
+    #[test]
+    fn font_scale_options_map_scales_to_percent() {
+        assert_eq!(
+            font_scale_options(1.0),
+            [
+                (0.9, "90%".to_owned()),
+                (1.0, "100%".to_owned()),
+                (1.15, "115%".to_owned()),
+                (1.3, "130%".to_owned()),
+            ]
+        );
+        assert_eq!(
+            font_scale_options(1.05),
+            [
+                (0.9, "90%".to_owned()),
+                (1.0, "100%".to_owned()),
+                (1.05, "105%".to_owned()),
+                (1.15, "115%".to_owned()),
+                (1.3, "130%".to_owned()),
+            ]
+        );
     }
 }

@@ -1,5 +1,5 @@
 //! Snippets, quicklinks and aliases, edited in the settings window.
-use std::rc::Rc;
+use std::{path::PathBuf, rc::Rc};
 
 use snap_core::config::{Alias, Config, Quicklink, Snippet};
 use zgx::{
@@ -11,6 +11,7 @@ use zgx::{
 };
 
 use crate::{
+    i18n::{t, t_args},
     settings::{EDGE, Settings, hint_text, plain_button, section as settings_section, setting_row},
     theme,
     ui::CLEAR,
@@ -23,6 +24,10 @@ pub(crate) struct Library {
     snippets: Vec<Snippet>,
     quicklinks: Vec<Quicklink>,
     aliases: Vec<Alias>,
+    web_searches: Vec<Quicklink>,
+    file_roots: Vec<PathBuf>,
+    file_excludes: Vec<PathBuf>,
+    excluded_apps: Vec<String>,
 }
 
 impl Library {
@@ -31,6 +36,10 @@ impl Library {
             snippets: config.snippets.clone(),
             quicklinks: config.quicklinks.clone(),
             aliases: config.aliases.clone(),
+            web_searches: config.web_searches.clone(),
+            file_roots: config.file_roots.clone(),
+            file_excludes: config.file_excludes.clone(),
+            excluded_apps: config.clipboard.excluded_apps.clone(),
         }
     }
 
@@ -44,6 +53,25 @@ impl Library {
                 .map(Entry::Quicklink)
                 .collect(),
             Kind::Alias => self.aliases.iter().cloned().map(Entry::Alias).collect(),
+            Kind::WebSearch => self
+                .web_searches
+                .iter()
+                .cloned()
+                .map(Entry::WebSearch)
+                .collect(),
+            Kind::Folder => self.file_roots.iter().cloned().map(Entry::Folder).collect(),
+            Kind::ExcludedFolder => self
+                .file_excludes
+                .iter()
+                .cloned()
+                .map(Entry::ExcludedFolder)
+                .collect(),
+            Kind::SkippedApp => self
+                .excluded_apps
+                .iter()
+                .cloned()
+                .map(Entry::SkippedApp)
+                .collect(),
         }
     }
 }
@@ -53,6 +81,10 @@ pub(crate) enum Kind {
     Snippet,
     Quicklink,
     Alias,
+    WebSearch,
+    Folder,
+    ExcludedFolder,
+    SkippedApp,
 }
 
 impl Kind {
@@ -61,6 +93,10 @@ impl Kind {
             Self::Snippet => "Snippets",
             Self::Quicklink => "Quicklinks",
             Self::Alias => "Aliases",
+            Self::WebSearch => "Web searches",
+            Self::Folder => "Search folders",
+            Self::ExcludedFolder => "Excluded folders",
+            Self::SkippedApp => "Clipboard skip apps",
         }
     }
 
@@ -69,6 +105,10 @@ impl Kind {
             Self::Snippet => "a snippet",
             Self::Quicklink => "a quicklink",
             Self::Alias => "an alias",
+            Self::WebSearch => "a web search",
+            Self::Folder => "a search folder",
+            Self::ExcludedFolder => "an excluded folder",
+            Self::SkippedApp => "a skipped app",
         }
     }
 
@@ -77,13 +117,19 @@ impl Kind {
             Self::Snippet => "Add snippet",
             Self::Quicklink => "Add quicklink",
             Self::Alias => "Add alias",
+            Self::WebSearch => "Add web search",
+            Self::Folder => "Add folder",
+            Self::ExcludedFolder => "Add exclusion",
+            Self::SkippedApp => "Add app",
         }
     }
 
     fn name_label(self) -> &'static str {
         match self {
-            Self::Snippet | Self::Quicklink => "Name",
+            Self::Snippet | Self::Quicklink | Self::WebSearch => "Name",
             Self::Alias => "Alias",
+            Self::Folder | Self::ExcludedFolder => "Folder",
+            Self::SkippedApp => "App",
         }
     }
 
@@ -92,7 +138,14 @@ impl Kind {
             Self::Snippet => "Text",
             Self::Quicklink => "Link or path",
             Self::Alias => "Title",
+            Self::WebSearch => "Search link or URL",
+            Self::Folder | Self::ExcludedFolder => "Folder",
+            Self::SkippedApp => "App",
         }
+    }
+
+    fn is_single_field(self) -> bool {
+        matches!(self, Self::Folder | Self::ExcludedFolder | Self::SkippedApp)
     }
 }
 
@@ -101,6 +154,10 @@ pub(crate) enum Entry {
     Snippet(Snippet),
     Quicklink(Quicklink),
     Alias(Alias),
+    WebSearch(Quicklink),
+    Folder(PathBuf),
+    ExcludedFolder(PathBuf),
+    SkippedApp(String),
 }
 
 impl Entry {
@@ -109,22 +166,33 @@ impl Entry {
             Self::Snippet(_) => Kind::Snippet,
             Self::Quicklink(_) => Kind::Quicklink,
             Self::Alias(_) => Kind::Alias,
+            Self::WebSearch(_) => Kind::WebSearch,
+            Self::Folder(_) => Kind::Folder,
+            Self::ExcludedFolder(_) => Kind::ExcludedFolder,
+            Self::SkippedApp(_) => Kind::SkippedApp,
         }
     }
 
-    fn name(&self) -> &str {
+    fn name(&self) -> String {
         match self {
-            Self::Snippet(snippet) => &snippet.name,
-            Self::Quicklink(quicklink) => &quicklink.name,
-            Self::Alias(alias) => &alias.alias,
+            Self::Snippet(snippet) => snippet.name.clone(),
+            Self::Quicklink(quicklink) => quicklink.name.clone(),
+            Self::Alias(alias) => alias.alias.clone(),
+            Self::WebSearch(link) => link.name.clone(),
+            Self::Folder(path) | Self::ExcludedFolder(path) => path.display().to_string(),
+            Self::SkippedApp(app) => app.clone(),
         }
     }
 
-    fn detail(&self) -> &str {
+    fn detail(&self) -> String {
         match self {
-            Self::Snippet(snippet) => &snippet.text,
-            Self::Quicklink(quicklink) => &quicklink.target,
-            Self::Alias(alias) => &alias.title,
+            Self::Snippet(snippet) => snippet.text.clone(),
+            Self::Quicklink(quicklink) => quicklink.target.clone(),
+            Self::Alias(alias) => alias.title.clone(),
+            Self::WebSearch(link) => link.target.clone(),
+            Self::Folder(_) => t("Searched by Search Files."),
+            Self::ExcludedFolder(_) => t("Left out of file search."),
+            Self::SkippedApp(_) => t("Clipboard history ignores this app."),
         }
     }
 }
@@ -150,13 +218,27 @@ fn find_entry(config: &Config, kind: Kind, original: &Entry) -> Option<usize> {
         (Kind::Alias, Entry::Alias(target)) => {
             config.aliases.iter().position(|alias| alias == target)
         }
+        (Kind::WebSearch, Entry::WebSearch(target)) => {
+            config.web_searches.iter().position(|link| link == target)
+        }
+        (Kind::Folder, Entry::Folder(target)) => {
+            config.file_roots.iter().position(|path| path == target)
+        }
+        (Kind::ExcludedFolder, Entry::ExcludedFolder(target)) => {
+            config.file_excludes.iter().position(|path| path == target)
+        }
+        (Kind::SkippedApp, Entry::SkippedApp(target)) => config
+            .clipboard
+            .excluded_apps
+            .iter()
+            .position(|app| app == target),
         _ => None,
     }
 }
 
 fn delete_entry(config: &mut Config, entry: &Entry) -> Result<(), String> {
     let kind = entry.kind();
-    let index = find_entry(config, kind, entry).ok_or_else(|| STALE.to_owned())?;
+    let index = find_entry(config, kind, entry).ok_or_else(|| t(STALE))?;
     match kind {
         Kind::Snippet => {
             config.snippets.remove(index);
@@ -166,6 +248,18 @@ fn delete_entry(config: &mut Config, entry: &Entry) -> Result<(), String> {
         }
         Kind::Alias => {
             config.aliases.remove(index);
+        }
+        Kind::WebSearch => {
+            config.web_searches.remove(index);
+        }
+        Kind::Folder => {
+            config.file_roots.remove(index);
+        }
+        Kind::ExcludedFolder => {
+            config.file_excludes.remove(index);
+        }
+        Kind::SkippedApp => {
+            config.clipboard.excluded_apps.remove(index);
         }
     }
     Ok(())
@@ -178,21 +272,23 @@ fn save_entry(
     detail: &str,
 ) -> Result<(), String> {
     let index = match &editing.original {
-        Some(original) => {
-            Some(find_entry(config, editing.kind, original).ok_or_else(|| STALE.to_owned())?)
-        }
+        Some(original) => Some(find_entry(config, editing.kind, original).ok_or_else(|| t(STALE))?),
         None => None,
     };
     let name = name.trim();
+    let kind = editing.kind;
     if name.is_empty() {
-        return Err("Give it a name.".to_owned());
+        return Err(t(match kind {
+            Kind::Folder | Kind::ExcludedFolder => "Enter a folder path.",
+            Kind::SkippedApp => "Enter an app name.",
+            _ => "Give it a name.",
+        }));
     }
     let trimmed = detail.trim();
-    let kind = editing.kind;
     match kind {
         Kind::Snippet => {
             if trimmed.is_empty() {
-                return Err("Enter the text to paste.".to_owned());
+                return Err(t("Enter the text to paste."));
             }
             if config
                 .snippets
@@ -200,7 +296,7 @@ fn save_entry(
                 .enumerate()
                 .any(|(slot, snippet)| Some(slot) != index && same_name(&snippet.name, name))
             {
-                return Err(format!("There is already {} called {name}.", kind.noun()));
+                return Err(duplicate_name(kind, name));
             }
             let snippet = Snippet {
                 name: name.to_owned(),
@@ -213,7 +309,7 @@ fn save_entry(
         }
         Kind::Quicklink => {
             if trimmed.is_empty() {
-                return Err("Enter a link or path.".to_owned());
+                return Err(t("Enter a link or path."));
             }
             if config
                 .quicklinks
@@ -221,7 +317,7 @@ fn save_entry(
                 .enumerate()
                 .any(|(slot, link)| Some(slot) != index && same_name(&link.name, name))
             {
-                return Err(format!("There is already {} called {name}.", kind.noun()));
+                return Err(duplicate_name(kind, name));
             }
             let link = Quicklink {
                 name: name.to_owned(),
@@ -234,7 +330,7 @@ fn save_entry(
         }
         Kind::Alias => {
             if trimmed.is_empty() {
-                return Err("Give it a name.".to_owned());
+                return Err(t("Give it a name."));
             }
             if config
                 .aliases
@@ -242,7 +338,7 @@ fn save_entry(
                 .enumerate()
                 .any(|(slot, alias)| Some(slot) != index && same_name(&alias.alias, name))
             {
-                return Err(format!("There is already {} called {name}.", kind.noun()));
+                return Err(duplicate_name(kind, name));
             }
             let alias = Alias {
                 alias: name.to_owned(),
@@ -253,8 +349,79 @@ fn save_entry(
                 None => config.aliases.push(alias),
             }
         }
+        Kind::WebSearch => {
+            if trimmed.is_empty() {
+                return Err(t("Enter a link or URL."));
+            }
+            if !trimmed.contains("{query}") {
+                return Err(t("Add {query} where the search terms go."));
+            }
+            if config
+                .web_searches
+                .iter()
+                .enumerate()
+                .any(|(slot, link)| Some(slot) != index && same_name(&link.name, name))
+            {
+                return Err(duplicate_name(kind, name));
+            }
+            let link = Quicklink {
+                name: name.to_owned(),
+                target: trimmed.to_owned(),
+            };
+            match index {
+                Some(index) => config.web_searches[index] = link,
+                None => config.web_searches.push(link),
+            }
+        }
+        Kind::Folder => {
+            if config.file_roots.iter().enumerate().any(|(slot, path)| {
+                Some(slot) != index && same_name(path.to_string_lossy().as_ref(), name)
+            }) {
+                return Err(t("That folder is already searched."));
+            }
+            let path = PathBuf::from(name);
+            match index {
+                Some(index) => config.file_roots[index] = path,
+                None => config.file_roots.push(path),
+            }
+        }
+        Kind::ExcludedFolder => {
+            if config.file_excludes.iter().enumerate().any(|(slot, path)| {
+                Some(slot) != index && same_name(path.to_string_lossy().as_ref(), name)
+            }) {
+                return Err(t("That folder is already excluded."));
+            }
+            let path = PathBuf::from(name);
+            match index {
+                Some(index) => config.file_excludes[index] = path,
+                None => config.file_excludes.push(path),
+            }
+        }
+        Kind::SkippedApp => {
+            if config
+                .clipboard
+                .excluded_apps
+                .iter()
+                .enumerate()
+                .any(|(slot, app)| Some(slot) != index && same_name(app, name))
+            {
+                return Err(t("That app is already skipped."));
+            }
+            let app = name.to_owned();
+            match index {
+                Some(index) => config.clipboard.excluded_apps[index] = app,
+                None => config.clipboard.excluded_apps.push(app),
+            }
+        }
     }
     Ok(())
+}
+
+fn duplicate_name(kind: Kind, name: &str) -> String {
+    t_args(
+        "There is already {noun} called {name}.",
+        &[("noun", &t(kind.noun())), ("name", name)],
+    )
 }
 
 pub fn section(settings: Rc<Settings>) -> View {
@@ -273,6 +440,10 @@ fn cards(settings: Rc<Settings>, library: &Library, editing: Option<&Editing>) -
         .child(card(&settings, Kind::Snippet, library, editing))
         .child(card(&settings, Kind::Quicklink, library, editing))
         .child(card(&settings, Kind::Alias, library, editing))
+        .child(card(&settings, Kind::WebSearch, library, editing))
+        .child(card(&settings, Kind::Folder, library, editing))
+        .child(card(&settings, Kind::ExcludedFolder, library, editing))
+        .child(card(&settings, Kind::SkippedApp, library, editing))
         .on_event(move |cx| {
             if cx.phase == EventPhase::Capture || cx.default_prevented() {
                 return;
@@ -293,7 +464,12 @@ fn cards(settings: Rc<Settings>, library: &Library, editing: Option<&Editing>) -
 
 fn card(settings: &Rc<Settings>, kind: Kind, library: &Library, editing: Option<&Editing>) -> View {
     let entries = library.entries(kind);
-    let mut rows = Vec::with_capacity(entries.len() + 2);
+    let mut rows = Vec::with_capacity(entries.len() + 3);
+    if kind == Kind::SkippedApp {
+        rows.push(row().w_full().px(16.).py(12.).child(hint_text(text(t(
+            "Process names like keepass.exe. Clips copied from them are not saved.",
+        )))));
+    }
     for entry in entries {
         let here = editing.is_some_and(|editing| {
             editing.kind == kind && editing.original.as_ref() == Some(&entry)
@@ -319,33 +495,57 @@ fn entry_row(settings: &Rc<Settings>, entry: &Entry) -> View {
     let edit = plain_button("Edit", move || begin_edit(&edit_settings, &edit_entry));
     let delete = delete_button(settings.clone(), entry.clone());
     let controls = row().gap(8.).items_center().child(edit).child(delete);
-    let detail = hint_text(text(entry.detail().to_owned())).truncate();
-    setting_row(entry.name(), Some(detail), controls)
+    let detail = hint_text(text(entry.detail())).truncate();
+    setting_row(&entry.name(), Some(detail), controls)
 }
 
 fn editor(settings: &Rc<Settings>, kind: Kind) -> View {
-    let mut fields = column()
-        .w_full()
-        .gap(12.)
-        .px(16.)
-        .pb(16.)
-        .child(input(
+    let mut fields = column().w_full().gap(12.).px(16.).pb(16.);
+    if kind.is_single_field() {
+        let placeholder = match kind {
+            Kind::Folder => "C:\\Projects",
+            Kind::ExcludedFolder => "C:\\Windows",
+            Kind::SkippedApp => "keepass.exe",
+            Kind::Snippet | Kind::Quicklink | Kind::Alias | Kind::WebSearch => "",
+        };
+        fields = fields.child(input(
+            kind.name_label(),
+            settings.entry_name.clone(),
+            placeholder,
+        ));
+    } else {
+        fields = fields.child(input(
             kind.name_label(),
             settings.entry_name.clone(),
             kind.name_label(),
-        ))
-        .child(match kind {
-            Kind::Snippet => text_area_input(
+        ));
+        let detail = match kind {
+            Kind::Snippet => Some(text_area_input(
                 kind.detail_label(),
                 settings.entry_detail.clone(),
                 kind.detail_label(),
-            ),
-            Kind::Quicklink | Kind::Alias => input(
+            )),
+            Kind::Quicklink => Some(input(
                 kind.detail_label(),
                 settings.entry_detail.clone(),
+                "https://… or C:\\…",
+            )),
+            Kind::Alias => Some(input(
                 kind.detail_label(),
-            ),
-        });
+                settings.entry_detail.clone(),
+                "App or command title",
+            )),
+            Kind::WebSearch => Some(input(
+                kind.detail_label(),
+                settings.entry_detail.clone(),
+                "https://example.com/search?q={query}",
+            )),
+            Kind::Folder | Kind::ExcludedFolder | Kind::SkippedApp => None,
+        };
+        if let Some(detail) = detail {
+            fields = fields.child(detail);
+        }
+    }
     if kind == Kind::Alias {
         let hint_settings = settings.clone();
         // In a row of its own, or it comes after the buttons.
@@ -362,7 +562,17 @@ fn editor(settings: &Rc<Settings>, kind: Kind) -> View {
                         .is_none())
                 .then_some(())
             },
-            move |(), _| hint_text(text("No app or command has this name yet.")),
+            move |(), _| hint_text(text(t("No app or command has this name yet."))),
+        ));
+    } else if kind == Kind::WebSearch {
+        let hint_settings = settings.clone();
+        fields = fields.child(column().w_full().child_when(
+            move || {
+                let target = hint_settings.entry_detail.get();
+                let target = target.trim();
+                (!target.is_empty() && !target.contains("{query}")).then_some(())
+            },
+            move |(), _| hint_text(text(t("Add {query} where the search terms go."))),
         ));
     }
     let save_settings = settings.clone();
@@ -384,27 +594,27 @@ fn editor(settings: &Rc<Settings>, kind: Kind) -> View {
 }
 
 fn input(label: &str, value: Signal<String>, placeholder: &str) -> View {
-    text_input(label.to_owned(), value)
-        .placeholder(placeholder.to_owned())
+    text_input(t(label), value)
+        .placeholder(t(placeholder))
         .w_full()
         .h(38.)
         .px(10.)
         .rounded(10.)
-        .text_size(13.)
+        .text_size(theme::text_size(13.))
         .bg(CLEAR)
         .border(1.)
         .border_color(tok::BORDER_STRONG)
 }
 
 fn text_area_input(label: &str, value: Signal<String>, placeholder: &str) -> View {
-    text_area(label.to_owned(), value)
-        .placeholder(placeholder.to_owned())
+    text_area(t(label), value)
+        .placeholder(t(placeholder))
         .w_full()
         .h(120.)
         .px(10.)
         .py(8.)
         .rounded(10.)
-        .text_size(13.)
+        .text_size(theme::text_size(13.))
         .line_height(18.)
         .bg(CLEAR)
         .border(1.)
@@ -426,7 +636,7 @@ fn delete_button(settings: Rc<Settings>, entry: Entry) -> View {
         .border(1.)
         .bg(CLEAR)
         .hover(|s| s.bg(theme::wash()))
-        .text_size(13.)
+        .text_size(theme::text_size(13.))
         .font_weight(500)
         .reactive_style(move || {
             if style_settings.deleting.get().as_ref() == Some(&style_entry) {
@@ -442,9 +652,9 @@ fn delete_button(settings: Rc<Settings>, entry: Entry) -> View {
         .on_click(move || click_delete(&settings, entry.clone()))
         .child(text_signal(move || {
             if label_settings.deleting.get().as_ref() == Some(&label_entry) {
-                "Delete?".to_owned()
+                t("Delete?")
             } else {
-                "Delete".to_owned()
+                t("Delete")
             }
         }))
 }
@@ -452,8 +662,8 @@ fn delete_button(settings: Rc<Settings>, entry: Entry) -> View {
 fn begin_edit(settings: &Settings, entry: &Entry) {
     settings.accept(Ok(()));
     settings.deleting.set(None);
-    settings.entry_name.set(entry.name().to_owned());
-    settings.entry_detail.set(entry.detail().to_owned());
+    settings.entry_name.set(entry.name());
+    settings.entry_detail.set(entry.detail());
     settings.editing.set(Some(Editing {
         kind: entry.kind(),
         original: Some(entry.clone()),
@@ -533,7 +743,7 @@ fn click_delete(settings: &Settings, entry: Entry) {
 
 /// Lists what the file has now. After an edit by hand, the app's own copy
 /// would offer an entry that can't be saved over until it reloads.
-fn refresh_library(settings: &Settings) {
+pub(crate) fn refresh_library(settings: &Settings) {
     settings
         .library
         .set(Library::from_config(&settings.app.saved_config()));
@@ -691,5 +901,109 @@ mod tests {
             Err(STALE.to_owned())
         );
         assert_eq!(config, before);
+    }
+
+    #[test]
+    fn web_searches_need_a_query_and_a_unique_name() {
+        let mut config = Config::default();
+        let editing = Editing {
+            kind: Kind::WebSearch,
+            original: None,
+        };
+        assert_eq!(
+            save_entry(&mut config, &editing, "Maps", "https://maps.example/?q="),
+            Err("Add {query} where the search terms go.".to_owned())
+        );
+        assert_eq!(
+            save_entry(&mut config, &editing, "Maps", ""),
+            Err("Enter a link or URL.".to_owned())
+        );
+        save_entry(
+            &mut config,
+            &editing,
+            "Maps",
+            " https://maps.example/?q={query} ",
+        )
+        .unwrap();
+        assert!(config
+            .web_searches
+            .iter()
+            .any(|link| link.name == "Maps" && link.target == "https://maps.example/?q={query}"));
+        assert_eq!(
+            save_entry(&mut config, &editing, "google", "https://x/?q={query}"),
+            Err("There is already a web search called google.".to_owned())
+        );
+    }
+
+    #[test]
+    fn folders_and_exclusions_are_trimmed_unique_and_deletable() {
+        let mut config = Config::default();
+        let folder = Editing {
+            kind: Kind::Folder,
+            original: None,
+        };
+        assert_eq!(
+            save_entry(&mut config, &folder, "  ", ""),
+            Err("Enter a folder path.".to_owned())
+        );
+        save_entry(&mut config, &folder, "  C:\\Projects  ", "").unwrap();
+        assert_eq!(config.file_roots, [PathBuf::from("C:\\Projects")]);
+        assert_eq!(
+            save_entry(&mut config, &folder, "c:\\projects", ""),
+            Err("That folder is already searched.".to_owned())
+        );
+        let edit = Editing {
+            kind: Kind::Folder,
+            original: Some(Entry::Folder(PathBuf::from("C:\\Projects"))),
+        };
+        save_entry(&mut config, &edit, "D:\\Work", "").unwrap();
+        assert_eq!(config.file_roots, [PathBuf::from("D:\\Work")]);
+        delete_entry(&mut config, &Entry::Folder(PathBuf::from("D:\\Work"))).unwrap();
+        assert!(config.file_roots.is_empty());
+
+        let excluded = Editing {
+            kind: Kind::ExcludedFolder,
+            original: None,
+        };
+        assert_eq!(
+            save_entry(&mut config, &excluded, "", ""),
+            Err("Enter a folder path.".to_owned())
+        );
+        save_entry(&mut config, &excluded, "C:\\Cache", "").unwrap();
+        assert_eq!(
+            save_entry(&mut config, &excluded, "c:\\cache", ""),
+            Err("That folder is already excluded.".to_owned())
+        );
+        delete_entry(
+            &mut config,
+            &Entry::ExcludedFolder(PathBuf::from("C:\\Cache")),
+        )
+        .unwrap();
+        assert!(config.file_excludes.is_empty());
+    }
+
+    #[test]
+    fn skipped_apps_are_trimmed_unique_ignoring_case() {
+        let mut config = Config::default();
+        let app = Editing {
+            kind: Kind::SkippedApp,
+            original: None,
+        };
+        assert_eq!(
+            save_entry(&mut config, &app, "  ", ""),
+            Err("Enter an app name.".to_owned())
+        );
+        save_entry(&mut config, &app, " Keepass.exe ", "").unwrap();
+        assert_eq!(config.clipboard.excluded_apps, ["Keepass.exe"]);
+        assert_eq!(
+            save_entry(&mut config, &app, "keepass.EXE", ""),
+            Err("That app is already skipped.".to_owned())
+        );
+        let edit = Editing {
+            kind: Kind::SkippedApp,
+            original: Some(Entry::SkippedApp("Keepass.exe".to_owned())),
+        };
+        save_entry(&mut config, &edit, "1password.exe", "").unwrap();
+        assert_eq!(config.clipboard.excluded_apps, ["1password.exe"]);
     }
 }

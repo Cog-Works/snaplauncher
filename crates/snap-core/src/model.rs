@@ -56,6 +56,10 @@ pub enum Glyph {
     Lock,
     /// Power or session command.
     Power,
+    /// Running process.
+    Process,
+    /// Recent calculator answer or history entry.
+    History,
     /// Exit the launcher.
     Quit,
     /// Search field or command.
@@ -112,6 +116,58 @@ pub enum Effect {
     CloseWindow(isize),
     /// Terminate the process that owns the given native window.
     EndTask(isize),
+    /// Terminate a process by its process ID.
+    EndProcess(u32),
+    /// Move a path to the Recycle Bin.
+    RecyclePath(PathBuf),
+    /// Open the "Open with" chooser for a path.
+    OpenWith(PathBuf),
+    /// Copy saved files back to the clipboard, then paste them.
+    PasteFiles(Arc<[PathBuf]>),
+    /// Move the paths to a folder the user chooses.
+    MovePathsTo(Arc<[PathBuf]>),
+    /// Copy the paths to a folder the user chooses.
+    CopyPathsTo(Arc<[PathBuf]>),
+    /// Copy the paths to the clipboard as files.
+    CopyPaths(Arc<[PathBuf]>),
+    /// Compress the paths into an archive.
+    CompressPaths(Arc<[PathBuf]>),
+    /// Minimize the given native window.
+    MinimizeWindow(isize),
+    /// Toggle always-on-top for the given native window.
+    ToggleAlwaysOnTop(isize),
+    /// Toggle full-screen for the given native window.
+    ToggleFullScreen(isize),
+    /// Move the given native window to a display by index.
+    MoveWindowToDisplay(isize, usize),
+    /// Edit a clipboard history entry's text.
+    EditClip(u64),
+    /// Restore the most recently deleted clipboard entries.
+    RestoreClips,
+    /// Pin or unpin a launcher item by its stable ID.
+    TogglePinned {
+        /// The item's stable ID.
+        id: Arc<str>,
+        /// The item's display title.
+        title: Arc<str>,
+    },
+    /// Download and install a launcher update.
+    InstallUpdate {
+        /// Release page or download URL.
+        url: String,
+        /// Optional expected SHA-256 digest.
+        digest: Option<String>,
+    },
+    /// Write a backup of settings and history.
+    ExportBackup,
+    /// Restore settings and history from a backup.
+    ImportBackup,
+    /// Reset all settings to their defaults.
+    ResetSettings,
+    /// Open the plugins folder in Explorer.
+    OpenPluginsFolder,
+    /// Synchronize settings and history now.
+    SyncNow,
     /// Places the window that was in front before the launcher.
     Place(Placement),
     /// Goes to another view, keeping the launcher open.
@@ -157,6 +213,12 @@ pub enum View {
     Emoji,
     /// A script's arguments, progress or output.
     Script,
+    /// A snippet's prompts before it is pasted.
+    Prompt,
+    /// Running processes.
+    Processes,
+    /// Recent calculator answers.
+    CalcHistory,
 }
 
 /// System operations supported by the launcher.
@@ -180,6 +242,18 @@ pub enum SystemCommand {
     VolumeDown,
     /// Toggle audio output mute.
     ToggleMute,
+    /// Turn the display off.
+    DisplayOff,
+    /// Increase display brightness.
+    BrightnessUp,
+    /// Decrease display brightness.
+    BrightnessDown,
+    /// Toggle Wi-Fi.
+    ToggleWifi,
+    /// Toggle Bluetooth.
+    ToggleBluetooth,
+    /// Toggle the night light.
+    ToggleNightLight,
 }
 
 /// Window layout relative to the display's usable work area.
@@ -246,4 +320,17 @@ pub struct OpenWindow {
     pub title: String,
     /// Owning executable, also used to match queries.
     pub exe: PathBuf,
+}
+
+/// A running process, as the processes view shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessEntry {
+    /// Process ID.
+    pub pid: u32,
+    /// Executable name.
+    pub name: String,
+    /// Main window title, empty when there is none.
+    pub title: String,
+    /// Resident memory in megabytes.
+    pub memory_mb: u64,
 }

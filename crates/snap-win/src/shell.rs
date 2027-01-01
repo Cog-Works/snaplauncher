@@ -1,14 +1,14 @@
 //! Opening things, and where the app keeps its own.
 use core::ffi::c_void;
 use snap_core::config::LocalTime;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc::Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
@@ -30,10 +30,17 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
 };
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPEN_FILENAME_FLAGS, OPENFILENAMEW,
+};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    FOLDERID_RoamingAppData, ILCreateFromPathW, ILFree, KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI,
-    SHELLEXECUTEINFOW, SHGetKnownFolderPath, SHOpenFolderAndSelectItems, ShellExecuteExW,
+    BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, FO_DELETE, FOF_ALLOWUNDO,
+    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOLDERID_RoamingAppData, ILCreateFromPathW,
+    ILFree, KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI, SHBrowseForFolderW, SHELLEXECUTEINFOW,
+    SHFILEOPSTRUCTW, SHFileOperationW, SHGetKnownFolderPath, SHGetPathFromIDListW,
+    SHOpenFolderAndSelectItems, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, SW_SHOWNORMAL};
 use windows::core::{GUID, HRESULT, HSTRING, PCWSTR, PWSTR};
@@ -73,6 +80,17 @@ const WAIT_POLL: Duration = Duration::from_millis(10);
 /// running can hold the pipes open for as long as it lives.
 const LATE_OUTPUT: Duration = Duration::from_millis(500);
 
+/// Options for running a script file.
+#[derive(Clone, Debug, Default)]
+pub struct ScriptOptions {
+    /// Positional arguments passed to the script.
+    pub arguments: Vec<String>,
+    /// Working directory for the script process.
+    pub working_dir: Option<PathBuf>,
+    /// Extra environment variables to set for the script process.
+    pub environment: Vec<(String, String)>,
+}
+
 /// Runs a script command without a console window: .ps1 by powershell
 /// (-NoProfile -ExecutionPolicy Bypass -File), .py by py, .js by node,
 /// .bat/.cmd/.exe directly. Doesn't wait.
@@ -81,10 +99,18 @@ pub fn run_script(path: &Path, args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-/// Builds the command for a script file. .bat/.cmd with arguments are launched
-/// directly so the standard library escapes them; without arguments they keep
-/// the explicit cmd.exe line, which accepts every path. Never opens a console.
-fn script_command(path: &Path, args: &[String]) -> io::Result<Command> {
+/// Runs a script command with options, without a console window. Doesn't wait.
+pub fn run_script_with(path: &Path, options: &ScriptOptions) -> io::Result<()> {
+    script_command_with(path, options)?.spawn()?;
+    Ok(())
+}
+
+/// Builds the command for a script file with its working directory and
+/// environment applied. .bat/.cmd with arguments are launched directly so the
+/// standard library escapes them; without arguments they keep the explicit
+/// cmd.exe line, which accepts every path. Never opens a console.
+pub fn script_command_with(path: &Path, options: &ScriptOptions) -> io::Result<Command> {
+    let args = &options.arguments;
     let extension = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -133,7 +159,27 @@ fn script_command(path: &Path, args: &[String]) -> io::Result<Command> {
         }
     };
     command.creation_flags(CREATE_NO_WINDOW.0);
+    apply_script_options(&mut command, options);
     Ok(command)
+}
+
+fn script_command(path: &Path, args: &[String]) -> io::Result<Command> {
+    script_command_with(
+        path,
+        &ScriptOptions {
+            arguments: args.to_vec(),
+            ..ScriptOptions::default()
+        },
+    )
+}
+
+fn apply_script_options(command: &mut Command, options: &ScriptOptions) {
+    if let Some(dir) = &options.working_dir {
+        command.current_dir(dir);
+    }
+    for (name, value) in &options.environment {
+        command.env(name, value);
+    }
 }
 
 fn batch_command_line(path: &Path) -> OsString {
@@ -204,13 +250,44 @@ pub struct RunningScript {
 impl RunningScript {
     /// Starts a script with the same command rules as `run_script`, piping output.
     pub fn start(path: &Path, args: &[String]) -> io::Result<Self> {
+        Self::start_with(
+            path,
+            &ScriptOptions {
+                arguments: args.to_vec(),
+                ..ScriptOptions::default()
+            },
+        )
+    }
+
+    /// Starts a script with options, piping output.
+    pub fn start_with(path: &Path, options: &ScriptOptions) -> io::Result<Self> {
+        Self::spawn(path, options, None)
+    }
+
+    /// Starts a script with options, piping output and forwarding every raw
+    /// chunk read from stdout and stderr to `chunks`.
+    pub fn start_streaming(
+        path: &Path,
+        options: &ScriptOptions,
+        chunks: Sender<Vec<u8>>,
+    ) -> io::Result<Self> {
+        Self::spawn(path, options, Some(chunks))
+    }
+
+    fn spawn(
+        path: &Path,
+        options: &ScriptOptions,
+        chunks: Option<Sender<Vec<u8>>>,
+    ) -> io::Result<Self> {
         let powershell = path
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("ps1"));
         let mut command = if powershell {
-            powershell_utf8_command(path, args)
+            let mut command = powershell_utf8_command(path, &options.arguments);
+            apply_script_options(&mut command, options);
+            command
         } else {
-            script_command(path, args)?
+            script_command_with(path, options)?
         };
         command
             .stdin(Stdio::null())
@@ -236,9 +313,10 @@ impl RunningScript {
         let stdout_capture = Arc::new(Mutex::new(Capture::default()));
         let stderr_capture = Arc::new(Mutex::new(Capture::default()));
         let stdout_reader = Arc::clone(&stdout_capture);
-        let stdout_thread = thread::spawn(move || drain(stdout, &stdout_reader));
+        let stdout_chunks = chunks.clone();
+        let stdout_thread = thread::spawn(move || drain(stdout, &stdout_reader, stdout_chunks));
         let stderr_reader = Arc::clone(&stderr_capture);
-        let stderr_thread = thread::spawn(move || drain(stderr, &stderr_reader));
+        let stderr_thread = thread::spawn(move || drain(stderr, &stderr_reader, chunks));
         Ok(Self {
             child: Arc::new(Mutex::new(child)),
             job,
@@ -251,6 +329,14 @@ impl RunningScript {
 
     /// Waits for the script to exit and returns its combined output.
     pub fn wait(&self) -> ScriptOutput {
+        self.wait_timeout(None)
+    }
+
+    /// Waits up to `timeout` for the script to exit, killing it when the
+    /// timeout elapses, then returns its output.
+    pub fn wait_timeout(&self, timeout: Option<Duration>) -> ScriptOutput {
+        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        let mut timed_out = false;
         let code = loop {
             let exit = {
                 let mut child = lock(&self.child);
@@ -263,8 +349,21 @@ impl RunningScript {
             if let Some(code) = exit {
                 break code;
             }
-            thread::sleep(WAIT_POLL);
+            match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        timed_out = true;
+                        break None;
+                    }
+                    thread::sleep(WAIT_POLL.min(deadline - now));
+                }
+                None => thread::sleep(WAIT_POLL),
+            }
         };
+        if timed_out {
+            self.kill();
+        }
         self.join_readers();
         let stdout = lock(&self.stdout);
         let stderr = lock(&self.stderr);
@@ -339,7 +438,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn drain(mut reader: impl Read, capture: &Mutex<Capture>) {
+fn drain(mut reader: impl Read, capture: &Mutex<Capture>, chunks: Option<Sender<Vec<u8>>>) {
     let mut buffer = [0u8; READ_BUFFER_BYTES];
     loop {
         let read = match reader.read(&mut buffer) {
@@ -348,6 +447,9 @@ fn drain(mut reader: impl Read, capture: &Mutex<Capture>) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
+        if let Some(sender) = &chunks {
+            let _ = sender.send(buffer[..read].to_vec());
+        }
         let mut capture = lock(capture);
         let remaining = MAX_OUTPUT_BYTES.saturating_sub(capture.bytes.len());
         if read > remaining {
@@ -581,6 +683,271 @@ pub fn error_box(message: &str) {
     let _ = unsafe { MessageBoxW(None, &text, &caption, MB_OK | MB_ICONERROR) };
 }
 
+/// Opens the "Open with" dialog for `path`.
+pub fn open_with(path: &Path) -> io::Result<()> {
+    shell_execute(Some("openas"), &path.to_string_lossy(), None)
+}
+
+const ERROR_NOT_SAME_DEVICE: i32 = 17;
+
+/// Sends `paths` to the Recycle Bin without confirmation or error dialogs.
+pub fn recycle_paths(paths: &[PathBuf]) -> io::Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let _com = ComGuard::init().map_err(hresult_to_io)?;
+    let mut from: Vec<u16> = Vec::new();
+    for path in paths {
+        from.extend(path.as_os_str().encode_wide());
+        from.push(0);
+    }
+    from.push(0);
+    let mut operation = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR::from_raw(from.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        ..Default::default()
+    };
+    // SAFETY: `from` is a double-NUL-terminated UTF-16 list alive across the call.
+    let result = unsafe { SHFileOperationW(&mut operation) };
+    if result != 0 {
+        return Err(io::Error::from_raw_os_error(result));
+    }
+    if operation.fAnyOperationsAborted.as_bool() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "the operation was cancelled",
+        ));
+    }
+    Ok(())
+}
+
+/// Copies `path` into `dest_dir`, choosing a numbered name if the target exists.
+pub fn copy_to_folder(path: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
+    let target = destination_path(path, dest_dir)?;
+    std::fs::copy(path, &target)?;
+    Ok(target)
+}
+
+/// Moves `path` into `dest_dir`, copying and removing across volumes.
+pub fn move_to_folder(path: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
+    let target = destination_path(path, dest_dir)?;
+    match std::fs::rename(path, &target) {
+        Ok(()) => Ok(target),
+        Err(error) if error.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE) => {
+            std::fs::copy(path, &target)?;
+            std::fs::remove_file(path)?;
+            Ok(target)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn destination_path(path: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
+    let metadata = std::fs::metadata(dest_dir)?;
+    if !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the destination is not a folder",
+        ));
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the path has no file name"))?;
+    let direct = dest_dir.join(name);
+    if !direct.exists() {
+        return Ok(direct);
+    }
+    let mut number = 2u32;
+    loop {
+        let candidate = numbered_path(dest_dir, name, number);
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+        number += 1;
+    }
+}
+
+fn numbered_path(dir: &Path, file_name: &OsStr, number: u32) -> PathBuf {
+    let name = Path::new(file_name);
+    let mut numbered = OsString::new();
+    match (name.file_stem(), name.extension()) {
+        (Some(stem), Some(extension)) => {
+            numbered.push(stem);
+            numbered.push(format!(" ({number})."));
+            numbered.push(extension);
+        }
+        _ => {
+            numbered.push(file_name);
+            numbered.push(format!(" ({number})"));
+        }
+    }
+    dir.join(numbered)
+}
+
+/// Compresses `path` into a sibling `.zip` archive and returns the archive path.
+pub fn compress_zip(path: &Path) -> io::Result<PathBuf> {
+    let archive = unique_archive_path(path);
+    let script = compress_archive_command(path, &archive);
+    let status = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other("could not create the zip archive"));
+    }
+    Ok(archive)
+}
+
+fn unique_archive_path(path: &Path) -> PathBuf {
+    let mut number = 1u32;
+    loop {
+        let candidate = archive_path(path, number);
+        if !candidate.exists() {
+            return candidate;
+        }
+        number += 1;
+    }
+}
+
+fn archive_path(path: &Path, number: u32) -> PathBuf {
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let stem = path.file_stem().unwrap_or(path.as_os_str());
+    let mut name = OsString::from(stem);
+    if number > 1 {
+        name.push(format!(" ({number})"));
+    }
+    name.push(".zip");
+    parent.join(name)
+}
+
+fn compress_archive_command(source: &Path, archive: &Path) -> String {
+    let mut line = String::from("Compress-Archive -LiteralPath ");
+    push_powershell_literal(&mut line, &source.to_string_lossy());
+    line.push_str(" -DestinationPath ");
+    push_powershell_literal(&mut line, &archive.to_string_lossy());
+    line.push_str(" -Force");
+    line
+}
+
+/// Shows a folder picker; returns `None` when cancelled.
+pub fn pick_folder(title: &str) -> Option<PathBuf> {
+    let _com = ComGuard::init().ok()?;
+    let title = HSTRING::from(title);
+    let mut display = [0u16; 260];
+    let info = BROWSEINFOW {
+        pszDisplayName: PWSTR(display.as_mut_ptr()),
+        lpszTitle: PCWSTR::from_raw(title.as_ptr()),
+        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+        ..Default::default()
+    };
+    // SAFETY: info and its buffers stay alive for the duration of the dialog.
+    let pidl = unsafe { SHBrowseForFolderW(&info) };
+    if pidl.is_null() {
+        return None;
+    }
+    let mut buffer = [0u16; 260];
+    // SAFETY: pidl is valid and buffer holds the MAX_PATH output.
+    let ok = unsafe { SHGetPathFromIDListW(pidl, &mut buffer) }.as_bool();
+    // SAFETY: the PIDL came from SHBrowseForFolderW and is freed once here.
+    unsafe { CoTaskMemFree(Some(pidl as *const c_void)) };
+    if !ok {
+        return None;
+    }
+    path_from_wide_nul(&buffer)
+}
+
+/// Shows an Open File dialog; `filter` holds `description\0pattern` pairs
+/// separated by NULs, like Win32. Returns `None` when cancelled.
+pub fn pick_open_file(title: &str, filter: &str) -> Option<PathBuf> {
+    show_file_dialog(
+        title,
+        filter,
+        None,
+        OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        false,
+    )
+}
+
+/// Shows a Save File dialog; `filter` holds `description\0pattern` pairs
+/// separated by NULs, like Win32. Returns `None` when cancelled.
+pub fn pick_save_file(title: &str, filter: &str, default_ext: &str) -> Option<PathBuf> {
+    show_file_dialog(
+        title,
+        filter,
+        Some(default_ext),
+        OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR,
+        true,
+    )
+}
+
+fn show_file_dialog(
+    title: &str,
+    filter: &str,
+    default_ext: Option<&str>,
+    flags: OPEN_FILENAME_FLAGS,
+    save: bool,
+) -> Option<PathBuf> {
+    let _com = ComGuard::init().ok()?;
+    let title = HSTRING::from(title);
+    let filter = filter_wide(filter);
+    let extension = default_ext
+        .map(|ext| ext.strip_prefix('.').unwrap_or(ext))
+        .filter(|ext| !ext.is_empty())
+        .map(HSTRING::from);
+    let mut buffer = vec![0u16; 32_768];
+    let mut info = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: PCWSTR::from_raw(filter.as_ptr()),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(buffer.as_mut_ptr()),
+        nMaxFile: buffer.len() as u32,
+        lpstrTitle: PCWSTR::from_raw(title.as_ptr()),
+        Flags: flags,
+        lpstrDefExt: extension
+            .as_ref()
+            .map_or(PCWSTR::null(), |ext| PCWSTR::from_raw(ext.as_ptr())),
+        ..Default::default()
+    };
+    // SAFETY: every pointer in info references a live buffer for the dialog.
+    let chosen = unsafe {
+        if save {
+            GetSaveFileNameW(&mut info)
+        } else {
+            GetOpenFileNameW(&mut info)
+        }
+    };
+    if !chosen.as_bool() {
+        return None;
+    }
+    path_from_wide_nul(&buffer)
+}
+
+fn filter_wide(filter: &str) -> Vec<u16> {
+    let mut wide: Vec<u16> = filter.encode_utf16().collect();
+    while wide.last() == Some(&0) {
+        wide.pop();
+    }
+    wide.push(0);
+    wide.push(0);
+    wide
+}
+
+fn path_from_wide_nul(buffer: &[u16]) -> Option<PathBuf> {
+    let len = buffer
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(buffer.len());
+    if len == 0 {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&buffer[..len])))
+}
+
 pub(crate) struct ComGuard {
     uninit: bool,
 }
@@ -642,6 +1009,55 @@ impl Drop for CoTaskPwstr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_path_names_avoid_collisions() {
+        let source = Path::new(r"C:\work\notes.txt");
+        assert_eq!(archive_path(source, 1), Path::new(r"C:\work\notes.zip"));
+        assert_eq!(archive_path(source, 2), Path::new(r"C:\work\notes (2).zip"));
+    }
+
+    #[test]
+    fn compress_command_escapes_powershell_single_quotes() {
+        let source = Path::new(r"C:\it's\a.txt");
+        let archive = Path::new(r"C:\it's\a.zip");
+        let command = compress_archive_command(source, archive);
+        assert!(
+            command.contains(r"-LiteralPath 'C:\it''s\a.txt'"),
+            "{command}"
+        );
+        assert!(
+            command.contains(r"-DestinationPath 'C:\it''s\a.zip'"),
+            "{command}"
+        );
+    }
+
+    #[test]
+    fn numbered_path_inserts_before_extension() {
+        let dir = Path::new(r"C:\work");
+        assert_eq!(
+            numbered_path(dir, OsStr::new("a.txt"), 2),
+            Path::new(r"C:\work\a (2).txt")
+        );
+        assert_eq!(
+            numbered_path(dir, OsStr::new("a.tar.gz"), 3),
+            Path::new(r"C:\work\a.tar (3).gz")
+        );
+        assert_eq!(
+            numbered_path(dir, OsStr::new("notes"), 2),
+            Path::new(r"C:\work\notes (2)")
+        );
+    }
+
+    #[test]
+    fn filter_wide_is_double_nul_terminated() {
+        let wide = filter_wide("Text files\0*.txt\0Images\0*.png");
+        let expected: Vec<u16> = "Text files\0*.txt\0Images\0*.png\0\0"
+            .encode_utf16()
+            .collect();
+        assert_eq!(wide, expected);
+        assert_eq!(filter_wide("Text\0*.txt\0\0"), filter_wide("Text\0*.txt"));
+    }
 
     #[test]
     fn data_dir_ends_in_snaplauncher() {

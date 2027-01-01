@@ -15,6 +15,7 @@ pub mod icon;
 pub mod image;
 pub mod input;
 pub mod launcher;
+pub mod process;
 pub mod shell;
 pub mod system;
 pub mod window;

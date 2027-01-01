@@ -142,8 +142,10 @@ mod tests {
 /// A glyph tile's colours.
 pub fn glyph_tone(glyph: Glyph) -> Tone {
     match glyph {
-        Glyph::Calculator | Glyph::Clipboard | Glyph::Globe | Glyph::Link => Tone::Blue,
-        Glyph::Image | Glyph::Window => Tone::Lavender,
+        Glyph::Calculator | Glyph::Clipboard | Glyph::Globe | Glyph::History | Glyph::Link => {
+            Tone::Blue
+        }
+        Glyph::Image | Glyph::Process | Glyph::Window => Tone::Lavender,
         Glyph::Snippet | Glyph::Terminal => Tone::Green,
         Glyph::Emoji | Glyph::File | Glyph::Folder | Glyph::Search => Tone::Peach,
         Glyph::Command
@@ -209,6 +211,12 @@ fn glyph_source(glyph: Glyph) -> &'static str {
         Glyph::Power => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v9"/><path d="M6.5 6.5a8 8 0 1 0 11 0"/></svg>"##
         }
+        Glyph::Process => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2.5v3.5M15 2.5v3.5M9 18v3.5M15 18v3.5M2.5 9H6M2.5 15H6M18 9h3.5M18 15h3.5"/></svg>"##
+        }
+        Glyph::History => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1L3.5 8.5"/><path d="M3.5 4v4.5H8"/><path d="M12 7.5V12l3 2"/></svg>"##
+        }
         Glyph::Quit => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4H4v16h6M9 12h11M16 8l4 4-4 4"/></svg>"##
         }
@@ -266,22 +274,39 @@ pub enum Mark {
 /// An action's icon. `title` tells Unpin from Pin, which share an effect.
 pub fn effect_mark(effect: &Effect, title: &str) -> Mark {
     match effect {
-        Effect::Open(_) | Effect::Push(_) | Effect::Place(_) => Mark::Open,
+        Effect::Open(_) | Effect::Push(_) | Effect::Place(_) | Effect::OpenWith(_) => Mark::Open,
         Effect::OpenAsAdmin(_) => Mark::Shield,
-        Effect::Reveal(_) => Mark::Folder,
+        Effect::Reveal(_)
+        | Effect::MovePathsTo(_)
+        | Effect::CopyPathsTo(_)
+        | Effect::CompressPaths(_)
+        | Effect::OpenPluginsFolder => Mark::Folder,
         Effect::OpenUrl(_) => Mark::Globe,
-        Effect::Copy(_) | Effect::CopyImage(_) => Mark::Copy,
-        Effect::Paste(_) | Effect::PasteImage(_) => Mark::Paste,
-        Effect::RunScript(_) => Mark::Run,
-        Effect::System(SystemCommand::EmptyRecycleBin) | Effect::DeleteClip(_) => Mark::Trash,
-        Effect::System(_) | Effect::Quit | Effect::EndTask(_) => Mark::Power,
+        Effect::Copy(_) | Effect::CopyImage(_) | Effect::CopyPaths(_) | Effect::EditClip(_) => {
+            Mark::Copy
+        }
+        Effect::Paste(_) | Effect::PasteImage(_) | Effect::PasteFiles(_) => Mark::Paste,
+        Effect::RunScript(_) | Effect::InstallUpdate { .. } => Mark::Run,
+        Effect::System(SystemCommand::EmptyRecycleBin)
+        | Effect::DeleteClip(_)
+        | Effect::RecyclePath(_) => Mark::Trash,
+        Effect::System(_) | Effect::Quit | Effect::EndTask(_) | Effect::EndProcess(_) => {
+            Mark::Power
+        }
         Effect::FocusWindow(_) => Mark::Focus,
-        Effect::CloseWindow(_) => Mark::Close,
-        Effect::TogglePinClip(_) if title == "Unpin" => Mark::Unpin,
-        Effect::TogglePinClip(_) => Mark::Pin,
+        Effect::CloseWindow(_) | Effect::MinimizeWindow(_) => Mark::Close,
+        Effect::ToggleAlwaysOnTop(_) => Mark::Pin,
+        Effect::ToggleFullScreen(_) | Effect::MoveWindowToDisplay(_, _) => Mark::Windows,
+        Effect::RestoreClips => Mark::Reload,
+        Effect::TogglePinned { .. } | Effect::TogglePinClip(_) if title.contains("Unpin") => {
+            Mark::Unpin
+        }
+        Effect::TogglePinned { .. } | Effect::TogglePinClip(_) => Mark::Pin,
         Effect::ClearClips => Mark::Erase,
+        Effect::ExportBackup | Effect::ImportBackup => Mark::Settings,
+        Effect::ResetSettings => Mark::Reload,
         Effect::OpenSettings | Effect::EditConfig | Effect::SetHotkey { .. } => Mark::Settings,
-        Effect::Reload => Mark::Reload,
+        Effect::Reload | Effect::SyncNow => Mark::Reload,
     }
 }
 
