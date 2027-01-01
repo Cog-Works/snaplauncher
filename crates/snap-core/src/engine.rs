@@ -1805,6 +1805,11 @@ fn update_item(release: &Release) -> Item {
             },
         });
     }
+    let first_change = release
+        .changelog
+        .lines()
+        .map(|line| line.trim().trim_start_matches(['-', '*', ' ']).trim())
+        .find(|line| !line.is_empty());
     Item {
         id: format!("update:{version}"),
         title: format!("Update SnapLauncher to {version}"),
