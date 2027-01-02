@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.0
+
+- Tools in the search box: text transforms (`upper:`, `lower:`, `title:`, `trim:`, `json:`, `urlenc:`, `urldec:`, `b64enc:`, `b64dec:`, `sha256:`, `sha1:`, `md5:`), a password generator (`password`, `password 24`), **Color Picker**, **Screenshot Region**, **Screenshot Window**, **Screenshot Full Screen**, **OCR Clipboard Image** and **Annotate Clipboard Image**.
+- Timers and reminders (`timer 5m Tea`, `remind 10m Stand up`) with notifications when they finish, and Quick Notes you can search, copy and delete.
+- System controls: `volume 40` and `brightness 60` for exact levels (brightness applies to the monitor under the cursor), media keys, **Mute Microphone**, **Next Audio Output**, saved Wi-Fi profiles, power modes and virtual desktops.
+- Smarter search: Chrome, Edge, Brave and Chromium bookmarks, open tabs and history, recent documents, file filters (`*.pdf`, `ext:`, `size:>=2mb`, `modified:7d`, `in:`) and file previews.
+- Window layouts: **Save Window Layout** remembers open windows and restoring by name moves them back. Macros in `config.json` chain open, URL, script, paste and wait steps.
+- Plugins: typed arguments (text, file, folder, select, checkbox, date), install from a `.zip` URL or local folder or zip, updates from `update_url` with version checks, permissions shown at install, notifications and script output actions (`::copy::`, `::open::`, `::notify::`, `::chain::`).
+- Sync: encrypted sync files with a passphrase, merged settings and history when two PCs change the same data, and rotating local backups.
+- Updates: choose the Stable or Beta channel and Notify, Automatic or Manual policy, check right away with **Check Now**, and roll back to the previous version.
+- Command line and `snaplauncher://` links: `--show`, `--search`, `--run`, `--open`, `--settings`, `--quit` and matching URIs, registered by the setup.
+- Accessibility: reduced motion and a high-contrast palette.
+- Portable mode: `portable.txt` or a `portable` folder beside the executable, or the `--portable` switch, keeps settings, clipboard history, notes and timers in `<exe folder>\data`.
+- Release builds can be code-signed with `SIGN_PFX_BASE64` and `SIGN_PFX_PASSWORD`; the release script also generates winget and Scoop manifests.
+
 ## 0.5.1
 
 - New custom installer built with Inno Setup: dark modern wizard, branded icon, per-user install with a Start Menu shortcut, and a proper uninstall entry in Settings > Apps.

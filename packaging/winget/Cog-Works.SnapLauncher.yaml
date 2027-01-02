@@ -1,0 +1,9 @@
+# Winget version manifest template for SnapLauncher (0.6.0 release line).
+# packaging/release.ps1 substitutes the VERSION, URL and SHA256 placeholder
+# tokens with the values of the release it is building, then writes the rendered
+# manifests (with the same file names) to target/<target>/dist/winget/.
+PackageIdentifier: Cog-Works.SnapLauncher
+PackageVersion: {{VERSION}}
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.6.0

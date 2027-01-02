@@ -226,7 +226,8 @@ fn view_title(app: Rc<App>) -> View {
 }
 
 /// A bare field on the glass, its caret in the accent.
-fn field(label: &'static str, value: Signal<String>, size: f32) -> View {
+fn field(label: impl Into<String>, value: Signal<String>, size: f32) -> View {
+    let label = label.into();
     component(move |cx| {
         let theme = cx.theme();
         text_input(label, value)
@@ -243,12 +244,48 @@ fn field(label: &'static str, value: Signal<String>, size: f32) -> View {
     })
 }
 
+/// What the search field is called to assistive technology for the active view.
+fn search_field_label(app: &App) -> String {
+    match app.view.get() {
+        ModelView::Script => app
+            .script
+            .with(|run| {
+                run.as_deref().and_then(|run| match &run.phase {
+                    ScriptPhase::Asking => {
+                        run.script.arguments.get(run.values.len()).map(|argument| {
+                            t_args(
+                                "Argument {n}: {placeholder}",
+                                &[
+                                    ("n", &(run.values.len() + 1).to_string()),
+                                    ("placeholder", &argument.placeholder),
+                                ],
+                            )
+                        })
+                    }
+                    _ => None,
+                })
+            })
+            .unwrap_or_else(|| t("Script output")),
+        ModelView::Prompt => {
+            let placeholder = app.prompt_placeholder();
+            if placeholder.trim().is_empty() {
+                t("Prompt")
+            } else {
+                placeholder
+            }
+        }
+        _ => t("Search"),
+    }
+}
+
 fn search_field(app: Rc<App>) -> View {
     let placeholder_app = app.clone();
     let key_app = app.clone();
     let mount_app = app.clone();
     let hidden_app = app.clone();
-    field("Search", app.query.clone(), 16.)
+    let label_app = app.clone();
+    field(t("Search"), app.query.clone(), 16.)
+        .accessible_label_when(move || search_field_label(&label_app))
         .placeholder_when(move || {
             let view = placeholder_app.view.get();
             if view == ModelView::Script {
@@ -273,6 +310,9 @@ fn search_field(app: Rc<App>) -> View {
                 ModelView::Script => "",
                 ModelView::Processes => "Search processes…",
                 ModelView::CalcHistory => "Search calculator history…",
+                ModelView::Timers => "Filter timers…",
+                ModelView::Notes => "Search notes…",
+                ModelView::ColorPicker => "Move the pointer to pick a color",
             })
         })
         .on_event(move |cx| key_app.on_key(cx))
@@ -332,56 +372,71 @@ fn results(app: Rc<App>) -> View {
         .child(veil())
 }
 
+fn empty_title(app: &App) -> String {
+    if app.query.with(|query| query.trim().is_empty()) {
+        t("Nothing here yet")
+    } else {
+        t("No results")
+    }
+}
+
+fn empty_detail(app: &App) -> String {
+    let (what, empty) = match app.view.get() {
+        ModelView::Root => ("results", "Type to search."),
+        ModelView::Clipboard => ("clips", "Text you copy shows up here."),
+        ModelView::Files => ("files", "Type to search your files."),
+        ModelView::Windows => ("windows", "No other windows are open."),
+        ModelView::Snippets => ("snippets", "Add snippets in Settings."),
+        ModelView::Emoji => ("symbols", "No emoji found."),
+        ModelView::Script => ("outputs", "Script output appears here."),
+        ModelView::Prompt => ("inputs", "Enter a value."),
+        ModelView::Processes => ("processes", "No processes found."),
+        ModelView::CalcHistory => ("calculations", "Your calculator history appears here."),
+        ModelView::Timers => ("timers", "No active timers"),
+        ModelView::Notes => ("notes", "No quick notes yet"),
+        ModelView::ColorPicker => ("colors", "Move the pointer to pick a color"),
+    };
+    app.query.with(|query| match query.trim() {
+        "" => t(empty),
+        query => t_args(
+            "No {what} match “{query}”.",
+            &[("what", &t(what)), ("query", query)],
+        ),
+    })
+}
+
 fn no_results(app: Rc<App>) -> View {
     let title_app = app.clone();
+    let detail_app = app.clone();
+    let a11y_app = app;
     column()
         .w_full()
         .h_full()
         .gap(4.)
         .items_center()
         .justify_center()
+        .accessible_label_when(move || {
+            let title = empty_title(&a11y_app);
+            let detail = empty_detail(&a11y_app);
+            t_args(
+                "{title}. {detail}",
+                &[("title", &title), ("detail", &detail)],
+            )
+        })
         .child(tile(Tone::Neutral, mark(Mark::Search, 16.)))
         .child(
-            text_signal(move || {
-                if title_app.query.with(|query| query.trim().is_empty()) {
-                    t("Nothing here yet")
-                } else {
-                    t("No results")
-                }
-            })
-            .mt(8.)
-            .text_size(theme::text_size(16.))
-            .font_weight(600)
-            .letter_spacing(-0.4),
+            text_signal(move || empty_title(&title_app))
+                .mt(8.)
+                .text_size(theme::text_size(16.))
+                .font_weight(600)
+                .letter_spacing(-0.4),
         )
         .child(
-            text_signal(move || {
-                let (what, empty) = match app.view.get() {
-                    ModelView::Root => ("results", "Type to search."),
-                    ModelView::Clipboard => ("clips", "Text you copy shows up here."),
-                    ModelView::Files => ("files", "Type to search your files."),
-                    ModelView::Windows => ("windows", "No other windows are open."),
-                    ModelView::Snippets => ("snippets", "Add snippets in Settings."),
-                    ModelView::Emoji => ("symbols", "No emoji found."),
-                    ModelView::Script => ("outputs", "Script output appears here."),
-                    ModelView::Prompt => ("inputs", "Enter a value."),
-                    ModelView::Processes => ("processes", "No processes found."),
-                    ModelView::CalcHistory => {
-                        ("calculations", "Your calculator history appears here.")
-                    }
-                };
-                app.query.with(|query| match query.trim() {
-                    "" => t(empty),
-                    query => t_args(
-                        "No {what} match “{query}”.",
-                        &[("what", &t(what)), ("query", query)],
-                    ),
-                })
-            })
-            .max_w(420.)
-            .truncate()
-            .text_size(theme::text_size(13.))
-            .text_color(tok::TEXT_SECONDARY),
+            text_signal(move || empty_detail(&detail_app))
+                .max_w(420.)
+                .truncate()
+                .text_size(theme::text_size(13.))
+                .text_color(tok::TEXT_SECONDARY),
         )
 }
 
@@ -541,8 +596,23 @@ fn prompt_results(app: Rc<App>) -> View {
                 move |multiline, _| {
                     if multiline {
                         let mount = app.clone();
+                        let label_app = app.clone();
+                        let placeholder = label_app.prompt_placeholder();
+                        let label = if placeholder.trim().is_empty() {
+                            t("Prompt text")
+                        } else {
+                            placeholder
+                        };
                         div().w_full().h_full().child(
-                            text_area("Prompt text".to_owned(), area_app.prompt_text.clone())
+                            text_area(label, area_app.prompt_text.clone())
+                                .accessible_label_when(move || {
+                                    let placeholder = label_app.prompt_placeholder();
+                                    if placeholder.trim().is_empty() {
+                                        t("Prompt text")
+                                    } else {
+                                        placeholder
+                                    }
+                                })
                                 .placeholder(area_app.prompt_placeholder())
                                 .w_full()
                                 .h_full()
@@ -660,6 +730,7 @@ fn script_results(app: Rc<App>) -> View {
                                     .min_h(0.)
                                     .child(
                                         scroll(stage_build_app.preview_offset.clone())
+                                            .accessible_label(t("Script output"))
                                             .w_full()
                                             .h_full()
                                             .scrollbar_style(rail())
@@ -683,6 +754,7 @@ fn script_results(app: Rc<App>) -> View {
                             .h_full()
                             .child(
                                 scroll(stage_build_app.preview_offset.clone())
+                                    .accessible_label(t("Script output"))
                                     .w_full()
                                     .h_full()
                                     .scrollbar_style(rail())
@@ -737,6 +809,7 @@ fn result_list(app: Rc<App>) -> View {
         },
     )
     .role(Role::ListBox)
+    .accessible_label(t("Results"))
     .w_full()
     .h_full()
     .min_h(0.)
@@ -860,7 +933,23 @@ fn item_row(app: Rc<App>, index: usize) -> View {
     let title_app = app.clone();
     let label_app = app.clone();
     let pin_app = app.clone();
+    let a11y_app = app.clone();
     option_row(app, index)
+        .accessible_label_when(move || {
+            let view = a11y_app.view.get();
+            let (title, detail) = item_at(&a11y_app, index, |item| {
+                (t(&item.title), t(&row_label(view, item)))
+            })
+            .unwrap_or_default();
+            if detail.is_empty() || detail == title {
+                title
+            } else {
+                t_args(
+                    "{title}, {detail}",
+                    &[("title", &title), ("detail", &detail)],
+                )
+            }
+        })
         .h(ITEM_HEIGHT)
         .px(16.)
         .gap(12.)
@@ -914,7 +1003,9 @@ fn row_label(view: ModelView, item: &Item) -> String {
         }
         ModelView::Emoji => item.subtitle.clone(),
         ModelView::Processes => item.subtitle.clone(),
-        ModelView::CalcHistory => item.subtitle.clone(),
+        ModelView::CalcHistory | ModelView::Timers | ModelView::Notes | ModelView::ColorPicker => {
+            item.subtitle.clone()
+        }
         ModelView::Clipboard | ModelView::Snippets | ModelView::Script | ModelView::Prompt => {
             String::new()
         }
@@ -955,7 +1046,18 @@ fn answer_row(app: Rc<App>, index: usize) -> View {
     };
     let expression = half(|item| item.subtitle.clone(), t("Expression"));
     let result = half(|item| item.title.clone(), t("Result"));
+    let a11y_app = app.clone();
     option_row(app, index)
+        .accessible_label_when(move || {
+            let (expression, result) = item_at(&a11y_app, index, |item| {
+                (item.subtitle.clone(), item.title.clone())
+            })
+            .unwrap_or_default();
+            t_args(
+                "{expression} = {result}",
+                &[("expression", &expression), ("result", &result)],
+            )
+        })
         .h(ANSWER_HEIGHT)
         .child(expression)
         .child(
@@ -1092,95 +1194,75 @@ fn fallback_glyph(kind: &str) -> Glyph {
         "Windows Setting" => Glyph::Settings,
         "Update" => Glyph::Globe,
         "Application" => Glyph::Window,
+        "Timer" => Glyph::History,
+        "Note" => Glyph::Snippet,
+        "Color" => Glyph::Image,
+        "Window Layout" => Glyph::Window,
+        "Macro" => Glyph::Terminal,
+        "Browser" => Glyph::Globe,
         _ => Glyph::Command,
     }
 }
 
-/// The selected clip or snippet in full, beside their lists.
+/// What the side panel shows beside the list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewKind {
+    None,
+    Clipboard,
+    Snippet,
+    Update,
+    File,
+    Color,
+}
+
+/// The selected clip, snippet, update, file or colour in full, beside the list.
 fn preview(app: Rc<App>) -> View {
     let select_app = app.clone();
     switch(
         move || {
             let view = select_app.view.get();
-            let shows = matches!(view, ModelView::Clipboard | ModelView::Snippets)
-                && !select_app.rows.with(Vec::is_empty);
-            if shows {
-                Some(view)
-            } else if select_app.selected_changelog().is_some() {
-                Some(ModelView::Root)
-            } else {
-                None
+            match view {
+                ModelView::Clipboard if !select_app.rows.with(Vec::is_empty) => {
+                    PreviewKind::Clipboard
+                }
+                ModelView::Snippets if !select_app.rows.with(Vec::is_empty) => PreviewKind::Snippet,
+                // A selected update takes priority over a file preview.
+                _ if select_app.selected_changelog().is_some() => PreviewKind::Update,
+                ModelView::Root | ModelView::Files
+                    if select_app.file_preview.with(Option::is_some) =>
+                {
+                    PreviewKind::File
+                }
+                ModelView::ColorPicker => {
+                    // A picked colour reaches the engine as new result rows.
+                    select_app.items.with(Vec::is_empty);
+                    if select_app.current_color().is_some() {
+                        PreviewKind::Color
+                    } else {
+                        PreviewKind::None
+                    }
+                }
+                _ => PreviewKind::None,
             }
         },
-        move |view, _| match view {
-            Some(ModelView::Clipboard) => {
+        move |kind, _| match kind {
+            PreviewKind::Clipboard => {
                 preview_panel(app.clone(), "Clipboard").child(clip_details(app.clone()))
             }
-            Some(ModelView::Root) => update_preview(app.clone()),
-            Some(_) => preview_panel(app.clone(), "Snippet"),
-            None => div().w(0.),
+            PreviewKind::Snippet => preview_panel(app.clone(), "Snippet"),
+            PreviewKind::Update => update_preview(app.clone()),
+            PreviewKind::File => file_preview(app.clone()),
+            PreviewKind::Color => color_preview(app.clone()),
+            PreviewKind::None => div().w(0.),
         },
     )
 }
 
-/// The selected update's release notes, beside the list.
-fn update_preview(app: Rc<App>) -> View {
-    let text_app = app.clone();
+/// The frame every side panel shares: a caption and a scrolling body.
+fn preview_column(app: &App, title: &str, body: View) -> View {
     let width = (app.window_width * 0.5).min(PREVIEW_WIDTH);
-    let body = text_signal(move || {
-        text_app
-            .selected_changelog()
-            .map(|(version, changelog)| format!("SnapLauncher {version}\n\n{changelog}"))
-            .unwrap_or_default()
-    })
-    .w_full()
-    .text_wrap(true)
-    .selectable(true)
-    .line_height(21.)
-    .text_size(theme::text_size(14.));
     column()
-        .w(width)
-        .h_full()
-        .shrink_0()
-        .border_edges(Insets {
-            top: 0.,
-            right: 0.,
-            bottom: 0.,
-            left: 1.,
-        })
-        .border_color(tok::BORDER_SUBTLE)
-        .child(caption_row(&t("What's new"), 16.))
-        .child(
-            div()
-                .relative()
-                .w_full()
-                .grow()
-                .min_h(0.)
-                .child(
-                    scroll(app.preview_offset.clone())
-                        .w_full()
-                        .h_full()
-                        .px(16.)
-                        .pt(2.)
-                        .pb(12.)
-                        .scrollbar_style(rail())
-                        .child(body),
-                )
-                .child(veil()),
-        )
-}
-
-fn preview_panel(app: Rc<App>, title: &str) -> View {
-    let select_app = app.clone();
-    let width = (app.window_width * 0.5).min(PREVIEW_WIDTH);
-    let body = switch(
-        move || select_app.selected_image_file(),
-        move |image_file, _| match image_file {
-            Some(_) => clip_image_preview(app.clone()),
-            None => clip_text_preview(app.clone()),
-        },
-    );
-    column()
+        .accessible_label(t(title))
         .w(width)
         .h_full()
         .shrink_0()
@@ -1201,6 +1283,117 @@ fn preview_panel(app: Rc<App>, title: &str) -> View {
                 .child(body)
                 .child(veil()),
         )
+}
+
+/// The selected update's release notes, beside the list.
+fn update_preview(app: Rc<App>) -> View {
+    let text_app = app.clone();
+    let body = text_signal(move || {
+        text_app
+            .selected_changelog()
+            .map(|(version, changelog)| format!("SnapLauncher {version}\n\n{changelog}"))
+            .unwrap_or_default()
+    })
+    .w_full()
+    .text_wrap(true)
+    .selectable(true)
+    .line_height(21.)
+    .text_size(theme::text_size(14.));
+    preview_column(
+        &app,
+        "What's new",
+        scroll(app.preview_offset.clone())
+            .w_full()
+            .h_full()
+            .px(16.)
+            .pt(2.)
+            .pb(12.)
+            .scrollbar_style(rail())
+            .child(body),
+    )
+}
+
+/// The selected file's path, details and leading text.
+fn file_preview(app: Rc<App>) -> View {
+    let text_app = app.clone();
+    let body = text_signal(move || text_app.file_preview.get().unwrap_or_default())
+        .w_full()
+        .text_wrap(true)
+        .selectable(true)
+        .line_height(20.)
+        .font_family("Consolas")
+        .text_size(theme::text_size(13.));
+    preview_column(
+        &app,
+        "Preview",
+        scroll(app.preview_offset.clone())
+            .accessible_label(t("File preview"))
+            .w_full()
+            .h_full()
+            .px(16.)
+            .pt(2.)
+            .pb(12.)
+            .scrollbar_style(rail())
+            .child(body),
+    )
+}
+
+/// The picked colour's swatch and values.
+fn color_preview(app: Rc<App>) -> View {
+    let select_app = app.clone();
+    let body = switch(
+        move || {
+            // A picked colour reaches the engine as new result rows.
+            select_app.items.with(Vec::is_empty);
+            select_app.current_color()
+        },
+        move |color, _| match color {
+            Some((r, g, b)) => {
+                let hex = format!("#{r:02X}{g:02X}{b:02X}");
+                column()
+                    .w_full()
+                    .h_full()
+                    .gap(10.)
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .accessible_label(t_args("Color {hex}", &[("hex", &hex)]))
+                            .w(220.)
+                            .h(160.)
+                            .rounded(12.)
+                            .border(1.)
+                            .border_color(tok::BORDER_STRONG)
+                            .bg(Color(r, g, b, 255)),
+                    )
+                    .child(
+                        text(hex.clone())
+                            .text_size(theme::text_size(18.))
+                            .font_weight(600),
+                    )
+                    .child(
+                        text(format!("rgb({r}, {g}, {b})"))
+                            .text_size(theme::text_size(13.))
+                            .text_color(tok::TEXT_SECONDARY),
+                    )
+            }
+            None => div().w_full().h_full(),
+        },
+    );
+    preview_column(&app, "Color", body)
+}
+
+fn preview_panel(app: Rc<App>, title: &str) -> View {
+    let select_app = app.clone();
+    let build_app = app.clone();
+    let body = switch(
+        move || select_app.selected_image_file(),
+        move |image_file, _| match image_file {
+            Some(_) => clip_image_preview(build_app.clone()),
+            None => clip_text_preview(build_app.clone()),
+        },
+    );
+    preview_column(&app, title, body)
 }
 
 fn clip_text_preview(app: Rc<App>) -> View {
@@ -1375,7 +1568,8 @@ fn actions_menu(app: Rc<App>) -> View {
                 .child(rule().mt(6.))
                 .child(
                     row().w_full().h(40.).px(16.).items_center().child(
-                        field("Search actions", panel_query, 13.)
+                        field(t("Search actions"), panel_query, 13.)
+                            .accessible_label(t("Search actions"))
                             .placeholder(t("Search actions…"))
                             .on_event(move |cx| key_app.on_key(cx))
                             .on_mount(move |handle: NodeHandle| {
@@ -1420,7 +1614,11 @@ fn action_list(app: Rc<App>, actions: Rc<[Action]>, whole: bool) -> View {
         .then(|| actions.iter().position(|action| destroys(&action.effect)))
         .flatten()
         .filter(|index| *index > 0);
-    let mut list = column().role(Role::ListBox).w_full().px(6.);
+    let mut list = column()
+        .role(Role::ListBox)
+        .accessible_label(t("Actions"))
+        .w_full()
+        .px(6.);
     for (index, action) in actions.iter().enumerate() {
         if split == Some(index) {
             list = list.child(rule().my(6.));
@@ -1436,9 +1634,11 @@ fn action_row(app: Rc<App>, index: usize, action: &Action) -> View {
         move || app.panel_selection.get() == index
     };
     let (a11y_selected, key_selected) = (selected.clone(), selected.clone());
+    let title = action.title;
     row()
         .role(Role::ListBoxOption)
         .selected_when(a11y_selected)
+        .accessible_label_when(move || t(title))
         .w_full()
         .h(ACTION_HEIGHT)
         .px(10.)
@@ -1489,7 +1689,7 @@ fn action_row(app: Rc<App>, index: usize, action: &Action) -> View {
         )
         .child_when(
             move || key_selected().then_some(()),
-            |(), _| key_cap(mark(Mark::Enter, 12.)),
+            |(), _| key_cap(mark(Mark::Enter, 12.)).accessible_label(t("Enter")),
         )
 }
 
@@ -1591,10 +1791,14 @@ fn bar_icon(app: Rc<App>) -> View {
                     ModelView::Script => Glyph::Terminal,
                     ModelView::Prompt => Glyph::Command,
                     ModelView::Processes => Glyph::Process,
-                    ModelView::CalcHistory => Glyph::History,
+                    ModelView::CalcHistory | ModelView::Timers => Glyph::History,
+                    ModelView::Notes => Glyph::Snippet,
+                    ModelView::ColorPicker => Glyph::Image,
                 })
             })
     })
+    // The bar's title and detail say what it shows; the icon is decoration.
+    .accessible_hidden()
 }
 
 fn bar_text(app: Rc<App>) -> View {
@@ -1698,7 +1902,9 @@ fn bar_button(app: Rc<App>, run: fn(&App)) -> View {
 
 fn script_action_button(app: Rc<App>) -> View {
     let label_app = app.clone();
+    let a11y_app = app.clone();
     bar_button(app, App::script_enter)
+        .accessible_label_when(move || t(script_button_label(&a11y_app)))
         .pl(14.)
         .pr(10.)
         .gap(10.)
@@ -1708,6 +1914,7 @@ fn script_action_button(app: Rc<App>) -> View {
         .child(text_signal(move || t(script_button_label(&label_app))))
         .child(
             key_cap(mark(Mark::Enter, 12.))
+                .accessible_label(t("Enter"))
                 .text_color(tok::ACCENT_TEXT)
                 .border_color(tok::ACCENT_TEXT),
         )
@@ -1715,7 +1922,9 @@ fn script_action_button(app: Rc<App>) -> View {
 
 fn prompt_action_button(app: Rc<App>) -> View {
     let label_app = app.clone();
+    let a11y_app = app.clone();
     bar_button(app, App::prompt_accept)
+        .accessible_label_when(move || t(a11y_app.prompt_button_label()))
         .pl(14.)
         .pr(10.)
         .gap(10.)
@@ -1725,6 +1934,7 @@ fn prompt_action_button(app: Rc<App>) -> View {
         .child(text_signal(move || t(label_app.prompt_button_label())))
         .child(
             key_cap(mark(Mark::Enter, 12.))
+                .accessible_label(t("Enter"))
                 .text_color(tok::ACCENT_TEXT)
                 .border_color(tok::ACCENT_TEXT),
         )
@@ -1733,23 +1943,31 @@ fn prompt_action_button(app: Rc<App>) -> View {
 fn bar_actions(app: Rc<App>) -> View {
     let title_app = app.clone();
     let style_app = app.clone();
+    let enter_app = app.clone();
     row()
         .shrink_0()
         .gap(6.)
         .items_center()
         .child(
             bar_button(app.clone(), App::toggle_panel)
+                .accessible_label_when(move || {
+                    t_args(
+                        "{action} ({shortcut})",
+                        &[("action", &t("Actions")), ("shortcut", "Ctrl+K")],
+                    )
+                })
                 .px(8.)
                 .gap(6.)
                 .bg(CLEAR)
                 .hover(|style| style.bg(theme::wash()))
                 .text_color(tok::TEXT_PRIMARY)
                 .child(text(t("Actions")))
-                .child(key_cap(text("Ctrl")))
-                .child(key_cap(text("K"))),
+                .child(key_cap(text("Ctrl")).accessible_label(t("Ctrl")))
+                .child(key_cap(text("K")).accessible_label(t("K"))),
         )
         .child(
             bar_button(app, App::run_enter)
+                .accessible_label_when(move || t(enter_app.enter_title().unwrap_or_default()))
                 .pl(14.)
                 .pr(10.)
                 .gap(10.)
@@ -1769,29 +1987,35 @@ fn bar_actions(app: Rc<App>) -> View {
                 }))
                 .child(
                     key_cap(mark(Mark::Enter, 12.))
+                        .accessible_label(t("Enter"))
                         .text_color(tok::ACCENT_TEXT)
                         .border_color(tok::ACCENT_TEXT),
                 ),
         )
 }
 
+/// What Escape does for the current query and view.
+fn escape_label(app: &App) -> String {
+    if !app.query.with(String::is_empty) {
+        t("Clear")
+    } else if app.view.get() == ModelView::Root {
+        t("Close")
+    } else {
+        t("Back")
+    }
+}
+
 /// With nothing to run, what Escape does.
 fn escape_hint(app: Rc<App>) -> View {
     let label_app = app.clone();
+    let a11y_app = app.clone();
     bar_button(app, App::escape)
+        .accessible_label_when(move || escape_label(&a11y_app))
         .px(8.)
         .gap(6.)
         .bg(CLEAR)
         .hover(|style| style.bg(theme::wash()))
         .text_color(tok::TEXT_SECONDARY)
-        .child(text_signal(move || {
-            if !label_app.query.with(String::is_empty) {
-                t("Clear")
-            } else if label_app.view.get() == ModelView::Root {
-                t("Close")
-            } else {
-                t("Back")
-            }
-        }))
-        .child(key_cap(text("Esc")))
+        .child(text_signal(move || escape_label(&label_app)))
+        .child(key_cap(text("Esc")).accessible_label(t("Esc")))
 }

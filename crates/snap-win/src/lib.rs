@@ -6,6 +6,8 @@
 pub mod apps;
 mod backdrop;
 pub use backdrop::Pane;
+pub mod capture;
+pub mod crypto;
 pub mod files;
 mod frost;
 pub mod gpu;
@@ -16,6 +18,7 @@ pub mod image;
 pub mod input;
 pub mod launcher;
 pub mod process;
+pub mod search_sources;
 pub mod shell;
 pub mod system;
 pub mod window;

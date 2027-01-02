@@ -1,8 +1,10 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap},
-    io,
+    io::{self, Read},
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     rc::{Rc, Weak},
     sync::{
         Arc, Mutex,
@@ -12,35 +14,41 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use snap_core::{
     calc,
     clipboard::{Clip, ClipImage, History},
     config::{
-        Appearance, ClipboardConfig, Config, DisplayChoice, ItemHotkey, expand_snippet,
-        expand_snippet_with, snippet_prompts,
+        AccessibilityConfig, Appearance, ClipboardConfig, Config, DisplayChoice, ItemHotkey,
+        MacroAction, MacroStep, SyncConfig, UpdateChannel, UpdatePolicy, WindowPreset,
+        expand_snippet, expand_snippet_with, snippet_prompts,
     },
     currency::{self, Rates},
-    dates::Date,
+    dates::{self, Date},
     engine::Engine,
     frecency::Frecency,
-    fuzzy,
-    model::{Action, App as AppEntry, Effect, Item, ProcessEntry, Section, View},
+    fuzzy, macros,
+    model::{
+        Action, App as AppEntry, BrowserEntry, Effect, Item, ProcessEntry, ScreenshotKind, Section,
+        View,
+    },
+    notes::Notes,
     plugin,
-    script::{self, Script},
+    script::{self, ArgumentKind, OutputAction, Script},
     storage,
+    timers::{self, Timers},
     update::{self, Release},
 };
 use snap_win::{
-    Pane, apps, files, gpu,
+    Pane, apps, capture, crypto, files, gpu,
     host::{self, ClipboardOptions, Host, HostEvent},
     http,
     icon::Rgba,
     image::{self, Pixels},
     input,
     launcher::Launcher,
-    process,
+    process, search_sources,
     shell::{self, RunningScript, ScriptOptions},
     system, window,
 };
@@ -87,6 +95,19 @@ const SCRIPT_OUTPUT_MARKER: &str = "… output cut";
 const SYNC_INTERVAL: Duration = Duration::from_secs(60);
 const SYNC_PULL_MARGIN: Duration = Duration::from_secs(1);
 const UPDATE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const PLUGIN_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const BACKUP_INTERVAL: u64 = 24 * 60 * 60;
+const FILE_PREVIEW_BYTES: usize = 8 * 1024;
+const FILE_PREVIEW_LINE_CHARS: usize = 300;
+const FILE_PREVIEW_LINES: usize = 200;
+const COLOR_POLL: Duration = Duration::from_millis(120);
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Serialize, Deserialize)]
+struct RollbackMeta {
+    version: String,
+}
 const MOVE_DISPLAY_TITLES: [&str; 16] = [
     "Move to Display 1",
     "Move to Display 2",
@@ -127,6 +148,12 @@ pub struct Paths {
     pub vars: PathBuf,
     pub plugins: PathBuf,
     pub rates_history: PathBuf,
+    pub notes: PathBuf,
+    pub timers: PathBuf,
+    pub backups: PathBuf,
+    pub rollback_dir: PathBuf,
+    pub rollback_exe: PathBuf,
+    pub rollback_meta: PathBuf,
 }
 
 /// Host clipboard settings derived from the saved configuration.
@@ -166,6 +193,7 @@ pub fn discover_scripts(paths: &Paths, config: &Config) -> Vec<Script> {
                 .collect(),
             timeout_seconds: custom.timeout_seconds,
             background: custom.background,
+            notify: false,
             plugin: None,
         });
     }
@@ -252,6 +280,17 @@ pub enum Incoming {
         result: Result<Rates, String>,
     },
     SyncPulled(Option<Box<SyncPulled>>),
+    SyncError(String),
+    ToolResult(Result<String, String>),
+    MacroStep {
+        generation: u64,
+        step: MacroStep,
+    },
+    SearchSources {
+        browser: Vec<BrowserEntry>,
+        recent: Vec<PathBuf>,
+    },
+    PluginResult(Result<String, String>),
 }
 
 /// A snapshot of remote files newer than the local copies.
@@ -313,6 +352,12 @@ pub enum PromptDone {
     },
     /// Replace the text of a clipboard history entry.
     EditClip { id: u64 },
+    /// Save a quick note from the first answer.
+    Note,
+    /// Save the current window layout under the first answer's name.
+    WindowLayout,
+    /// Install a plugin from the URL or path in the first answer.
+    PluginUrl,
 }
 
 /// A prompt view's state: one or more inputs asked in turn.
@@ -333,11 +378,86 @@ impl ScriptRun {
         let Some(argument) = self.script.arguments.get(self.values.len()) else {
             return Ok(ArgOutcome::Ready);
         };
-        let value = input.trim();
-        if value.is_empty() && !argument.optional {
-            return Err(format!("{}: enter a value", argument.placeholder));
-        }
-        self.values.push(value.to_owned());
+        let trimmed = input.trim();
+        let value = match argument.kind {
+            ArgumentKind::Text => {
+                if trimmed.is_empty() && !argument.optional {
+                    return Err(format!("{}: enter a value", argument.placeholder));
+                }
+                trimmed.to_owned()
+            }
+            ArgumentKind::File | ArgumentKind::Folder => {
+                if trimmed.is_empty() && argument.optional {
+                    String::new()
+                } else {
+                    let file = matches!(argument.kind, ArgumentKind::File);
+                    let path = if trimmed.is_empty() {
+                        let picked = if file {
+                            shell::pick_open_file(&argument.placeholder, "All files\0*.*")
+                        } else {
+                            shell::pick_folder(&argument.placeholder)
+                        };
+                        picked.ok_or_else(|| {
+                            format!(
+                                "{}: no {} selected",
+                                argument.placeholder,
+                                if file { "file" } else { "folder" }
+                            )
+                        })?
+                    } else {
+                        PathBuf::from(trimmed)
+                    };
+                    if file && !path.is_file() {
+                        return Err(format!("{}: file not found", argument.placeholder));
+                    }
+                    if !file && !path.is_dir() {
+                        return Err(format!("{}: folder not found", argument.placeholder));
+                    }
+                    path.to_string_lossy().into_owned()
+                }
+            }
+            ArgumentKind::Select => {
+                if trimmed.is_empty() && argument.optional {
+                    String::new()
+                } else if argument.options.is_empty() {
+                    trimmed.to_owned()
+                } else {
+                    let lower = trimmed.to_lowercase();
+                    match argument
+                        .options
+                        .iter()
+                        .find(|option| option.trim().to_lowercase() == lower)
+                    {
+                        Some(option) => option.trim().to_owned(),
+                        None => {
+                            return Err(format!(
+                                "{}: choose one of {}",
+                                argument.placeholder,
+                                argument.options.join(", ")
+                            ));
+                        }
+                    }
+                }
+            }
+            ArgumentKind::Checkbox => match trimmed.to_lowercase().as_str() {
+                "" | "yes" | "true" | "y" => "yes".to_owned(),
+                "no" | "false" | "n" => "no".to_owned(),
+                _ => return Err(format!("{}: answer yes or no", argument.placeholder)),
+            },
+            ArgumentKind::Date => {
+                if trimmed.is_empty() && argument.optional {
+                    String::new()
+                } else {
+                    normalize_date(trimmed).ok_or_else(|| {
+                        format!(
+                            "{}: enter a date as YYYY-MM-DD, today or tomorrow",
+                            argument.placeholder
+                        )
+                    })?
+                }
+            }
+        };
+        self.values.push(value);
         if self.values.len() < self.script.arguments.len() {
             Ok(ArgOutcome::Next)
         } else {
@@ -680,6 +800,9 @@ pub struct AppInit {
     pub icons: IconCache,
     pub blurred: Signal<bool>,
     pub appearance: Signal<Appearance>,
+    pub accessibility: Signal<AccessibilityConfig>,
+    pub notes_store: Notes,
+    pub timers_store: Timers,
     pub startup_errors: Vec<String>,
     pub create_clipboard: bool,
     pub create_frecency: bool,
@@ -712,6 +835,10 @@ pub struct App {
     pub script: Signal<Option<Rc<ScriptRun>>>,
     pub prompt: Signal<Option<Rc<PromptState>>>,
     pub prompt_text: Signal<String>,
+    pub accessibility: Signal<AccessibilityConfig>,
+    pub file_preview: Signal<Option<String>>,
+    pub notes_store: RefCell<Notes>,
+    pub timers_store: RefCell<Timers>,
     pub window_width: f32,
     pub window_height: f32,
     pub heights: VariableHeights,
@@ -772,6 +899,11 @@ pub struct App {
     historical_last_failure: Cell<Option<u64>>,
     sync_checking: Cell<bool>,
     hotkey_ok: Cell<bool>,
+    preview_key: RefCell<String>,
+    auto_update_attempted: Cell<Option<String>>,
+    plugin_updating: Cell<bool>,
+    macro_generation: Cell<u64>,
+    last_backup: Cell<u64>,
 }
 
 impl App {
@@ -789,6 +921,9 @@ impl App {
             icons,
             blurred,
             appearance,
+            accessibility,
+            notes_store,
+            timers_store,
             startup_errors,
             create_clipboard,
             create_frecency,
@@ -871,6 +1006,10 @@ impl App {
             script: runtime.signal(None),
             prompt: runtime.signal(None),
             prompt_text: runtime.signal(String::new()),
+            accessibility,
+            file_preview: runtime.signal(None),
+            notes_store: RefCell::new(notes_store),
+            timers_store: RefCell::new(timers_store),
             window_width,
             window_height,
             heights,
@@ -929,6 +1068,11 @@ impl App {
             historical_last_failure: Cell::new(None),
             sync_checking: Cell::new(false),
             hotkey_ok: Cell::new(true),
+            preview_key: RefCell::new(String::new()),
+            auto_update_attempted: Cell::new(None),
+            plugin_updating: Cell::new(false),
+            macro_generation: Cell::new(0),
+            last_backup: Cell::new(0),
         });
         app.refresh(true);
         app.install_query_effect();
@@ -965,6 +1109,22 @@ impl App {
                 if app.visible.get() && app.current_view() == View::Processes {
                     app.maybe_load_processes(false);
                 }
+                app.tick_timers();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.tasks.spawn(async move {
+            loop {
+                zgx::timer::sleep(COLOR_POLL).await;
+                let Some(app) = weak.upgrade() else {
+                    break;
+                };
+                if app.visible.get()
+                    && app.current_view() == View::ColorPicker
+                    && app.sample_color()
+                {
+                    app.refresh(false);
+                }
             }
         });
         let weak = Rc::downgrade(self);
@@ -975,6 +1135,10 @@ impl App {
                     break;
                 };
                 app.maybe_pull_sync();
+                let now = now_secs();
+                if elapsed_at_least(now, app.last_backup.get(), BACKUP_INTERVAL) {
+                    app.rotate_backup();
+                }
             }
         });
     }
@@ -1065,6 +1229,8 @@ impl App {
         self.spawn_files_index();
         self.maybe_load_processes(false);
         self.maybe_pull_sync();
+        self.spawn_search_sources();
+        self.rotate_backup();
     }
 
     /// The root is drawn and waiting (`hide`): on screen first, the rest after.
@@ -1085,6 +1251,7 @@ impl App {
             self.maybe_load_processes(false);
         }
         self.update_clip_preview();
+        self.update_file_preview();
     }
 
     pub fn hide(&self) {
@@ -1382,6 +1549,11 @@ impl App {
                         let newer = release
                             .is_newer(env!("CARGO_PKG_VERSION"))
                             .then_some(release);
+                        let policy = self.engine.borrow().sources.config.online.update_policy;
+                        let auto = (policy == UpdatePolicy::Automatic
+                            && std::env::var_os("SNAPLAUNCHER_NO_AUTO_UPDATE").is_none())
+                        .then(|| newer.clone())
+                        .flatten();
                         let changed = {
                             let mut engine = self.engine.borrow_mut();
                             let changed = engine.sources.update != newer;
@@ -1390,6 +1562,25 @@ impl App {
                         };
                         if changed && self.current_view() == View::Root {
                             self.refresh(false);
+                        }
+                        if let Some(release) = auto
+                            && let (Some(url), Some(digest)) =
+                                (release.download_url, release.digest)
+                        {
+                            let version = version_text(release.version);
+                            let attempted = self.auto_update_attempted.take();
+                            if attempted.as_deref() != Some(version.as_str()) {
+                                self.auto_update_attempted.set(Some(version));
+                                self.dispatch_effect(
+                                    Effect::InstallUpdate {
+                                        url,
+                                        digest: Some(digest),
+                                    },
+                                    View::Root,
+                                );
+                            } else {
+                                self.auto_update_attempted.set(attempted);
+                            }
                         }
                     }
                     None => self.update_last_failure.set(Some(now_secs())),
@@ -1451,6 +1642,47 @@ impl App {
                     self.apply_sync_pulled(*pulled);
                 }
             }
+            Incoming::SyncError(error) => {
+                self.sync_checking.set(false);
+                self.report_error(format!("Sync: {error}"));
+            }
+            Incoming::ToolResult(result) => match result {
+                Ok(message) => {
+                    self.status.set(Some(message));
+                }
+                Err(error) => self.report_error(error),
+            },
+            Incoming::MacroStep { generation, step } => {
+                if generation == self.macro_generation.get() {
+                    self.run_macro_step(step);
+                }
+            }
+            Incoming::SearchSources { browser, recent } => {
+                let changed = {
+                    let mut engine = self.engine.borrow_mut();
+                    let changed = engine.sources.browser_entries != browser
+                        || engine.sources.recent_documents != recent;
+                    if changed {
+                        engine.sources.browser_entries = browser;
+                        engine.sources.recent_documents = recent;
+                        engine.rebuild();
+                    }
+                    changed
+                };
+                if changed && matches!(self.current_view(), View::Root | View::Files) {
+                    self.refresh(false);
+                }
+            }
+            Incoming::PluginResult(result) => {
+                self.plugin_updating.set(false);
+                match result {
+                    Ok(message) => {
+                        self.status.set(Some(message));
+                        self.reload_scripts();
+                    }
+                    Err(error) => self.report_error(format!("Plugin: {error}")),
+                }
+            }
         }
     }
 
@@ -1474,6 +1706,7 @@ impl App {
                 }
             }
             HostEvent::ItemHotkey(hotkey) => self.on_item_hotkey(&hotkey),
+            HostEvent::Command(command) => self.handle_command(&command),
             HostEvent::TraySettings => self.open_settings(),
             HostEvent::TrayToggleClipboard => self.toggle_clipboard_history(),
             HostEvent::TrayQuit => self.run_effect(Effect::Quit, View::Root),
@@ -1834,6 +2067,7 @@ impl App {
             }
         });
         self.update_clip_preview();
+        self.update_file_preview();
     }
 
     fn refresh_panel(&self, reset_selection: bool) {
@@ -1997,6 +2231,9 @@ impl App {
         self.panel_actions.set(Rc::default());
         self.panel_selection.set(0);
         self.view.set(view);
+        if view == View::ColorPicker {
+            self.sample_color();
+        }
         if view == View::Files {
             self.apply_sections(Vec::new(), true);
         }
@@ -2273,6 +2510,7 @@ impl App {
         self.selection.set(next);
         self.scroll_to_selected();
         self.update_clip_preview();
+        self.update_file_preview();
     }
 
     fn move_selection_page(&self, direction: isize) {
@@ -2290,6 +2528,7 @@ impl App {
             self.selection.set(next);
             self.scroll_to_selected();
             self.update_clip_preview();
+            self.update_file_preview();
         }
     }
 
@@ -2522,11 +2761,25 @@ impl App {
         let mut next = (*run).clone();
         match output {
             Ok(output) => {
+                let raw_text = output.text;
+                let code = output.code;
+                let notify = run.script.notify;
+                let title = run.script.title.clone();
+                let text = strip_output_actions(&raw_text);
                 next.phase = ScriptPhase::Done {
-                    text: output.text,
-                    code: output.code,
+                    text: text.clone(),
+                    code,
                 };
                 self.script.set(Some(Rc::new(next)));
+                if notify {
+                    let body = script_notify_body(&text, code);
+                    if let Some(host) = self.host.borrow().as_ref() {
+                        let _ = host.notify(&title, &body);
+                    }
+                }
+                if code == Some(0) {
+                    self.run_output_actions(&raw_text);
+                }
             }
             Err(error) => {
                 next.phase = ScriptPhase::Done {
@@ -2621,7 +2874,18 @@ impl App {
             | Effect::EndProcess(_)
             | Effect::RecyclePath(_)
             | Effect::CompressPaths(_)
-            | Effect::InstallUpdate { .. } => false,
+            | Effect::InstallUpdate { .. }
+            | Effect::StartTimer { .. }
+            | Effect::CancelTimer(_)
+            | Effect::AddNote
+            | Effect::DeleteNote(_)
+            | Effect::OcrClipboard
+            | Effect::PickColor
+            | Effect::GeneratePassword(_)
+            | Effect::SaveWindowLayout
+            | Effect::DeleteWindowLayout(_)
+            | Effect::InstallPlugin
+            | Effect::UpdatePlugins => false,
             Effect::RunScript(path) => match self.script_for(path) {
                 None => true,
                 Some(script) => {
@@ -2943,8 +3207,34 @@ impl App {
                 self.status.set(Some("Downloading update…".to_owned()));
                 let tx = self.tx.clone();
                 let wake = self.wake.clone();
+                let rollback_dir = self.paths.rollback_dir.clone();
+                let rollback_exe = self.paths.rollback_exe.clone();
+                let rollback_meta = self.paths.rollback_meta.clone();
                 std::thread::spawn(move || {
                     let result = (|| -> Result<(), String> {
+                        let current = std::env::current_exe()
+                            .map_err(|e| format!("Update install failed: {e}"))?;
+                        std::fs::create_dir_all(&rollback_dir).map_err(|e| {
+                            format!(
+                                "Update install failed: couldn't save the previous version: {e}"
+                            )
+                        })?;
+                        std::fs::copy(&current, &rollback_exe).map_err(|e| {
+                            format!(
+                                "Update install failed: couldn't save the previous version: {e}"
+                            )
+                        })?;
+                        storage::save(
+                            &rollback_meta,
+                            &RollbackMeta {
+                                version: env!("CARGO_PKG_VERSION").to_owned(),
+                            },
+                        )
+                        .map_err(|e| {
+                            format!(
+                                "Update install failed: couldn't save the previous version: {e}"
+                            )
+                        })?;
                         let dest = std::env::temp_dir()
                             .join(format!("SnapLauncher-Setup-{}.exe", std::process::id()));
                         let agent = format!("SnapLauncher/{}", env!("CARGO_PKG_VERSION"));
@@ -3013,6 +3303,683 @@ impl App {
                 }
                 self.windows.quit();
             }
+            Effect::StartTimer {
+                seconds,
+                label,
+                reminder,
+            } => {
+                let added =
+                    self.timers_store
+                        .borrow_mut()
+                        .add(&label, seconds, now_secs(), reminder);
+                if added.is_some() {
+                    self.sync_timers();
+                    self.save_timers();
+                    let kind = if reminder { "Reminder" } else { "Timer" };
+                    self.status.set(Some(format!(
+                        "{kind} set for {}.",
+                        timers::format_remaining(seconds)
+                    )));
+                    if matches!(self.current_view(), View::Timers | View::Root) {
+                        self.refresh(false);
+                    }
+                }
+            }
+            Effect::CancelTimer(id) => {
+                if self.timers_store.borrow_mut().cancel(id) {
+                    self.sync_timers();
+                    self.save_timers();
+                    self.status.set(Some("Timer cancelled.".to_owned()));
+                    if matches!(self.current_view(), View::Timers | View::Root) {
+                        self.refresh(false);
+                    }
+                }
+            }
+            Effect::AddNote => self.open_note_prompt(),
+            Effect::DeleteNote(id) => {
+                if self.notes_store.borrow_mut().delete(id) {
+                    self.sync_notes();
+                    self.save_notes();
+                    self.status.set(Some("Note deleted.".to_owned()));
+                    if matches!(self.current_view(), View::Notes | View::Root) {
+                        self.refresh(false);
+                    }
+                }
+            }
+            Effect::Screenshot(kind) => {
+                let tx = self.tx.clone();
+                let wake = self.wake.clone();
+                std::thread::spawn(move || {
+                    if !matches!(kind, ScreenshotKind::Region) {
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    let result = capture::screenshot_to_clipboard(kind)
+                        .map(|()| {
+                            if matches!(kind, ScreenshotKind::Region) {
+                                "Snipping tool opened.".to_owned()
+                            } else {
+                                "Screenshot copied to clipboard.".to_owned()
+                            }
+                        })
+                        .map_err(|e| format!("Screenshot failed: {e}"));
+                    let _ = tx.send(Incoming::ToolResult(result));
+                    wake.wake();
+                });
+            }
+            Effect::OcrClipboard => {
+                let tx = self.tx.clone();
+                let wake = self.wake.clone();
+                std::thread::spawn(move || {
+                    let result = (|| -> Result<String, String> {
+                        let text =
+                            capture::ocr_clipboard().map_err(|e| format!("OCR failed: {e}"))?;
+                        let text = text.trim();
+                        if text.is_empty() {
+                            return Err("OCR failed: no text was found".to_owned());
+                        }
+                        input::set_clipboard_text(text).map_err(|e| format!("Copy failed: {e}"))?;
+                        Ok("OCR text copied.".to_owned())
+                    })();
+                    let _ = tx.send(Incoming::ToolResult(result));
+                    wake.wake();
+                });
+            }
+            Effect::AnnotateClipboard => {
+                let tx = self.tx.clone();
+                let wake = self.wake.clone();
+                std::thread::spawn(move || {
+                    let result = capture::annotate_clipboard()
+                        .map(|()| "Opened the clipboard image in Paint.".to_owned())
+                        .map_err(|e| format!("Annotate failed: {e}"));
+                    let _ = tx.send(Incoming::ToolResult(result));
+                    wake.wake();
+                });
+            }
+            Effect::PickColor => self.enter_view(View::ColorPicker),
+            Effect::GeneratePassword(length) => match crypto::random_password(length) {
+                Ok(password) => match input::set_clipboard_text(&password) {
+                    Ok(()) => {
+                        self.status
+                            .set(Some(format!("Password copied ({length} chars).")));
+                    }
+                    Err(e) => self.report_error(format!("Copy failed: {e}")),
+                },
+                Err(e) => self.report_error(format!("Generate password failed: {e}")),
+            },
+            Effect::SaveWindowLayout => self.open_layout_prompt(),
+            Effect::RestoreWindowLayout(name) => {
+                let preset = {
+                    let engine = self.engine.borrow();
+                    engine
+                        .sources
+                        .config
+                        .window_presets
+                        .iter()
+                        .find(|preset| preset.name.trim().eq_ignore_ascii_case(name.trim()))
+                        .cloned()
+                };
+                match preset {
+                    None => {
+                        self.report_error(format!("Window layout \"{name}\" was not found."));
+                    }
+                    Some(preset) => match window::restore_layout(&preset.windows) {
+                        Ok(moved) => {
+                            self.status.set(Some(if moved == 0 {
+                                format!("No matching windows for \"{name}\".")
+                            } else {
+                                format!("Restored {moved} window(s) in \"{name}\".")
+                            }));
+                        }
+                        Err(e) => self.report_error(format!("Restore layout failed: {e}")),
+                    },
+                }
+            }
+            Effect::DeleteWindowLayout(name) => {
+                let result = self.change_config(|config| {
+                    let before = config.window_presets.len();
+                    config
+                        .window_presets
+                        .retain(|preset| !preset.name.trim().eq_ignore_ascii_case(name.trim()));
+                    if config.window_presets.len() == before {
+                        return Err(format!("Window layout \"{name}\" was not found."));
+                    }
+                    Ok(())
+                });
+                match result {
+                    Ok(()) => {
+                        self.status.set(Some("Window layout deleted.".to_owned()));
+                    }
+                    Err(e) => self.report_error(e),
+                }
+            }
+            Effect::RunMacro(name) => self.run_macro(&name),
+            Effect::InstallPlugin => self.open_plugin_prompt(),
+            Effect::UpdatePlugins => {
+                if self.plugin_updating.replace(true) {
+                    return;
+                }
+                self.status
+                    .set(Some("Checking for plugin updates…".to_owned()));
+                let plugins = self.paths.plugins.clone();
+                let tx = self.tx.clone();
+                let wake = self.wake.clone();
+                std::thread::spawn(move || {
+                    let result = update_plugins_in(&plugins);
+                    let _ = tx.send(Incoming::PluginResult(result));
+                    wake.wake();
+                });
+            }
+            Effect::Rollback => match self.rollback() {
+                Ok(message) => {
+                    self.status.set(Some(message));
+                }
+                Err(e) => self.report_error(e),
+            },
+            Effect::ConnectWifi(profile) => match system::connect_wifi(&profile) {
+                Ok(()) => {
+                    self.status
+                        .set(Some(format!("Connected to Wi-Fi \"{profile}\".")));
+                }
+                Err(e) => self.report_error(format!("Wi-Fi failed: {e}")),
+            },
+        }
+    }
+
+    fn sync_notes(&self) {
+        let notes = self.notes_store.borrow().list().to_vec();
+        let mut engine = self.engine.borrow_mut();
+        engine.sources.notes = notes;
+        engine.rebuild();
+    }
+
+    fn save_notes(&self) {
+        let store = self.notes_store.borrow().clone();
+        if let Err(e) = storage::save(&self.paths.notes, &store) {
+            self.report_error(format!("Save notes: {e}"));
+        }
+    }
+
+    fn sync_timers(&self) {
+        let timers = self.timers_store.borrow().list().to_vec();
+        let mut engine = self.engine.borrow_mut();
+        engine.sources.timers = timers;
+        engine.rebuild();
+    }
+
+    fn save_timers(&self) {
+        let store = self.timers_store.borrow().clone();
+        if let Err(e) = storage::save(&self.paths.timers, &store) {
+            self.report_error(format!("Save timers: {e}"));
+        }
+    }
+
+    fn tick_timers(&self) {
+        let now = now_secs();
+        let due = self.timers_store.borrow_mut().take_due(now);
+        let had_due = !due.is_empty();
+        if had_due {
+            self.sync_timers();
+            self.save_timers();
+            for timer in &due {
+                let title = if timer.reminder { "Reminder" } else { "Timer" };
+                if let Some(host) = self.host.borrow().as_ref() {
+                    let _ = host.notify(title, &timer.label);
+                }
+            }
+        }
+        let view = self.current_view();
+        if (had_due && view == View::Root) || (self.visible.get() && view == View::Timers) {
+            self.refresh(false);
+        }
+    }
+
+    fn sample_color(&self) -> bool {
+        match capture::color_at_cursor() {
+            Ok(color) => {
+                let mut engine = self.engine.borrow_mut();
+                if engine.sources.color != Some(color) {
+                    engine.sources.color = Some(color);
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// The colour sampled by the picker, as RGB.
+    pub fn current_color(&self) -> Option<(u8, u8, u8)> {
+        self.engine.borrow().sources.color
+    }
+
+    fn rotate_backup(&self) {
+        let now = now_secs();
+        self.last_backup.set(now);
+        let rotation = usize::from(self.config().backup_rotation);
+        if rotation == 0 {
+            return;
+        }
+        let backup = {
+            let engine = self.engine.borrow();
+            Backup {
+                config: engine.sources.config.clone(),
+                clipboard: engine.sources.history.clone(),
+                frecency: engine.sources.frecency.clone(),
+            }
+        };
+        let folder = self.paths.backups.clone();
+        std::thread::spawn(move || {
+            if std::fs::create_dir_all(&folder).is_err() {
+                return;
+            }
+            let path = folder.join(format!("backup-{now}.json"));
+            if !path.exists() && storage::save(&path, &backup).is_err() {
+                return;
+            }
+            let mut files: Vec<(u64, PathBuf)> = Vec::new();
+            let Ok(entries) = std::fs::read_dir(&folder) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if let Some(stamp) = name
+                    .strip_prefix("backup-")
+                    .and_then(|rest| rest.strip_suffix(".json"))
+                    .and_then(|rest| rest.parse::<u64>().ok())
+                {
+                    let path = entry.path();
+                    if path.is_file() {
+                        files.push((stamp, path));
+                    }
+                }
+            }
+            files.sort_by_key(|(stamp, _)| *stamp);
+            while files.len() > rotation {
+                let (_, old) = files.remove(0);
+                let _ = std::fs::remove_file(old);
+            }
+        });
+    }
+
+    fn spawn_search_sources(&self) {
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            let browser = search_sources::browser_entries();
+            let recent = search_sources::recent_documents();
+            let _ = tx.send(Incoming::SearchSources { browser, recent });
+            wake.wake();
+        });
+    }
+
+    /// Runs a command sent by another launch or a `snaplauncher://` link.
+    pub fn handle_command(&self, command: &str) {
+        let command = command.trim();
+        if command.is_empty() || command.eq_ignore_ascii_case("show") {
+            self.show();
+            return;
+        }
+        if command.eq_ignore_ascii_case("settings") {
+            self.open_settings();
+            return;
+        }
+        if command.eq_ignore_ascii_case("quit") {
+            self.dispatch_effect(Effect::Quit, View::Root);
+            return;
+        }
+        if let Some(query) = command_arg_from(command, "search") {
+            let query = query.trim();
+            if query.is_empty() {
+                self.show();
+                return;
+            }
+            self.show();
+            if self.current_view() != View::Root {
+                self.enter_view(View::Root);
+            }
+            self.query.set(query.to_owned());
+            self.last_query.borrow_mut().clear();
+            self.sync_query();
+            self.last_query.borrow_mut().clear();
+            self.focus_field();
+            return;
+        }
+        if let Some(target) = command_arg_from(command, "run") {
+            let target = target.trim();
+            if target.is_empty() {
+                self.show();
+                return;
+            }
+            let found = {
+                let engine = self.engine.borrow();
+                engine
+                    .root_by_title(target)
+                    .or_else(|| engine.root_by_id(target))
+                    .map(|item| {
+                        (
+                            item.id.clone(),
+                            item.actions.first().map(|action| action.effect.clone()),
+                        )
+                    })
+            };
+            if let Some((id, Some(effect))) = found {
+                match effect {
+                    Effect::Push(view) => {
+                        self.show();
+                        self.enter_view(view);
+                    }
+                    effect => {
+                        if matches!(effect, Effect::RunScript(_)) && !self.effect_hides(&effect) {
+                            self.show();
+                        }
+                        self.run_item_action(id, effect, View::Root);
+                    }
+                }
+                return;
+            }
+            self.show();
+            if self.current_view() != View::Root {
+                self.enter_view(View::Root);
+            }
+            self.query.set(target.to_owned());
+            self.last_query.borrow_mut().clear();
+            self.sync_query();
+            self.last_query.borrow_mut().clear();
+            self.focus_field();
+            return;
+        }
+        if let Some(target) = command_arg_from(command, "open") {
+            let target = target.trim();
+            if !target.is_empty()
+                && let Err(e) = shell::open(target)
+            {
+                self.report_error(format!("Open failed: {e}"));
+            }
+        }
+    }
+
+    fn open_note_prompt(&self) {
+        self.open_prompt(PromptState {
+            title: "Add Note".to_owned(),
+            hint: "Type a quick note, then save.".to_owned(),
+            steps: vec![PromptStep {
+                placeholder: "Note".to_owned(),
+                optional: false,
+                multiline: true,
+                initial: String::new(),
+            }],
+            answers: Vec::new(),
+            step: 0,
+            kind: PromptDone::Note,
+        });
+    }
+
+    fn open_layout_prompt(&self) {
+        self.open_prompt(PromptState {
+            title: "Save Window Layout".to_owned(),
+            hint: "Name this layout, then save.".to_owned(),
+            steps: vec![PromptStep {
+                placeholder: "Layout name".to_owned(),
+                optional: false,
+                multiline: false,
+                initial: String::new(),
+            }],
+            answers: Vec::new(),
+            step: 0,
+            kind: PromptDone::WindowLayout,
+        });
+    }
+
+    fn open_plugin_prompt(&self) {
+        self.open_prompt(PromptState {
+            title: "Install Plugin".to_owned(),
+            hint: "Enter a plugin folder, .zip file or https:// URL.".to_owned(),
+            steps: vec![PromptStep {
+                placeholder: "URL or path".to_owned(),
+                optional: false,
+                multiline: false,
+                initial: String::new(),
+            }],
+            answers: Vec::new(),
+            step: 0,
+            kind: PromptDone::PluginUrl,
+        });
+    }
+
+    fn run_macro(&self, name: &str) {
+        let macro_ = {
+            let engine = self.engine.borrow();
+            macros::find(&engine.sources.config.macros, name).cloned()
+        };
+        let Some(macro_) = macro_ else {
+            self.report_error(format!("Macro \"{name}\" was not found."));
+            return;
+        };
+        if macro_.steps.is_empty() {
+            self.report_error(format!("Macro \"{name}\" has no steps."));
+            return;
+        }
+        let generation = self.macro_generation.get().wrapping_add(1);
+        self.macro_generation.set(generation);
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            for step in macro_.steps {
+                if step.wait_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(step.wait_ms));
+                }
+                if step.action == MacroAction::Wait {
+                    continue;
+                }
+                let _ = tx.send(Incoming::MacroStep { generation, step });
+                wake.wake();
+            }
+        });
+    }
+
+    fn run_macro_step(&self, step: MacroStep) {
+        let value = step.value.trim();
+        match step.action {
+            MacroAction::Wait => {}
+            MacroAction::Open | MacroAction::Url => {
+                if let Err(e) = shell::open(value) {
+                    self.report_error(format!("Macro step failed: {e}"));
+                }
+            }
+            MacroAction::Script => {
+                self.run_chained_script(value);
+            }
+            MacroAction::Paste => {
+                if let Err(e) = input::set_clipboard_text(value) {
+                    self.report_error(format!("Macro paste failed: {e}"));
+                    return;
+                }
+                if let Some(hwnd) = self.last_foreground.get() {
+                    let tx = self.tx.clone();
+                    let wake = self.wake.clone();
+                    std::thread::spawn(move || {
+                        let result = input::paste_into(hwnd).map_err(|e| e.to_string());
+                        let _ = tx.send(Incoming::Paste(result));
+                        wake.wake();
+                    });
+                }
+            }
+        }
+    }
+
+    fn script_by_target(&self, target: &str) -> Option<Script> {
+        let target = target.trim();
+        if target.is_empty() {
+            return None;
+        }
+        let engine = self.engine.borrow();
+        engine
+            .sources
+            .scripts
+            .iter()
+            .find(|script| {
+                script.title.trim().eq_ignore_ascii_case(target)
+                    || script.path == Path::new(target)
+                    || script.path.to_string_lossy().eq_ignore_ascii_case(target)
+            })
+            .cloned()
+    }
+
+    fn run_chained_script(&self, target: &str) -> bool {
+        let Some(script) = self.script_by_target(target) else {
+            self.report_error(format!("Script not found: {target}"));
+            return false;
+        };
+        if script.background || (script.arguments.is_empty() && !script.output) {
+            let options = script_options(&script, Vec::new());
+            if let Err(e) = shell::run_script_with(&script.path, &options) {
+                self.report_error(format!("Run script failed: {e}"));
+                return false;
+            }
+        } else {
+            if !self.visible.get() {
+                self.show();
+            }
+            self.start_script(script);
+        }
+        true
+    }
+
+    fn run_output_actions(&self, text: &str) {
+        let actions = script::parse_output_actions(text);
+        if actions.is_empty() {
+            return;
+        }
+        let mut ran = 0_usize;
+        for action in actions {
+            match action {
+                OutputAction::Copy(text) => match input::set_clipboard_text(&text) {
+                    Ok(()) => ran += 1,
+                    Err(e) => self.report_error(format!("Copy failed: {e}")),
+                },
+                OutputAction::Open(target) => match shell::open(&target) {
+                    Ok(()) => ran += 1,
+                    Err(e) => self.report_error(format!("Open failed: {e}")),
+                },
+                OutputAction::Notify { title, body } => {
+                    if let Some(host) = self.host.borrow().as_ref() {
+                        let _ = host.notify(&title, &body);
+                        ran += 1;
+                    }
+                }
+                OutputAction::Chain(target) => {
+                    if self.run_chained_script(&target) {
+                        ran += 1;
+                    }
+                }
+            }
+        }
+        if ran > 0 {
+            self.status.set(Some(format!(
+                "Ran {ran} output action{}.",
+                if ran == 1 { "" } else { "s" }
+            )));
+        }
+    }
+
+    fn reload_scripts(&self) {
+        let scripts = discover_scripts(&self.paths, &self.config());
+        let mut engine = self.engine.borrow_mut();
+        engine.sources.scripts = scripts;
+        engine.rebuild();
+        drop(engine);
+        if self.current_view() == View::Root {
+            self.refresh(false);
+        }
+    }
+
+    /// The version saved before the last update, when a rollback is possible.
+    pub fn rollback_available(&self) -> Option<String> {
+        let meta: RollbackMeta = storage::load(&self.paths.rollback_meta).ok().flatten()?;
+        if !self.paths.rollback_exe.is_file() {
+            return None;
+        }
+        let version = meta.version.trim();
+        (!version.is_empty()).then(|| version.to_owned())
+    }
+
+    /// Restores the previous executable after this process exits.
+    pub fn rollback(&self) -> Result<String, String> {
+        let Some(version) = self.rollback_available() else {
+            return Err("No previous version is saved.".to_owned());
+        };
+        let current =
+            std::env::current_exe().map_err(|e| format!("Couldn't find the running app: {e}"))?;
+        let script = format!(
+            "Start-Sleep -Milliseconds 1200; Copy-Item -LiteralPath {} -Destination {} -Force; Start-Process -FilePath {}",
+            ps_quote(&self.paths.rollback_exe.to_string_lossy()),
+            ps_quote(&current.to_string_lossy()),
+            ps_quote(&current.to_string_lossy()),
+        );
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &script,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Couldn't start the rollback: {e}"))?;
+        let _ = std::fs::remove_file(&self.paths.rollback_meta);
+        let weak = self.this.clone();
+        self.tasks.spawn(async move {
+            zgx::timer::sleep(Duration::from_millis(200)).await;
+            if let Some(app) = weak.upgrade() {
+                app.dispatch_effect(Effect::Quit, View::Root);
+            }
+        });
+        Ok(format!("Rolling back to {version}…"))
+    }
+
+    fn update_file_preview(&self) {
+        let path = self
+            .with_selected_untracked(|item| {
+                item.actions.iter().find_map(|action| match &action.effect {
+                    Effect::Open(target) => {
+                        let path = Path::new(target.as_ref());
+                        path.is_file().then(|| target.to_string())
+                    }
+                    _ => None,
+                })
+            })
+            .flatten();
+        let key = match &path {
+            Some(path) => match std::fs::metadata(path) {
+                Ok(meta) => format!("{path}|{}|{:?}", meta.len(), meta.modified().ok()),
+                Err(_) => path.clone(),
+            },
+            None => String::new(),
+        };
+        {
+            let mut last = self.preview_key.borrow_mut();
+            if *last == key {
+                return;
+            }
+            *last = key;
+        }
+        let preview = path
+            .as_deref()
+            .and_then(|path| file_preview_text(Path::new(path)));
+        let changed = self
+            .file_preview
+            .with_untracked(|old| old.as_deref() != preview.as_deref());
+        if changed {
+            self.file_preview.set(preview);
         }
     }
 
@@ -3033,23 +4000,32 @@ impl App {
         if let Err(e) = self.saver.save(Snapshot::Frecency(snapshot.clone())) {
             self.report_error(format!("Save frecency: {e}"));
         }
-        let folder = self.engine.borrow().sources.config.sync.folder.clone();
-        if let Some(folder) = folder {
+        let (folder, sync) = {
+            let engine = self.engine.borrow();
+            (
+                engine.sources.config.sync.folder.clone(),
+                engine.sources.config.sync.clone(),
+            )
+        };
+        if let Some(folder) = folder
+            && sync.frecency
+            && sync_passphrase(&sync).is_ok()
+        {
             let _ = std::thread::Builder::new()
                 .name("snap-sync-frecency".into())
                 .spawn(move || {
-                    let _ = push_sync_frecency(&folder, &snapshot);
+                    let _ = push_sync_frecency(&folder, &sync, &snapshot);
                 });
         }
     }
 
     fn save_history(&self) {
-        let (snapshot, folder, clipboard) = {
+        let (snapshot, folder, sync) = {
             let engine = self.engine.borrow();
             (
                 engine.sources.history.clone(),
                 engine.sources.config.sync.folder.clone(),
-                engine.sources.config.sync.clipboard,
+                engine.sources.config.sync.clone(),
             )
         };
         let removed = self.clips.update_referenced(&snapshot);
@@ -3059,12 +4035,15 @@ impl App {
         if let Err(e) = self.saver.save(Snapshot::Clipboard(snapshot.clone())) {
             self.report_error(format!("Save clipboard: {e}"));
         }
-        if let Some(folder) = folder {
+        if let Some(folder) = folder
+            && sync.clipboard
+            && sync_passphrase(&sync).is_ok()
+        {
             let clips = self.paths.clips.clone();
             let _ = std::thread::Builder::new()
                 .name("snap-sync-clipboard".into())
                 .spawn(move || {
-                    let _ = push_sync_history(&folder, &clips, clipboard, &snapshot);
+                    let _ = push_sync_history(&folder, &clips, &sync, &snapshot);
                 });
         }
     }
@@ -3245,6 +4224,7 @@ impl App {
             prompt.as_ref().map_or("Save", |prompt| match &prompt.kind {
                 PromptDone::Transfer { copy: false, .. } => "Move",
                 PromptDone::Transfer { copy: true, .. } => "Copy",
+                PromptDone::PluginUrl => "Install",
                 _ if prompt.step + 1 >= prompt.steps.len() => "Save",
                 _ => "Next",
             })
@@ -3394,6 +4374,98 @@ impl App {
                 self.save_history();
                 self.enter_view(View::Clipboard);
             }
+            PromptDone::Note => {
+                let text = run.answers.first().cloned().unwrap_or_default();
+                let added = self
+                    .notes_store
+                    .borrow_mut()
+                    .add(&text, now_secs())
+                    .is_some();
+                if !added {
+                    self.status.set(Some("Enter some text.".to_owned()));
+                    self.focus_field();
+                    return;
+                }
+                self.sync_notes();
+                self.save_notes();
+                self.prompt.set(None);
+                self.prompt_text.set(String::new());
+                self.enter_view(View::Notes);
+                self.status.set(Some("Note saved.".to_owned()));
+            }
+            PromptDone::WindowLayout => {
+                let name = run
+                    .answers
+                    .first()
+                    .map(|answer| answer.trim().to_owned())
+                    .unwrap_or_default();
+                if name.is_empty() {
+                    self.status
+                        .set(Some("Layout name: enter a value".to_owned()));
+                    self.focus_field();
+                    return;
+                }
+                let windows = window::capture_layout();
+                if windows.is_empty() {
+                    self.status.set(Some("No windows to capture.".to_owned()));
+                    self.focus_field();
+                    return;
+                }
+                let result = self.change_config(|config| {
+                    let preset = WindowPreset {
+                        name: name.clone(),
+                        windows: windows.clone(),
+                    };
+                    if let Some(existing) = config
+                        .window_presets
+                        .iter_mut()
+                        .find(|preset| preset.name.trim().eq_ignore_ascii_case(name.trim()))
+                    {
+                        *existing = preset;
+                    } else {
+                        config.window_presets.push(preset);
+                    }
+                    Ok(())
+                });
+                match result {
+                    Ok(()) => {
+                        self.prompt.set(None);
+                        self.prompt_text.set(String::new());
+                        self.enter_view(View::Root);
+                        self.status
+                            .set(Some(format!("Saved window layout \"{name}\".")));
+                    }
+                    Err(e) => {
+                        self.status.set(Some(e));
+                        self.focus_field();
+                    }
+                }
+            }
+            PromptDone::PluginUrl => {
+                let source = run
+                    .answers
+                    .first()
+                    .map(|answer| answer.trim().to_owned())
+                    .unwrap_or_default();
+                if source.is_empty() {
+                    self.status
+                        .set(Some("URL or path: enter a value".to_owned()));
+                    self.focus_field();
+                    return;
+                }
+                self.prompt.set(None);
+                self.prompt_text.set(String::new());
+                self.enter_view(View::Root);
+                self.status.set(Some("Installing plugin…".to_owned()));
+                let plugins = self.paths.plugins.clone();
+                let tx = self.tx.clone();
+                let wake = self.wake.clone();
+                std::thread::spawn(move || {
+                    let result = install_plugin_source(&source, &plugins);
+                    let _ = tx.send(Incoming::PluginResult(result));
+                    wake.wake();
+                });
+            }
         }
     }
 
@@ -3404,6 +4476,7 @@ impl App {
         let back = match &run.kind {
             PromptDone::Snippet { back, .. } | PromptDone::Transfer { back, .. } => *back,
             PromptDone::EditClip { .. } => View::Clipboard,
+            PromptDone::Note | PromptDone::WindowLayout | PromptDone::PluginUrl => View::Root,
         };
         self.prompt.set(None);
         self.prompt_text.set(String::new());
@@ -3461,9 +4534,15 @@ impl App {
     }
 
     fn queue_sync_config(&self, config: &Config) {
+        if !config.sync.settings {
+            return;
+        }
         let Some(folder) = config.sync.folder.clone() else {
             return;
         };
+        if sync_passphrase(&config.sync).is_err() {
+            return;
+        }
         let config = config.clone();
         let _ = std::thread::Builder::new()
             .name("snap-sync-config".into())
@@ -3476,37 +4555,40 @@ impl App {
         if self.sync_checking.replace(true) {
             return;
         }
-        let (folder, clipboard) = {
-            let engine = self.engine.borrow();
-            (
-                engine.sources.config.sync.folder.clone(),
-                engine.sources.config.sync.clipboard,
-            )
-        };
-        let Some(folder) = folder else {
+        let sync = self.engine.borrow().sources.config.sync.clone();
+        let Some(folder) = sync.folder.clone() else {
             self.sync_checking.set(false);
             return;
         };
+        if sync_passphrase(&sync).is_err() {
+            self.sync_checking.set(false);
+            return;
+        }
         let paths = self.paths.clone();
         let tx = self.tx.clone();
         let wake = self.wake.clone();
         std::thread::spawn(move || {
-            let pulled = pull_sync_snapshot(&folder, &paths, clipboard).map(Box::new);
-            let _ = tx.send(Incoming::SyncPulled(pulled));
+            let result = match pull_sync_snapshot(&folder, &paths, &sync) {
+                Ok(pulled) => Incoming::SyncPulled(pulled.map(Box::new)),
+                Err(error) => Incoming::SyncError(error),
+            };
+            let _ = tx.send(result);
             wake.wake();
         });
     }
 
     fn apply_sync_pulled(&self, pulled: SyncPulled) {
         if let Some(config) = pulled.config {
-            let old_hotkey = self.config().hotkey;
-            let old_login = self.config().launch_at_login;
-            if let Err(e) = self.apply_config(config, old_hotkey, old_login) {
+            let local = self.config();
+            let old_hotkey = local.hotkey.clone();
+            let old_login = local.launch_at_login;
+            let merged = merge_config(&local, &config);
+            if let Err(e) = self.apply_config(merged, old_hotkey, old_login) {
                 self.report_error(format!("Sync: {e}"));
             }
         }
         if let Some(history) = pulled.history {
-            self.engine.borrow_mut().sources.history = history;
+            self.engine.borrow_mut().sources.history.merge(&history);
             self.save_history();
             let files: Vec<String> = self
                 .engine
@@ -3543,7 +4625,7 @@ impl App {
             }
         }
         if let Some(frecency) = pulled.frecency {
-            self.engine.borrow_mut().sources.frecency = frecency;
+            self.engine.borrow_mut().sources.frecency.merge(&frecency);
             let snapshot = self.engine.borrow().sources.frecency.clone();
             if let Err(e) = self.saver.save(Snapshot::Frecency(snapshot)) {
                 self.report_error(format!("Save frecency: {e}"));
@@ -3624,17 +4706,12 @@ impl App {
     }
 
     pub fn sync_now(&self) -> Result<String, String> {
-        let (folder, clipboard) = {
-            let engine = self.engine.borrow();
-            (
-                engine.sources.config.sync.folder.clone(),
-                engine.sources.config.sync.clipboard,
-            )
-        };
-        let Some(folder) = folder else {
+        let sync = self.config().sync;
+        let Some(folder) = sync.folder.clone() else {
             return Err("No sync folder is set.".to_owned());
         };
-        if let Some(pulled) = pull_sync_snapshot(&folder, &self.paths, clipboard) {
+        sync_passphrase(&sync)?;
+        if let Some(pulled) = pull_sync_snapshot(&folder, &self.paths, &sync)? {
             self.apply_sync_pulled(pulled);
         }
         let config = self.config();
@@ -3647,11 +4724,10 @@ impl App {
                 engine.sources.frecency.clone(),
             )
         };
-        push_sync_frecency(&folder, &frecency).map_err(|e| format!("Sync failed: {e}"))?;
-        if config.sync.clipboard {
-            push_sync_history(&folder, &self.paths.clips, true, &history)
-                .map_err(|e| format!("Sync failed: {e}"))?;
-        }
+        let sync = self.config().sync;
+        push_sync_frecency(&folder, &sync, &frecency).map_err(|e| format!("Sync failed: {e}"))?;
+        push_sync_history(&folder, &self.paths.clips, &sync, &history)
+            .map_err(|e| format!("Sync failed: {e}"))?;
         Ok("Synced.".to_owned())
     }
 
@@ -3677,9 +4753,13 @@ impl App {
     }
 
     fn maybe_check_updates(&self) {
-        let enabled = self.engine.borrow().sources.config.online.updates;
+        let (enabled, channel, policy) = {
+            let engine = self.engine.borrow();
+            let online = &engine.sources.config.online;
+            (online.updates, online.channel, online.update_policy)
+        };
         let due = update_check_due(
-            enabled,
+            enabled && policy != UpdatePolicy::Manual,
             now_secs(),
             self.update_last_success.get(),
             self.update_last_failure.get(),
@@ -3688,19 +4768,50 @@ impl App {
         if !due {
             return;
         }
+        self.spawn_update_check(channel);
+    }
+
+    /// Checks GitHub now, bypassing the daily schedule and the update policy.
+    /// Used by the Settings "Check Now" button, including for `Manual`.
+    pub fn check_updates_now(&self) -> Result<String, String> {
+        let (enabled, channel) = {
+            let engine = self.engine.borrow();
+            let online = &engine.sources.config.online;
+            (online.updates, online.channel)
+        };
+        if !enabled {
+            return Err("Turn on Check for updates first.".to_owned());
+        }
+        if self.update_checking.get() {
+            return Ok("Already checking for updates.".to_owned());
+        }
+        self.spawn_update_check(channel);
+        Ok("Checking for updates…".to_owned())
+    }
+
+    fn spawn_update_check(&self, channel: UpdateChannel) {
         self.update_checking.set(true);
         let tx = self.tx.clone();
         let wake = self.wake.clone();
         let path = self.paths.updates.clone();
         let agent = format!("SnapLauncher/{}", env!("CARGO_PKG_VERSION"));
         std::thread::spawn(move || {
-            let release = http::get(
-                "api.github.com",
-                "/repos/Cog-Works/snaplauncher/releases/latest",
-                &agent,
-            )
-            .ok()
-            .and_then(|body| update::parse(&body));
+            let release = match channel {
+                UpdateChannel::Stable => http::get(
+                    "api.github.com",
+                    "/repos/Cog-Works/snaplauncher/releases/latest",
+                    &agent,
+                )
+                .ok()
+                .and_then(|body| update::parse_with_channel(&body, UpdateChannel::Stable)),
+                UpdateChannel::Beta => http::get(
+                    "api.github.com",
+                    "/repos/Cog-Works/snaplauncher/releases?per_page=20",
+                    &agent,
+                )
+                .ok()
+                .and_then(|body| update::parse_list(&body, UpdateChannel::Beta)),
+            };
             let result = release.map(|release| {
                 let checked_at = now_secs();
                 let state = UpdateState {
@@ -3825,6 +4936,12 @@ impl App {
                 "{version} is available.",
                 &[("version", &version_text(release.version))],
             ),
+            None if engine.sources.config.online.update_policy == UpdatePolicy::Manual => {
+                crate::i18n::t_args(
+                    "You have {version}. Checks only when you press Check Now.",
+                    &[("version", env!("CARGO_PKG_VERSION"))],
+                )
+            }
             None => crate::i18n::t_args(
                 "You have {version}. Asks GitHub once a day.",
                 &[("version", env!("CARGO_PKG_VERSION"))],
@@ -4017,6 +5134,7 @@ impl App {
         }
         let appearance = config.appearance.clone();
         self.appearance.set(appearance.clone());
+        self.accessibility.set(config.accessibility);
         theme::set_text_scale(appearance.font_scale);
         apply_font_family(&appearance.font);
         self.queue_sync_config(&config);
@@ -4030,11 +5148,14 @@ impl App {
         let pinned_changed = old.pinned != config.pinned;
         let online_changed = old.online != config.online;
         let updates_was_on = old.online.updates;
+        let layout_changed =
+            old.window_presets != config.window_presets || old.macros != config.macros;
         let refresh = match self.current_view() {
             View::Root => {
                 links_changed
                     || online_changed
                     || pinned_changed
+                    || layout_changed
                     || old.aliases != config.aliases
                     || old.web_searches != config.web_searches
                     || scripts_changed
@@ -4048,7 +5169,7 @@ impl App {
         }
         engine.sources.config = config;
         let updates_on = engine.sources.config.online.updates;
-        if links_changed || scripts_changed {
+        if links_changed || scripts_changed || layout_changed {
             engine.rebuild();
         }
         drop(engine);
@@ -4282,6 +5403,7 @@ impl App {
             errors.push(format!("Launch at login: {e}"));
         }
         let appearance = config.appearance.clone();
+        self.accessibility.set(config.accessibility);
         theme::set_text_scale(appearance.font_scale);
         apply_font_family(&appearance.font);
         {
@@ -4324,6 +5446,7 @@ impl App {
         if self.selection.with_untracked(|s| *s) != index {
             self.selection.set(index);
             self.update_clip_preview();
+            self.update_file_preview();
         }
     }
 
@@ -4332,6 +5455,8 @@ impl App {
             return;
         }
         self.selection.set(index);
+        self.update_clip_preview();
+        self.update_file_preview();
         self.run_action(0);
     }
 
@@ -4408,6 +5533,20 @@ fn apply_font_family(font: &Option<String>) {
     }
 }
 
+/// Removes output-action marker lines from text shown in the script view.
+fn strip_output_actions(text: &str) -> String {
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            !["::copy::", "::open::", "::notify::", "::chain::"]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        })
+        .collect();
+    kept.join("\n")
+}
+
 fn script_options(script: &Script, values: Vec<String>) -> ScriptOptions {
     ScriptOptions {
         arguments: values,
@@ -4441,27 +5580,135 @@ fn append_script_chunk(text: &mut String, bytes: &[u8]) {
     }
 }
 
-fn push_sync_config(folder: &Path, config: &Config) -> io::Result<()> {
-    std::fs::create_dir_all(folder)?;
-    storage::save(&folder.join("config.json"), config)
+fn sync_passphrase(sync: &SyncConfig) -> Result<Option<String>, String> {
+    if !sync.encrypted {
+        return Ok(None);
+    }
+    match sync.passphrase.as_deref() {
+        Some(passphrase) if !passphrase.trim().is_empty() => Ok(Some(passphrase.to_owned())),
+        _ => Err("Set a sync passphrase first.".to_owned()),
+    }
 }
 
-fn push_sync_frecency(folder: &Path, frecency: &Frecency) -> io::Result<()> {
-    std::fs::create_dir_all(folder)?;
-    storage::save(&folder.join("frecency.json"), frecency)
+fn temp_file_name(tag: &str) -> PathBuf {
+    let count = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "snaplauncher-{tag}-{}-{nanos}-{count}.json",
+        std::process::id()
+    ))
+}
+
+fn write_sync_file<T: Serialize>(
+    path: &Path,
+    value: &T,
+    passphrase: Option<&str>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let Some(passphrase) = passphrase else {
+        return storage::save(path, value).map_err(|e| e.to_string());
+    };
+    let temp = temp_file_name("sync-encode");
+    let bytes = storage::save_snapshot(&temp, value)
+        .and_then(|()| std::fs::read(&temp))
+        .map_err(|e| e.to_string());
+    let _ = std::fs::remove_file(&temp);
+    let bytes = bytes?;
+    let encrypted = crypto::encrypt(passphrase, &bytes).map_err(|e| e.to_string())?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "sync".to_owned());
+    let staging = path.with_file_name(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    if let Err(e) = std::fs::write(&staging, &encrypted) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(e.to_string());
+    }
+    if let Err(e) = std::fs::rename(&staging, path) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+fn read_sync_file<T: DeserializeOwned>(
+    path: &Path,
+    passphrase: Option<&str>,
+) -> Result<Option<T>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    if crypto::is_encrypted(&bytes) {
+        let passphrase = passphrase
+            .filter(|passphrase| !passphrase.trim().is_empty())
+            .ok_or_else(|| "Set a sync passphrase first.".to_owned())?;
+        let plain = crypto::decrypt(passphrase, &bytes)
+            .map_err(|e| format!("Couldn't decrypt {}: {e}", path.display()))?;
+        let temp = temp_file_name("sync-decode");
+        let parsed = std::fs::write(&temp, &plain)
+            .map_err(|e| e.to_string())
+            .and_then(|()| storage::load::<T>(&temp).map_err(|e| e.to_string()));
+        let _ = std::fs::remove_file(&temp);
+        return parsed;
+    }
+    storage::load::<T>(path).map_err(|e| e.to_string())
+}
+
+fn push_sync_config(folder: &Path, config: &Config) -> Result<(), String> {
+    if !config.sync.settings {
+        return Ok(());
+    }
+    let passphrase = sync_passphrase(&config.sync)?;
+    let mut stripped = config.clone();
+    stripped.sync.passphrase = None;
+    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    write_sync_file(
+        &folder.join("config.json"),
+        &stripped,
+        passphrase.as_deref(),
+    )
+}
+
+fn push_sync_frecency(folder: &Path, sync: &SyncConfig, frecency: &Frecency) -> Result<(), String> {
+    if !sync.frecency {
+        return Ok(());
+    }
+    let passphrase = sync_passphrase(sync)?;
+    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    write_sync_file(
+        &folder.join("frecency.json"),
+        frecency,
+        passphrase.as_deref(),
+    )
 }
 
 fn push_sync_history(
     folder: &Path,
     clips_dir: &Path,
-    clipboard: bool,
+    sync: &SyncConfig,
     history: &History,
-) -> io::Result<()> {
-    if !clipboard {
+) -> Result<(), String> {
+    if !sync.clipboard {
         return Ok(());
     }
-    std::fs::create_dir_all(folder)?;
-    storage::save(&folder.join("clipboard.json"), history)?;
+    let passphrase = sync_passphrase(sync)?;
+    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    write_sync_file(
+        &folder.join("clipboard.json"),
+        history,
+        passphrase.as_deref(),
+    )?;
     let sync_clips = folder.join("clips");
     for clip in history.images() {
         let Some(image) = clip.image() else {
@@ -4475,22 +5722,27 @@ fn push_sync_history(
         if !source.exists() {
             continue;
         }
-        std::fs::create_dir_all(&sync_clips)?;
+        std::fs::create_dir_all(&sync_clips).map_err(|e| e.to_string())?;
         let temp = dest.with_extension(format!("tmp-{}", std::process::id()));
         if std::fs::copy(&source, &temp).is_ok() {
             if let Err(e) = std::fs::rename(&temp, &dest) {
                 let _ = std::fs::remove_file(&temp);
-                return Err(e);
+                return Err(e.to_string());
             }
         } else {
             let _ = std::fs::remove_file(&temp);
-            return Err(io::Error::other("could not copy clipboard image"));
+            return Err("could not copy clipboard image".to_owned());
         }
     }
     Ok(())
 }
 
-fn pull_sync_snapshot(folder: &Path, paths: &Paths, clipboard: bool) -> Option<SyncPulled> {
+fn pull_sync_snapshot(
+    folder: &Path,
+    paths: &Paths,
+    sync: &SyncConfig,
+) -> Result<Option<SyncPulled>, String> {
+    let passphrase = sync_passphrase(sync)?;
     let newer = |remote: &Path, local: &Path| -> bool {
         let Ok(remote_time) = std::fs::metadata(remote).and_then(|meta| meta.modified()) else {
             return false;
@@ -4509,30 +5761,36 @@ fn pull_sync_snapshot(folder: &Path, paths: &Paths, clipboard: bool) -> Option<S
         folder: folder.to_path_buf(),
     };
     let mut any = false;
-    let config_path = folder.join("config.json");
-    if newer(&config_path, &paths.config)
-        && let Ok(Some(config)) = storage::load::<Config>(&config_path)
-    {
-        pulled.config = Some(config);
-        any = true;
+    if sync.settings {
+        let config_path = folder.join("config.json");
+        if newer(&config_path, &paths.config)
+            && let Some(config) = read_sync_file::<Config>(&config_path, passphrase.as_deref())?
+        {
+            pulled.config = Some(config);
+            any = true;
+        }
     }
-    let frecency_path = folder.join("frecency.json");
-    if newer(&frecency_path, &paths.frecency)
-        && let Ok(Some(frecency)) = storage::load::<Frecency>(&frecency_path)
-    {
-        pulled.frecency = Some(frecency);
-        any = true;
+    if sync.frecency {
+        let frecency_path = folder.join("frecency.json");
+        if newer(&frecency_path, &paths.frecency)
+            && let Some(frecency) =
+                read_sync_file::<Frecency>(&frecency_path, passphrase.as_deref())?
+        {
+            pulled.frecency = Some(frecency);
+            any = true;
+        }
     }
-    if clipboard {
+    if sync.clipboard {
         let clipboard_path = folder.join("clipboard.json");
         if newer(&clipboard_path, &paths.clipboard)
-            && let Ok(Some(history)) = storage::load::<History>(&clipboard_path)
+            && let Some(history) =
+                read_sync_file::<History>(&clipboard_path, passphrase.as_deref())?
         {
             pulled.history = Some(history);
             any = true;
         }
     }
-    any.then_some(pulled)
+    Ok(any.then_some(pulled))
 }
 
 fn query_changed(query: &Signal<String>, last: &RefCell<String>) -> bool {
@@ -4602,6 +5860,9 @@ pub fn view_name(view: View) -> &'static str {
         View::Prompt => "Prompt",
         View::Processes => "Processes",
         View::CalcHistory => "Calculator History",
+        View::Timers => "Timers",
+        View::Notes => "Notes",
+        View::ColorPicker => "Color Picker",
     }
 }
 
@@ -4644,6 +5905,536 @@ fn rates_fetch_due(
     let stale =
         crypto_missing || fetched_at.is_none_or(|at| elapsed_at_least(now, at, RATES_INTERVAL));
     stale && last_failure.is_none_or(|at| elapsed_at_least(now, at, RATES_RETRY))
+}
+
+fn normalize_date(input: &str) -> Option<String> {
+    let text = input.trim();
+    let lower = text.to_ascii_lowercase();
+    if lower == "today" || lower == "tomorrow" {
+        let now = shell::local_time();
+        let today = Date::new(i32::from(now.year), now.month, now.day)?;
+        let expression = if lower == "today" {
+            "today"
+        } else {
+            "today + 1 day"
+        };
+        return Some(dates::evaluate(expression, today)?.copy);
+    }
+    let mut parts = text.split('-');
+    let year: i32 = parts.next()?.parse().ok()?;
+    let month: u8 = parts.next()?.parse().ok()?;
+    let day: u8 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Date::new(year, month, day)?;
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+fn command_arg_from<'a>(command: &'a str, name: &str) -> Option<&'a str> {
+    let head = command.get(..name.len())?;
+    if !head.eq_ignore_ascii_case(name) {
+        return None;
+    }
+    let rest = &command[name.len()..];
+    if rest.is_empty() {
+        return Some("");
+    }
+    rest.chars()
+        .next()
+        .filter(|ch| ch.is_whitespace())
+        .map(|_| rest.trim())
+}
+
+fn ps_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn script_notify_body(text: &str, code: Option<i32>) -> String {
+    let trimmed = text.trim();
+    if !trimmed.is_empty() {
+        let first = trimmed.lines().next().unwrap_or(trimmed).trim();
+        return first.chars().take(200).collect();
+    }
+    match code {
+        Some(code) => format!("Finished with exit code {code}."),
+        None => "Finished.".to_owned(),
+    }
+}
+
+fn format_file_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    const GB: u64 = 1024 * MB;
+    if bytes >= GB {
+        format!("{:.1} GB", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn civil_from_days(days: i64) -> (i32, u8, u8) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + i64::from(month <= 2);
+    (year as i32, month as u8, day as u8)
+}
+
+fn format_utc_time(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        rem / 3_600,
+        (rem % 3_600) / 60
+    )
+}
+
+fn file_preview_text(path: &Path) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let mut out = String::new();
+    out.push_str(&name);
+    out.push('\n');
+    out.push_str(&path.to_string_lossy());
+    out.push('\n');
+    out.push_str(&format_file_size(metadata.len()));
+    if let Ok(modified) = metadata.modified()
+        && let Ok(duration) = modified.duration_since(UNIX_EPOCH)
+    {
+        out.push_str(" · ");
+        out.push_str(&format_utc_time(duration.as_secs()));
+    }
+    out.push_str("\n\n");
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let is_image = matches!(
+        extension.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "tif" | "tiff"
+    );
+    if is_image
+        && let Ok(bytes) = std::fs::read(path)
+        && let Ok(pixels) = image::decode(&bytes)
+    {
+        out.push_str(&format!("Image: {}×{}", pixels.width, pixels.height));
+        return Some(out);
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buffer = vec![0u8; FILE_PREVIEW_BYTES];
+    let read = file.read(&mut buffer).ok()?;
+    buffer.truncate(read);
+    if buffer.is_empty() {
+        return Some(out);
+    }
+    if buffer.contains(&0) {
+        out.push_str("Binary file.");
+        return Some(out);
+    }
+    let truncated = metadata.len() > FILE_PREVIEW_BYTES as u64;
+    let text = match String::from_utf8(buffer) {
+        Ok(text) => text,
+        Err(error) => {
+            let valid = error.utf8_error().valid_up_to();
+            let bytes = error.into_bytes();
+            if truncated && bytes.len() - valid <= 3 {
+                String::from_utf8_lossy(&bytes[..valid]).into_owned()
+            } else {
+                out.push_str("Binary file.");
+                return Some(out);
+            }
+        }
+    };
+    for (index, line) in text.lines().take(FILE_PREVIEW_LINES).enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        if line.chars().count() > FILE_PREVIEW_LINE_CHARS {
+            let short: String = line.chars().take(FILE_PREVIEW_LINE_CHARS).collect();
+            out.push_str(&short);
+            out.push('…');
+        } else {
+            out.push_str(line);
+        }
+    }
+    Some(out)
+}
+
+fn union_by<T: Clone>(remote: &[T], local: &[T], key: impl Fn(&T) -> String) -> Vec<T> {
+    let mut out = Vec::with_capacity(remote.len() + local.len());
+    let mut seen = BTreeSet::new();
+    for item in remote.iter().chain(local.iter()) {
+        if seen.insert(key(item)) {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
+/// Merges remote settings into the local ones, keeping local-only list entries.
+fn merge_config(local: &Config, remote: &Config) -> Config {
+    let mut merged = remote.clone();
+    merged.sync.passphrase = local.sync.passphrase.clone();
+    merged.window = local.window;
+    merged.snippets = union_by(&remote.snippets, &local.snippets, |snippet| {
+        snippet.name.trim().to_lowercase()
+    });
+    merged.quicklinks = union_by(&remote.quicklinks, &local.quicklinks, |link| {
+        link.name.trim().to_lowercase()
+    });
+    merged.aliases = union_by(&remote.aliases, &local.aliases, |alias| {
+        alias.alias.trim().to_lowercase()
+    });
+    merged.custom_scripts = union_by(&remote.custom_scripts, &local.custom_scripts, |script| {
+        let path = script.path.trim().to_lowercase();
+        if path.is_empty() {
+            script.name.trim().to_lowercase()
+        } else {
+            path
+        }
+    });
+    merged.hotkeys = union_by(&remote.hotkeys, &local.hotkeys, |hotkey| {
+        if hotkey.id.is_empty() {
+            hotkey.hotkey.trim().to_lowercase()
+        } else {
+            hotkey.id.to_lowercase()
+        }
+    });
+    merged.pinned = union_by(&remote.pinned, &local.pinned, |id| id.clone());
+    merged.window_presets = union_by(&remote.window_presets, &local.window_presets, |preset| {
+        preset.name.trim().to_lowercase()
+    });
+    merged.macros = union_by(&remote.macros, &local.macros, |macro_| {
+        macro_.name.trim().to_lowercase()
+    });
+    merged.disabled_plugins = union_by(&remote.disabled_plugins, &local.disabled_plugins, |name| {
+        name.clone()
+    });
+    merged
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn unique_temp_dir(tag: &str) -> PathBuf {
+    let count = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "snaplauncher-{tag}-{}-{nanos}-{count}",
+        std::process::id()
+    ))
+}
+
+fn powershell_hidden(script: &str) -> Result<std::process::Output, String> {
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Couldn't run PowerShell: {e}"))
+}
+
+fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    let script = format!(
+        "Expand-Archive -LiteralPath {} -DestinationPath {} -Force",
+        ps_quote(&zip.to_string_lossy()),
+        ps_quote(&dest.to_string_lossy())
+    );
+    let output = powershell_hidden(&script)?;
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if error.is_empty() {
+            "Couldn't extract the plugin archive.".to_owned()
+        } else {
+            format!("Couldn't extract the plugin archive: {error}")
+        });
+    }
+    Ok(())
+}
+
+fn find_plugin_folder(root: &Path) -> Result<PathBuf, String> {
+    if root.join("plugin.json").is_file() {
+        return Ok(root.to_path_buf());
+    }
+    let mut folders = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.join("plugin.json").is_file() {
+                folders.push(path);
+            }
+        }
+    }
+    match folders.len() {
+        1 => Ok(folders.remove(0)),
+        0 => Err("No plugin.json was found.".to_owned()),
+        _ => Err("The archive contains more than one plugin.".to_owned()),
+    }
+}
+
+fn sanitize_plugin_name(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let out = out.trim_matches(['-', '.']).to_owned();
+    if out.is_empty() {
+        "plugin".to_owned()
+    } else {
+        out
+    }
+}
+
+fn copy_dir_all(source: &Path, dest: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dest)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let target = dest.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_all(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn replace_plugin_folder(source: &Path, dest: &Path) -> Result<(), String> {
+    if dest.exists() {
+        std::fs::remove_dir_all(dest)
+            .map_err(|e| format!("Couldn't replace the old plugin: {e}"))?;
+    }
+    copy_dir_all(source, dest).map_err(|e| format!("Couldn't copy the plugin: {e}"))
+}
+
+fn install_plugin_source(source: &str, plugins_dir: &Path) -> Result<String, String> {
+    let source = source.trim().trim_matches('"');
+    if source.is_empty() {
+        return Err("Enter a URL or path.".to_owned());
+    }
+    let lower = source.to_ascii_lowercase();
+    let temp_root = unique_temp_dir("plugin");
+    let _guard = TempDirGuard(temp_root.clone());
+    std::fs::create_dir_all(&temp_root).map_err(|e| e.to_string())?;
+    let plugin_folder = if lower.starts_with("https://") || lower.starts_with("http://") {
+        let archive = temp_root.join("plugin.zip");
+        let agent = format!("SnapLauncher/{}", env!("CARGO_PKG_VERSION"));
+        http::download(source, &agent, &archive, PLUGIN_MAX_BYTES)
+            .map_err(|e| format!("Couldn't download the plugin: {e}"))?;
+        let extracted = temp_root.join("extracted");
+        extract_zip(&archive, &extracted)?;
+        find_plugin_folder(&extracted)?
+    } else {
+        let path = PathBuf::from(source);
+        if path.is_dir() {
+            find_plugin_folder(&path)?
+        } else if path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("plugin.json"))
+        {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            find_plugin_folder(&parent)?
+        } else if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
+        {
+            if !path.is_file() {
+                return Err("That plugin archive doesn't exist.".to_owned());
+            }
+            let extracted = temp_root.join("extracted");
+            extract_zip(&path, &extracted)?;
+            find_plugin_folder(&extracted)?
+        } else {
+            return Err("Enter a plugin folder, a plugin.json file or a .zip archive.".to_owned());
+        }
+    };
+    let manifest_bytes = std::fs::read(plugin_folder.join("plugin.json"))
+        .map_err(|e| format!("Couldn't read plugin.json: {e}"))?;
+    let manifest = plugin::parse_manifest(&manifest_bytes)
+        .ok_or_else(|| "That plugin.json is missing a name or commands.".to_owned())?;
+    let dest = plugins_dir.join(sanitize_plugin_name(&manifest.name));
+    let source_canonical =
+        std::fs::canonicalize(&plugin_folder).unwrap_or_else(|_| plugin_folder.clone());
+    let dest_canonical = std::fs::canonicalize(&dest).unwrap_or_else(|_| dest.clone());
+    if source_canonical == dest_canonical {
+        return Err("That plugin is already in your plugins folder.".to_owned());
+    }
+    replace_plugin_folder(&plugin_folder, &dest)?;
+    let mut message = if manifest.version.trim().is_empty() {
+        format!("Installed plugin {}.", manifest.name.trim())
+    } else {
+        format!(
+            "Installed plugin {} {}.",
+            manifest.name.trim(),
+            manifest.version.trim()
+        )
+    };
+    if !manifest.permissions.is_empty() {
+        message.push_str(&format!(
+            " Permissions: {}.",
+            manifest.permissions.join(", ")
+        ));
+    }
+    Ok(message)
+}
+
+fn version_parts(version: &str) -> Vec<u64> {
+    version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split('.')
+        .map(|part| {
+            let digits: String = part.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+            digits.parse().unwrap_or(0)
+        })
+        .collect()
+}
+
+fn version_is_newer(new: &str, old: &str) -> bool {
+    let a = version_parts(new);
+    let b = version_parts(old);
+    if a.iter().all(|part| *part == 0) && b.iter().all(|part| *part == 0) {
+        return new.trim() > old.trim();
+    }
+    for index in 0..a.len().max(b.len()) {
+        let left = a.get(index).copied().unwrap_or(0);
+        let right = b.get(index).copied().unwrap_or(0);
+        if left != right {
+            return left > right;
+        }
+    }
+    false
+}
+
+fn update_plugin_folder(
+    folder: &Path,
+    manifest: &plugin::PluginManifest,
+    url: &str,
+) -> Result<bool, String> {
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err("The update URL must start with https://.".to_owned());
+    }
+    let temp_root = unique_temp_dir("plugin-update");
+    let _guard = TempDirGuard(temp_root.clone());
+    std::fs::create_dir_all(&temp_root).map_err(|e| e.to_string())?;
+    let archive = temp_root.join("plugin.zip");
+    let agent = format!("SnapLauncher/{}", env!("CARGO_PKG_VERSION"));
+    http::download(url, &agent, &archive, PLUGIN_MAX_BYTES)
+        .map_err(|e| format!("Couldn't download the update: {e}"))?;
+    let extracted = temp_root.join("extracted");
+    extract_zip(&archive, &extracted)?;
+    let new_folder = find_plugin_folder(&extracted)?;
+    let bytes = std::fs::read(new_folder.join("plugin.json")).map_err(|e| e.to_string())?;
+    let new_manifest = plugin::parse_manifest(&bytes)
+        .ok_or_else(|| "The update has an invalid plugin.json.".to_owned())?;
+    if !version_is_newer(&new_manifest.version, &manifest.version) {
+        return Ok(false);
+    }
+    replace_plugin_folder(&new_folder, folder)?;
+    Ok(true)
+}
+
+fn update_plugins_in(plugins_dir: &Path) -> Result<String, String> {
+    let folders: Vec<PathBuf> = match std::fs::read_dir(plugins_dir) {
+        Ok(entries) => {
+            let mut folders: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir() && path.join("plugin.json").is_file())
+                .collect();
+            folders.sort();
+            folders
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut updated = 0_usize;
+    let mut errors = Vec::new();
+    for folder in folders {
+        let Ok(bytes) = std::fs::read(folder.join("plugin.json")) else {
+            continue;
+        };
+        let Some(manifest) = plugin::parse_manifest(&bytes) else {
+            continue;
+        };
+        let Some(url) = manifest
+            .update_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        else {
+            continue;
+        };
+        match update_plugin_folder(&folder, &manifest, url) {
+            Ok(true) => updated += 1,
+            Ok(false) => {}
+            Err(error) => errors.push(format!("{}: {error}", manifest.name.trim())),
+        }
+    }
+    if updated == 0 {
+        if !errors.is_empty() {
+            return Err(errors.join(" · "));
+        }
+        return Ok("No plugin updates available.".to_owned());
+    }
+    let mut message = format!(
+        "Updated {updated} plugin{}.",
+        if updated == 1 { "" } else { "s" }
+    );
+    if !errors.is_empty() {
+        message.push_str(&format!(" Failed: {}", errors.join(" · ")));
+    }
+    Ok(message)
 }
 
 #[cfg(test)]
@@ -4874,6 +6665,59 @@ mod tests {
     }
 
     #[test]
+    fn merge_config_keeps_remote_scalars_and_local_only_entries() {
+        let local = Config {
+            hotkey: "Ctrl+Alt+L".to_owned(),
+            snippets: vec![
+                snap_core::config::Snippet {
+                    name: "Local".to_owned(),
+                    text: "local".to_owned(),
+                },
+                snap_core::config::Snippet {
+                    name: "Shared".to_owned(),
+                    text: "local-shared".to_owned(),
+                },
+            ],
+            sync: SyncConfig {
+                passphrase: Some("secret".to_owned()),
+                ..SyncConfig::default()
+            },
+            window: snap_core::config::WindowConfig {
+                width: 700.,
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let remote = Config {
+            hotkey: "Ctrl+Alt+R".to_owned(),
+            snippets: vec![
+                snap_core::config::Snippet {
+                    name: "Shared".to_owned(),
+                    text: "remote-shared".to_owned(),
+                },
+                snap_core::config::Snippet {
+                    name: "Remote".to_owned(),
+                    text: "remote".to_owned(),
+                },
+            ],
+            pinned: vec!["cmd:view.files".to_owned()],
+            ..Config::default()
+        };
+        let merged = merge_config(&local, &remote);
+        assert_eq!(merged.hotkey, "Ctrl+Alt+R");
+        assert_eq!(merged.sync.passphrase.as_deref(), Some("secret"));
+        assert_eq!(merged.window.width, 700.);
+        let names: Vec<&str> = merged
+            .snippets
+            .iter()
+            .map(|snippet| snippet.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Shared", "Remote", "Local"]);
+        assert_eq!(merged.snippets[0].text, "remote-shared");
+        assert_eq!(merged.pinned, vec!["cmd:view.files".to_owned()]);
+    }
+
+    #[test]
     fn work_area_position_centres_horizontally_and_a_fifth_down() {
         assert_eq!(
             position_in_work((400, 200), (100, 50, 1300, 850)),
@@ -4923,6 +6767,8 @@ mod tests {
         let mut run = script_run(vec![script::Argument {
             placeholder: "Project".to_owned(),
             optional: false,
+            kind: script::ArgumentKind::Text,
+            options: Vec::new(),
         }]);
         assert_eq!(run.accept("  "), Err("Project: enter a value".to_owned()));
         assert!(run.values.is_empty());
@@ -4936,14 +6782,20 @@ mod tests {
             script::Argument {
                 placeholder: "Project".to_owned(),
                 optional: false,
+                kind: script::ArgumentKind::Text,
+                options: Vec::new(),
             },
             script::Argument {
                 placeholder: "Note".to_owned(),
                 optional: true,
+                kind: script::ArgumentKind::Text,
+                options: Vec::new(),
             },
             script::Argument {
                 placeholder: "Tag".to_owned(),
                 optional: false,
+                kind: script::ArgumentKind::Text,
+                options: Vec::new(),
             },
         ]);
         assert_eq!(run.accept("Snap"), Ok(ArgOutcome::Next));

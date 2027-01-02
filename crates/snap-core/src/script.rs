@@ -8,6 +8,25 @@ use std::path::{Path, PathBuf};
 
 const HEADER_BYTES: u64 = 4096;
 
+/// Kind of value a script argument asks for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArgumentKind {
+    /// Free text input.
+    #[default]
+    Text,
+    /// A path to a file.
+    File,
+    /// A path to a folder.
+    Folder,
+    /// One of the argument's `options`.
+    Select,
+    /// A yes/no toggle.
+    Checkbox,
+    /// A calendar date.
+    Date,
+}
+
 /// One input a script asks for before it runs.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -16,6 +35,29 @@ pub struct Argument {
     pub placeholder: String,
     /// Whether an empty value may be submitted.
     pub optional: bool,
+    /// What kind of value the argument takes.
+    #[serde(alias = "type")]
+    pub kind: ArgumentKind,
+    /// Choices offered when `kind` is `ArgumentKind::Select`.
+    pub options: Vec<String>,
+}
+
+/// An action a script requests from its output lines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutputAction {
+    /// Put the text on the clipboard.
+    Copy(String),
+    /// Open a URL or path.
+    Open(String),
+    /// Show a notification with a title and body.
+    Notify {
+        /// Notification title.
+        title: String,
+        /// Notification body.
+        body: String,
+    },
+    /// Run another script by title or path.
+    Chain(String),
 }
 
 /// A runnable command discovered in the scripts directory.
@@ -31,6 +73,8 @@ pub struct Script {
     pub arguments: Vec<Argument>,
     /// Whether the script's output is shown instead of run silently.
     pub output: bool,
+    /// Whether finishing the script shows a notification (`@snap.notify`).
+    pub notify: bool,
     /// Extra search terms from `@snap.keywords`.
     pub keywords: Vec<String>,
     /// Optional icon name or path from `@snap.icon`.
@@ -106,6 +150,7 @@ pub fn discover(dir: &Path) -> Vec<Script> {
                 keywords: header.keywords,
                 icon: header.icon,
                 output: header.output,
+                notify: header.notify,
                 timeout_seconds: header.timeout_seconds,
                 background: header.background,
                 ..Script::default()
@@ -152,6 +197,7 @@ struct Header {
     description: Option<String>,
     arguments: Vec<Argument>,
     output: bool,
+    notify: bool,
     background: bool,
     timeout_seconds: Option<u64>,
     icon: Option<String>,
@@ -203,6 +249,7 @@ fn parse_header(text: &str) -> Header {
     let mut timeout = None;
     let mut icon = None;
     let mut keywords: Option<Vec<String>> = None;
+    let mut notify = false;
     for line in text.lines() {
         let Some(comment) = comment_body(line) else {
             continue;
@@ -230,6 +277,12 @@ fn parse_header(text: &str) -> Header {
         }
         if icon.is_none() {
             icon = metadata_value(comment, &["@snap.icon"]).map(str::to_owned);
+        }
+        if !notify && let Some(value) = metadata_value(comment, &["@snap.notify"]) {
+            let value = value.trim();
+            notify = value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("yes")
+                || value == "1";
         }
         if keywords.is_none()
             && let Some(value) = metadata_value(comment, &["@snap.keywords"])
@@ -260,11 +313,47 @@ fn parse_header(text: &str) -> Header {
         description,
         arguments: arguments.into_iter().flatten().collect(),
         output,
+        notify,
         background,
         timeout_seconds: timeout,
         icon,
         keywords: keywords.unwrap_or_default(),
     }
+}
+
+/// Read `::copy::`, `::open::`, `::notify::title::body` and `::chain::`
+/// markers from script output. Malformed lines are ignored.
+pub fn parse_output_actions(text: &str) -> Vec<OutputAction> {
+    let mut actions = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("::copy::") {
+            if !rest.trim().is_empty() {
+                actions.push(OutputAction::Copy(rest.to_owned()));
+            }
+        } else if let Some(rest) = line.strip_prefix("::open::") {
+            if !rest.trim().is_empty() {
+                actions.push(OutputAction::Open(rest.to_owned()));
+            }
+        } else if let Some(rest) = line.strip_prefix("::notify::") {
+            if let Some((title, body)) = rest.split_once("::") {
+                let title = title.trim();
+                let body = body.trim();
+                if !title.is_empty() && !body.is_empty() {
+                    actions.push(OutputAction::Notify {
+                        title: title.to_owned(),
+                        body: body.to_owned(),
+                    });
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("::chain::") {
+            let target = rest.trim();
+            if !target.is_empty() {
+                actions.push(OutputAction::Chain(target.to_owned()));
+            }
+        }
+    }
+    actions
 }
 
 fn parse_argument(value: &str, number: usize) -> Argument {
@@ -286,9 +375,31 @@ fn parse_argument(value: &str, number: usize) -> Argument {
             .get("optional")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        let kind = map
+            .get("type")
+            .or_else(|| map.get("kind"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(parse_argument_kind)
+            .unwrap_or_default();
+        let options = if kind == ArgumentKind::Select {
+            map.get("options")
+                .and_then(serde_json::Value::as_array)
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         return Argument {
             placeholder,
             optional,
+            kind,
+            options,
         };
     }
     let placeholder = value.trim();
@@ -299,7 +410,32 @@ fn parse_argument(value: &str, number: usize) -> Argument {
             placeholder.to_owned()
         },
         optional: false,
+        ..Argument::default()
     }
+}
+
+fn parse_argument_kind(value: &str) -> Option<ArgumentKind> {
+    let value = value.trim();
+    [
+        ArgumentKind::Text,
+        ArgumentKind::File,
+        ArgumentKind::Folder,
+        ArgumentKind::Select,
+        ArgumentKind::Checkbox,
+        ArgumentKind::Date,
+    ]
+    .into_iter()
+    .find(|kind| {
+        let name = match kind {
+            ArgumentKind::Text => "text",
+            ArgumentKind::File => "file",
+            ArgumentKind::Folder => "folder",
+            ArgumentKind::Select => "select",
+            ArgumentKind::Checkbox => "checkbox",
+            ArgumentKind::Date => "date",
+        };
+        value.eq_ignore_ascii_case(name)
+    })
 }
 
 fn comment_body(line: &str) -> Option<&str> {
@@ -462,14 +598,17 @@ mod tests {
                 Argument {
                     placeholder: "Project".to_owned(),
                     optional: true,
+                    ..Argument::default()
                 },
                 Argument {
                     placeholder: "plain text".to_owned(),
                     optional: false,
+                    ..Argument::default()
                 },
                 Argument {
                     placeholder: "Argument 3".to_owned(),
                     optional: false,
+                    ..Argument::default()
                 },
             ]
         );
@@ -510,14 +649,17 @@ mod tests {
                 Argument {
                     placeholder: "Plain".to_owned(),
                     optional: false,
+                    ..Argument::default()
                 },
                 Argument {
                     placeholder: "Argument 5".to_owned(),
                     optional: false,
+                    ..Argument::default()
                 },
                 Argument {
                     placeholder: "Last".to_owned(),
                     optional: true,
+                    ..Argument::default()
                 },
             ]
         );
@@ -544,5 +686,95 @@ mod tests {
         assert_eq!(header.timeout_seconds, None);
         assert!(header.output);
         assert!(!header.background);
+        assert!(!header.notify);
+    }
+
+    #[test]
+    fn typed_arguments_parse_type_kind_options_and_fall_back_to_text() {
+        let header = parse_header(
+            "# @snap.argument1 {\"placeholder\": \"Pick\", \"type\": \"select\", \"options\": [\"One\", \"Two\", 3]}\n\
+             # @snap.argument2 {\"placeholder\": \"File\", \"kind\": \"FILE\"}\n\
+             # @snap.argument3 {\"placeholder\": \"Bogus\", \"type\": \"nope\", \"options\": [\"Ignored\"]}\n\
+             # @snap.argument4 {\"placeholder\": \"Date\", \"type\": \"date\"}\n\
+             # @snap.argument5 {\"placeholder\": \"Check\", \"type\": \"checkbox\"}\n\
+             # @snap.argument6 {\"placeholder\": \"Dir\", \"type\": \"folder\"}\n\
+             # @snap.argument7 plain\n",
+        );
+        assert_eq!(
+            header.arguments,
+            vec![
+                Argument {
+                    placeholder: "Pick".to_owned(),
+                    optional: false,
+                    kind: ArgumentKind::Select,
+                    options: vec!["One".to_owned(), "Two".to_owned()],
+                },
+                Argument {
+                    placeholder: "File".to_owned(),
+                    kind: ArgumentKind::File,
+                    ..Argument::default()
+                },
+                Argument {
+                    placeholder: "Bogus".to_owned(),
+                    ..Argument::default()
+                },
+                Argument {
+                    placeholder: "Date".to_owned(),
+                    kind: ArgumentKind::Date,
+                    ..Argument::default()
+                },
+                Argument {
+                    placeholder: "Check".to_owned(),
+                    kind: ArgumentKind::Checkbox,
+                    ..Argument::default()
+                },
+                Argument {
+                    placeholder: "Dir".to_owned(),
+                    kind: ArgumentKind::Folder,
+                    ..Argument::default()
+                },
+                Argument {
+                    placeholder: "plain".to_owned(),
+                    ..Argument::default()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn notify_header_sets_notify_flag() {
+        let header = parse_header("# @snap.title Ping\n# @snap.notify true\n");
+        assert!(header.notify);
+        let header = parse_header("# @snap.title Ping\n# @snap.notify\n");
+        assert!(!header.notify);
+        let header = parse_header("# @snap.title Ping\n# @snap.notify false\n");
+        assert!(!header.notify);
+    }
+
+    #[test]
+    fn output_actions_are_read_from_line_markers() {
+        let text = "hello\n\
+                    ::copy::copied text\n\
+                    ::open::https://example.com\n\
+                    ::notify::Build done::All green\n\
+                    ::chain::Deploy\n\
+                    ::notify::missing body\n\
+                    ::copy::\n\
+                    ::open::   \n\
+                    ::chain::\n\
+                    ::unknown::thing\n";
+        assert_eq!(
+            parse_output_actions(text),
+            vec![
+                OutputAction::Copy("copied text".to_owned()),
+                OutputAction::Open("https://example.com".to_owned()),
+                OutputAction::Notify {
+                    title: "Build done".to_owned(),
+                    body: "All green".to_owned(),
+                },
+                OutputAction::Chain("Deploy".to_owned()),
+            ]
+        );
+        assert!(parse_output_actions("nothing here").is_empty());
     }
 }

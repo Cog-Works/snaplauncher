@@ -307,6 +307,22 @@ pub fn effect_mark(effect: &Effect, title: &str) -> Mark {
         Effect::ResetSettings => Mark::Reload,
         Effect::OpenSettings | Effect::EditConfig | Effect::SetHotkey { .. } => Mark::Settings,
         Effect::Reload | Effect::SyncNow => Mark::Reload,
+        Effect::StartTimer { .. }
+        | Effect::CancelTimer(_)
+        | Effect::Screenshot(_)
+        | Effect::OcrClipboard
+        | Effect::AnnotateClipboard
+        | Effect::GeneratePassword(_)
+        | Effect::InstallPlugin
+        | Effect::UpdatePlugins
+        | Effect::Rollback => Mark::Run,
+        Effect::AddNote | Effect::DeleteNote(_) => Mark::Copy,
+        Effect::PickColor => Mark::Settings,
+        Effect::SaveWindowLayout
+        | Effect::RestoreWindowLayout(_)
+        | Effect::DeleteWindowLayout(_)
+        | Effect::ConnectWifi(_) => Mark::Windows,
+        Effect::RunMacro(_) => Mark::Run,
     }
 }
 

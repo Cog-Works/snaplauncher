@@ -26,8 +26,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::{
-    ExtractIconExW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFY_ICON_DATA_FLAGS,
-    NOTIFYICONDATAW, Shell_NotifyIconW,
+    ExtractIconExW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFY_ICON_DATA_FLAGS, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CHILDID_SELF, CreatePopupMenu, CreateWindowExW,
@@ -35,15 +35,27 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_FOREGROUND, EndMenu, FindWindowW, GetCursorPos, GetMessageW, GetWindowTextLengthW,
     GetWindowThreadProcessId, HICON, IDI_APPLICATION, KillTimer, LoadIconW, MF_STRING, MSG,
     OBJID_WINDOW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SetForegroundWindow, SetTimer, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    SendMessageW, SetForegroundWindow, SetTimer, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
     TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT,
-    WM_CLIPBOARDUPDATE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSEXW,
+    WM_CLIPBOARDUPDATE, WM_COPYDATA, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSEXW,
 };
 use windows::core::{PCWSTR, w};
 
 const CLASS_NAME_W: PCWSTR = w!("SnapLauncherHost");
 const MUTEX_NAME: PCWSTR = w!("Local\\SnapLauncherHostMutex");
+/// Magic value identifying a WM_COPYDATA command string between SnapLauncher processes.
+const COPYDATA_MAGIC: usize = 0x534C_434D;
+/// Largest command payload accepted over WM_COPYDATA.
+const COPYDATA_MAX_BYTES: u32 = 1024 * 1024;
+
+/// Layout of Win32 COPYDATASTRUCT for WM_COPYDATA.
+#[repr(C)]
+struct CopyDataStruct {
+    dw_data: usize,
+    cb_data: u32,
+    lp_data: *const c_void,
+}
 const TOGGLE_MESSAGE_NAME: PCWSTR = w!("SnapLauncherHostToggle");
 const TASKBAR_CREATED_NAME: PCWSTR = w!("TaskbarCreated");
 
@@ -75,6 +87,8 @@ const TRAY_CLIPBOARD_ID: u32 = 4;
 pub enum HostEvent {
     /// The hotkey, or a second launch of the app.
     Toggle,
+    /// Another process or a URI invocation asked this instance to run `command`.
+    Command(String),
     /// New clipboard text. Not sent for content marked
     /// ExcludeClipboardContentFromMonitorProcessing or
     /// CanIncludeInClipboardHistory = 0 (password managers).
@@ -559,6 +573,12 @@ unsafe extern "system" fn wndproc(
         input::clear_if_owned();
         return LRESULT(0);
     }
+    if message == WM_COPYDATA {
+        // SAFETY: SendMessageW blocks the sender until this returns, and the
+        // struct pointer is valid for the whole WM_COPYDATA call.
+        let handled = unsafe { copy_data_command(lparam) };
+        return LRESULT(if handled { 1 } else { 0 });
+    }
     // `run_host` takes these off the queue itself: here, the tray menu's own
     // loop took one, which would lose it and hang whoever waits on it.
     if message == WM_APP_REQUEST || message == WM_APP_QUIT {
@@ -773,6 +793,11 @@ enum Command {
         options: ClipboardOptions,
         reply: mpsc::SyncSender<io::Result<()>>,
     },
+    Notify {
+        title: String,
+        body: String,
+        reply: mpsc::SyncSender<io::Result<()>>,
+    },
     SetHotkey {
         hotkey: String,
         reply: mpsc::SyncSender<io::Result<()>>,
@@ -847,6 +872,10 @@ fn process_requests(
             }
             Command::SetItemHotkeys { hotkeys, reply } => {
                 let _ = reply.send(register_item_hotkeys(hwnd, &hotkeys));
+            }
+            Command::Notify { title, body, reply } => {
+                let result = show_tray_notification(hwnd, &title, &body);
+                let _ = reply.send(result);
             }
         }
     }
@@ -968,6 +997,15 @@ impl Host {
         })
     }
 
+    /// Shows a tray balloon notification. Harmless when the tray icon isn't present.
+    pub fn notify(&self, title: &str, body: &str) -> io::Result<()> {
+        self.request(|reply| Command::Notify {
+            title: title.to_owned(),
+            body: body.to_owned(),
+            reply,
+        })?
+    }
+
     fn request<T>(&self, command: impl FnOnce(mpsc::SyncSender<T>) -> Command) -> io::Result<T> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.commands
@@ -982,6 +1020,135 @@ impl Host {
             .recv()
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "host thread is gone"))
     }
+}
+
+/// Sends `command` to the running SnapLauncher instance via WM_COPYDATA.
+/// Returns Ok(false) when no running instance's host window exists, or when
+/// the window did not accept the command.
+pub fn send_command(command: &str) -> io::Result<bool> {
+    // SAFETY: FindWindowW searches for the host window by class name.
+    let hwnd = match unsafe { FindWindowW(CLASS_NAME_W, None) } {
+        Ok(hwnd) if !hwnd.0.is_null() => hwnd,
+        _ => return Ok(false),
+    };
+    let bytes = command.as_bytes();
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "command too long"))?;
+    let data = CopyDataStruct {
+        dw_data: COPYDATA_MAGIC,
+        cb_data: len,
+        lp_data: bytes.as_ptr().cast(),
+    };
+    // SAFETY: hwnd is a live window; data and bytes remain alive for the
+    // synchronous SendMessageW call, which reads them before returning.
+    let result = unsafe {
+        SendMessageW(
+            hwnd,
+            WM_COPYDATA,
+            Some(WPARAM(0)),
+            Some(LPARAM(&data as *const CopyDataStruct as isize)),
+        )
+    };
+    Ok(result.0 != 0)
+}
+
+/// Decodes a WM_COPYDATA command sent by `send_command` and emits it.
+/// SAFETY: `lparam` must point to a live COPYDATASTRUCT for this call.
+unsafe fn copy_data_command(lparam: LPARAM) -> bool {
+    let pointer = lparam.0 as *const CopyDataStruct;
+    if pointer.is_null() {
+        return false;
+    }
+    // SAFETY: caller guarantees a valid COPYDATASTRUCT pointer.
+    let data = unsafe { &*pointer };
+    if data.dw_data != COPYDATA_MAGIC || data.cb_data == 0 || data.cb_data > COPYDATA_MAX_BYTES {
+        return false;
+    }
+    if data.lp_data.is_null() {
+        return false;
+    }
+    // SAFETY: cb_data bounds the sender-provided buffer while we are in WM_COPYDATA.
+    let bytes =
+        unsafe { core::slice::from_raw_parts(data.lp_data.cast::<u8>(), data.cb_data as usize) };
+    let Some(command) = decode_command(bytes) else {
+        return false;
+    };
+    let command = command.trim_end_matches('\0').to_owned();
+    if command.is_empty() {
+        return false;
+    }
+    emit(HostEvent::Command(command));
+    true
+}
+
+fn decode_command(bytes: &[u8]) -> Option<String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        if rest.len() % 2 == 0 {
+            let units: Vec<u16> = rest
+                .chunks(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            return String::from_utf16(&units).ok();
+        }
+        return None;
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        if rest.len() % 2 == 0 {
+            let units: Vec<u16> = rest
+                .chunks(2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .collect();
+            return String::from_utf16(&units).ok();
+        }
+        return None;
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Some(text.to_owned());
+    }
+    // Not UTF-8: treat as UTF-16LE without a byte-order mark.
+    if bytes.len().is_multiple_of(2) {
+        let units: Vec<u16> = bytes
+            .chunks(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16(&units).ok();
+    }
+    None
+}
+
+fn write_utf16_z(buffer: &mut [u16], text: &str) {
+    if buffer.is_empty() {
+        return;
+    }
+    let limit = buffer.len() - 1;
+    let mut used = 0;
+    for ch in text.chars() {
+        let mut encoded = [0u16; 2];
+        let units = ch.encode_utf16(&mut encoded);
+        if used + units.len() > limit {
+            break;
+        }
+        buffer[used..used + units.len()].copy_from_slice(units);
+        used += units.len();
+    }
+    buffer[used] = 0;
+}
+
+fn show_tray_notification(hwnd: HWND, title: &str, body: &str) -> io::Result<()> {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ID,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+    write_utf16_z(&mut data.szInfoTitle, title);
+    write_utf16_z(&mut data.szInfo, body);
+    // Best effort: the tray icon may not have been added yet (Explorer restarting).
+    // SAFETY: data is a valid NOTIFYICONDATAW for this window.
+    let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    Ok(())
 }
 
 /// Whether `error`, from `Host::set_hotkey`, says another app holds the hotkey.

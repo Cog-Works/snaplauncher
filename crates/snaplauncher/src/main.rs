@@ -24,14 +24,27 @@ use snap_core::{
     currency::Rates,
     engine::{Engine, Sources},
     frecency::Frecency,
+    notes::Notes,
     storage,
+    timers::Timers,
 };
-use snap_win::{gpu, host::Host, shell};
+use snap_win::{
+    gpu,
+    host::{self, Host},
+    shell,
+};
 use zgx::compose::column;
 use zgx_desktop::{Application, FontData, WindowContext, WindowLevel, WindowOptions};
 
 fn main() -> Result<(), Box<dyn Error>> {
     gpu::use_direct3d_11();
+    let args: Vec<String> = std::env::args().collect();
+    let initial_command = parse_command(&args);
+    if let Some(command) = &initial_command
+        && matches!(host::send_command(command), Ok(true))
+    {
+        return Ok(());
+    }
     // Read the saved appearance and window size before the first window exists,
     // so the launcher opens at the right size and with the chosen font.
     let config = storage::load::<Config>(&shell::data_dir().join("config.json"))
@@ -81,10 +94,113 @@ fn main() -> Result<(), Box<dyn Error>> {
     application
         .window(options)
         .quit_on_last_window_close(false)
-        .run(move |cx| build(cx, window_width, window_height))
+        .run(move |cx| build(cx, window_width, window_height, initial_command))
 }
 
-fn build(cx: &mut WindowContext, window_width: f32, window_height: f32) {
+fn parse_command(args: &[String]) -> Option<String> {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--show" => return Some("show".to_owned()),
+            "--search" => {
+                let query = iter.next().cloned().unwrap_or_default();
+                return Some(format!("search {}", query.trim()));
+            }
+            "--run" => {
+                let target = iter.next().cloned().unwrap_or_default();
+                return Some(format!("run {}", target.trim()));
+            }
+            "--settings" => return Some("settings".to_owned()),
+            "--quit" => return Some("quit".to_owned()),
+            "--open" => {
+                let target = iter.next().cloned().unwrap_or_default();
+                return Some(format!("open {}", target.trim()));
+            }
+            other
+                if other
+                    .get(..15)
+                    .is_some_and(|head| head.eq_ignore_ascii_case("snaplauncher://")) =>
+            {
+                return parse_uri(other);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_uri(uri: &str) -> Option<String> {
+    let rest = uri.get(15..)?;
+    let (head, query) = match rest.split_once('?') {
+        Some((head, query)) => (head, Some(query)),
+        None => (rest, None),
+    };
+    let action = head.trim_matches('/').to_ascii_lowercase();
+    let argument = |key: &str| -> Option<String> {
+        let query = query?;
+        for pair in query.split('&') {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if name.eq_ignore_ascii_case(key) {
+                let decoded = value.replace('+', " ");
+                return Some(percent_decode(&decoded));
+            }
+        }
+        None
+    };
+    match action.as_str() {
+        "show" => Some("show".to_owned()),
+        "settings" => Some("settings".to_owned()),
+        "search" => Some(format!(
+            "search {}",
+            argument("q").unwrap_or_default().trim()
+        )),
+        "run" => Some(format!(
+            "run {}",
+            argument("name").unwrap_or_default().trim()
+        )),
+        "open" => Some(format!(
+            "open {}",
+            argument("target").unwrap_or_default().trim()
+        )),
+        _ => None,
+    }
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+        {
+            out.push(high * 16 + low);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn build(
+    cx: &mut WindowContext,
+    window_width: f32,
+    window_height: f32,
+    initial_command: Option<String>,
+) {
     let runtime = cx.ui.runtime.clone();
 
     let (tx, rx) = mpsc::channel::<app::Incoming>();
@@ -135,9 +251,20 @@ fn build(cx: &mut WindowContext, window_width: f32, window_height: f32) {
         vars: data_dir.join("vars.json"),
         plugins: data_dir.join("plugins"),
         rates_history: data_dir.join("rates_history.json"),
+        notes: data_dir.join("notes.json"),
+        timers: data_dir.join("timers.json"),
+        backups: data_dir.join("backups"),
+        rollback_dir: data_dir.join("rollback"),
+        rollback_exe: data_dir.join("rollback").join("previous.exe"),
+        rollback_meta: data_dir.join("rollback.json"),
     };
     let mut errors = Vec::new();
-    for dir in [&paths.scripts, &paths.plugins] {
+    for dir in [
+        &paths.scripts,
+        &paths.plugins,
+        &paths.backups,
+        &paths.rollback_dir,
+    ] {
         if let Err(e) = std::fs::create_dir_all(dir) {
             errors.push(format!("{}: {e}", dir.display()));
         }
@@ -156,11 +283,13 @@ fn build(cx: &mut WindowContext, window_width: f32, window_height: f32) {
 
     let blurred = runtime.signal(false);
     let appearance = runtime.signal(config.appearance.clone());
+    let accessibility = runtime.signal(config.accessibility);
     let look = theme::install(
         &runtime,
         cx.ui.theme(),
         blurred.clone(),
         appearance.clone(),
+        accessibility.clone(),
         cx.tasks.clone(),
     );
 
@@ -196,6 +325,22 @@ fn build(cx: &mut WindowContext, window_width: f32, window_height: f32) {
             .ok()
             .flatten()
             .unwrap_or_default();
+    let notes_store = match storage::load::<Notes>(&paths.notes) {
+        Ok(Some(notes)) => notes,
+        Ok(None) => Notes::new(),
+        Err(e) => {
+            errors.push(e.to_string());
+            Notes::new()
+        }
+    };
+    let timers_store = match storage::load::<Timers>(&paths.timers) {
+        Ok(Some(timers)) => timers,
+        Ok(None) => Timers::new(),
+        Err(e) => {
+            errors.push(e.to_string());
+            Timers::new()
+        }
+    };
     let time = shell::local_time();
     let today =
         snap_core::dates::Date::new(i32::from(time.year), time.month, time.day).unwrap_or_default();
@@ -214,6 +359,11 @@ fn build(cx: &mut WindowContext, window_width: f32, window_height: f32) {
         calc_history,
         variables,
         historical_rates,
+        browser_entries: Vec::new(),
+        recent_documents: Vec::new(),
+        notes: notes_store.list().to_vec(),
+        timers: timers_store.list().to_vec(),
+        color: None,
     };
     let engine = Engine::new(sources);
 
@@ -231,6 +381,9 @@ fn build(cx: &mut WindowContext, window_width: f32, window_height: f32) {
         icons: icon_cache,
         blurred,
         appearance,
+        accessibility,
+        notes_store,
+        timers_store,
         startup_errors: errors,
         create_clipboard,
         create_frecency,
@@ -286,5 +439,8 @@ fn build(cx: &mut WindowContext, window_width: f32, window_height: f32) {
     app.style_when_ready(cx.window_info.ready.clone());
     if std::env::var("SNAPLAUNCHER_SHOW").is_ok_and(|value| value == "1") {
         app.show();
+    }
+    if let Some(command) = initial_command {
+        app.handle_command(&command);
     }
 }

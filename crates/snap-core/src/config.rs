@@ -42,6 +42,93 @@ pub struct Config {
     pub sync: SyncConfig,
     /// Plugin folder names that are turned off.
     pub disabled_plugins: Vec<String>,
+    /// Accessibility preferences.
+    pub accessibility: AccessibilityConfig,
+    /// Saved groups of window positions.
+    pub window_presets: Vec<WindowPreset>,
+    /// Command chains run from the launcher.
+    pub macros: Vec<Macro>,
+    /// How many automatic local backup copies to keep in the data folder.
+    pub backup_rotation: u8,
+}
+
+/// Accessibility preferences.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccessibilityConfig {
+    /// Suppress non-essential motion.
+    pub reduced_motion: bool,
+    /// Force the high-contrast palette.
+    pub high_contrast: bool,
+}
+
+/// A saved group of window positions and sizes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowPreset {
+    /// Name shown in search.
+    pub name: String,
+    /// Windows captured with this preset.
+    pub windows: Vec<PresetWindow>,
+}
+
+/// One window captured in a layout preset.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PresetWindow {
+    /// Executable name used to find the window again.
+    pub exe: String,
+    /// Window title at capture time.
+    pub title: String,
+    /// Restored screen bounds.
+    pub x: i32,
+    /// Restored screen bounds.
+    pub y: i32,
+    /// Restored width.
+    pub width: i32,
+    /// Restored height.
+    pub height: i32,
+}
+
+/// A named chain of launcher actions.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Macro {
+    /// Searchable name.
+    pub name: String,
+    /// Extra search terms.
+    pub keywords: Vec<String>,
+    /// Steps run in order.
+    pub steps: Vec<MacroStep>,
+}
+
+/// One step in a macro.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MacroStep {
+    /// What the step does.
+    pub action: MacroAction,
+    /// Target value: path, URL, script name, or pasted text.
+    pub value: String,
+    /// Delay before this step runs, in milliseconds.
+    pub wait_ms: u64,
+}
+
+/// Action kinds supported by macros.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MacroAction {
+    /// Open a path or executable.
+    #[default]
+    Open,
+    /// Open a URL.
+    Url,
+    /// Run a script by title or path.
+    Script,
+    /// Paste text.
+    Paste,
+    /// Wait; the value is ignored and `wait_ms` is used.
+    Wait,
 }
 
 /// Online features the launcher may contact the network for.
@@ -52,12 +139,43 @@ pub struct OnlineConfig {
     pub updates: bool,
     /// Fetch exchange rates after a conversion is typed.
     pub currency: bool,
+    /// Which release channel to follow.
+    pub channel: UpdateChannel,
+    /// How updates are applied.
+    pub update_policy: UpdatePolicy,
 }
+
+/// Release channel followed by the update checker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    /// Only stable releases.
+    #[default]
+    Stable,
+    /// Stable and prerelease versions.
+    Beta,
+}
+
+/// How the launcher applies available updates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdatePolicy {
+    /// Notify and let the user install.
+    #[default]
+    Notify,
+    /// Download, verify and install automatically.
+    Automatic,
+    /// Only check when the user explicitly asks.
+    Manual,
+}
+
 impl Default for OnlineConfig {
     fn default() -> Self {
         Self {
             updates: true,
             currency: true,
+            channel: UpdateChannel::Stable,
+            update_policy: UpdatePolicy::Notify,
         }
     }
 }
@@ -177,13 +295,33 @@ impl Default for ThemeSchedule {
 }
 
 /// Optional folder synchronized between machines.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyncConfig {
     /// Folder used for synchronization; `None` disables it.
     pub folder: Option<PathBuf>,
+    /// Synchronize settings.
+    pub settings: bool,
     /// Also synchronize clipboard history.
     pub clipboard: bool,
+    /// Synchronize frecency data.
+    pub frecency: bool,
+    /// Encrypt synchronized files with a passphrase.
+    pub encrypted: bool,
+    /// Passphrase used when encryption is enabled. Never written to the sync folder.
+    pub passphrase: Option<String>,
+}
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            folder: None,
+            settings: true,
+            clipboard: false,
+            frecency: true,
+            encrypted: false,
+            passphrase: None,
+        }
+    }
 }
 
 /// A script defined by the user in Settings.
@@ -470,6 +608,10 @@ impl Default for Config {
             custom_scripts: Vec::new(),
             sync: SyncConfig::default(),
             disabled_plugins: Vec::new(),
+            accessibility: AccessibilityConfig::default(),
+            window_presets: Vec::new(),
+            macros: Vec::new(),
+            backup_rotation: 5,
         }
     }
 }

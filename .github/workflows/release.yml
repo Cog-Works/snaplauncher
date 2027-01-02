@@ -37,9 +37,29 @@ jobs:
           CARGO_INCREMENTAL: '0'
           # Hosted Windows runners have no dedicated GPU. Use Direct3D WARP.
           WGPU_FORCE_FALLBACK_ADAPTER: '1'
+          # Optional code-signing repository secrets. GitHub injects empty
+          # strings when a secret is not configured, so release.ps1 signs only
+          # when both are present and otherwise logs a warning and builds
+          # unsigned:
+          #   SIGN_PFX_BASE64   Base64-encoded code-signing .pfx certificate.
+          #   SIGN_PFX_PASSWORD Password for that .pfx.
+          SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
 
       - uses: actions/upload-artifact@v7
         with:
           name: setup
           path: target/x86_64-pc-windows-msvc/dist/SnapLauncher-Setup-*.exe
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: winget
+          path: target/x86_64-pc-windows-msvc/dist/winget/*.yaml
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: scoop
+          path: target/x86_64-pc-windows-msvc/dist/scoop/snaplauncher.json
           if-no-files-found: error

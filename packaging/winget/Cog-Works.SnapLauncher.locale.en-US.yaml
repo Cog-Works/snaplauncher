@@ -1,0 +1,25 @@
+# Winget default-locale manifest template for SnapLauncher (0.6.0 release line).
+# packaging/release.ps1 substitutes the VERSION, URL and SHA256 placeholder
+# tokens with the values of the release it is building, then writes the rendered
+# manifests (with the same file names) to target/<target>/dist/winget/.
+PackageIdentifier: Cog-Works.SnapLauncher
+PackageVersion: {{VERSION}}
+PackageLocale: en-US
+Publisher: Cog Works
+PublisherUrl: https://github.com/Cog-Works/snaplauncher
+PublisherSupportUrl: https://github.com/Cog-Works/snaplauncher/issues
+Author: Cog Works
+PackageName: SnapLauncher
+PackageUrl: https://github.com/Cog-Works/snaplauncher
+License: Proprietary
+ShortDescription: A keyboard launcher for Windows.
+Description: A keyboard launcher for Windows. Press Alt+Space, type a few letters, press Enter.
+Tags:
+  - launcher
+  - keyboard
+  - productivity
+  - clipboard
+  - calculator
+  - emoji
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

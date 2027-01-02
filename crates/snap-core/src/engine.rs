@@ -10,12 +10,15 @@ use crate::{
     frecency::Frecency,
     fuzzy,
     model::{
-        Action, App, Effect, Glyph, Icon, Item, OpenWindow, Placement, ProcessEntry, Section,
-        SystemCommand, View,
+        Action, App, BrowserEntry, DesktopAction, Effect, Glyph, Icon, Item, OpenWindow, Placement,
+        PowerMode, ProcessEntry, ScreenshotKind, Section, SystemCommand, View,
     },
+    notes::Note,
     programmer,
     script::Script,
     settings_pages::PAGES,
+    timers::{self, Timer},
+    transforms::{self, Transform},
     update::Release,
 };
 use std::{
@@ -31,6 +34,7 @@ const MAX_RESULTS: usize = 50;
 const MAX_SUGGESTIONS: usize = 8;
 const MAX_RECENT_EMOJI: usize = 24;
 const MAX_ROOT_FILES: usize = 5;
+const MAX_BROWSER_RESULTS: usize = 20;
 // Name matches always outrank matches found only in the folder path.
 const ROOT_FILE_NAME_BASE: f64 = 20_000.0;
 
@@ -65,6 +69,16 @@ pub struct Sources {
     pub variables: HashMap<String, f64>,
     /// Historical exchange rates by publication day, `YYYY-MM-DD`.
     pub historical_rates: HashMap<String, currency::Rates>,
+    /// Browser bookmarks, history entries and open tabs.
+    pub browser_entries: Vec<crate::model::BrowserEntry>,
+    /// Recently opened documents.
+    pub recent_documents: Vec<PathBuf>,
+    /// Quick notes.
+    pub notes: Vec<crate::notes::Note>,
+    /// Active timers and reminders.
+    pub timers: Vec<crate::timers::Timer>,
+    /// Currently sampled color under the pointer.
+    pub color: Option<(u8, u8, u8)>,
 }
 
 /// Character masks of one indexed file's name and full path.
@@ -223,6 +237,23 @@ impl Engine {
             push_unique(&mut root, &mut seen, quicklink_item(link));
         }
 
+        for preset in &self.sources.config.window_presets {
+            if let Some(item) = layout_item(preset) {
+                push_unique(&mut root, &mut seen, item);
+            }
+        }
+        for macro_ in &self.sources.config.macros {
+            if let Some(item) = macro_item(macro_) {
+                push_unique(&mut root, &mut seen, item);
+            }
+        }
+        for note in &self.sources.notes {
+            push_unique(&mut root, &mut seen, note_item(note));
+        }
+        for timer in &self.sources.timers {
+            push_unique(&mut root, &mut seen, timer_item(timer, None));
+        }
+
         for item in builtins {
             push_unique(&mut root, &mut seen, item);
         }
@@ -250,6 +281,9 @@ impl Engine {
             View::Emoji => self.emoji(query, now),
             View::Processes => self.processes(query),
             View::CalcHistory => self.calc_history(query),
+            View::Timers => self.timers(query, now),
+            View::Notes => self.notes(query),
+            View::ColorPicker => self.color_picker(),
             View::Script | View::Prompt => Vec::new(),
         }
     }
@@ -348,9 +382,53 @@ impl Engine {
                 items: vec![Arc::new(update_item(release))],
             });
         }
+        let hidden: HashSet<&str> = scored
+            .iter()
+            .map(|&(index, _)| self.root[index].id.as_str())
+            .collect();
+        let mut visible_timers: Vec<&Timer> = self
+            .sources
+            .timers
+            .iter()
+            .filter(|timer| {
+                let id = format!("timer:{}", timer.id);
+                !pinned_ids.contains(&id) && !hidden.contains(id.as_str())
+            })
+            .collect();
+        visible_timers.sort_by_key(|timer| timer.due_at);
+        let timer_items: Vec<Arc<Item>> = visible_timers
+            .into_iter()
+            .take(MAX_SUGGESTIONS)
+            .map(|timer| Arc::new(timer_item(timer, Some(timer.due_at.saturating_sub(now)))))
+            .collect();
+        if !timer_items.is_empty() {
+            sections.push(Section {
+                title: "Timers".to_owned(),
+                items: timer_items,
+            });
+        }
+        let note_items: Vec<Arc<Item>> = self
+            .sources
+            .notes
+            .iter()
+            .filter(|note| {
+                let id = format!("note:{}", note.id);
+                !pinned_ids.contains(&id) && !hidden.contains(id.as_str())
+            })
+            .take(MAX_SUGGESTIONS)
+            .map(|note| Arc::new(note_item(note)))
+            .collect();
+        if !note_items.is_empty() {
+            sections.push(Section {
+                title: "Notes".to_owned(),
+                items: note_items,
+            });
+        }
         let mut commands = Vec::with_capacity(self.root.len().saturating_sub(scored.len()));
         for (index, item) in self.root.iter().enumerate() {
             if item.kind != "Windows Setting"
+                && item.kind != "Note"
+                && item.kind != "Timer"
                 && !pinned_ids.contains(item.id.as_str())
                 && !scored.iter().any(|&(suggested, _)| suggested == index)
             {
@@ -368,6 +446,13 @@ impl Engine {
 
     fn root_typed(&self, query: &str, now: u64) -> Vec<Section> {
         let mut sections = Vec::new();
+        let tools = self.tool_items(query);
+        if !tools.is_empty() {
+            sections.push(Section {
+                title: "Tools".to_owned(),
+                items: tools,
+            });
+        }
         let answer = dates::evaluate(query, self.sources.today)
             .or_else(|| {
                 if !self.sources.config.online.currency {
@@ -401,7 +486,17 @@ impl Engine {
             });
         }
 
-        let files = self.root_files(query);
+        let mut files = self.root_files(query);
+        if !self.sources.recent_documents.is_empty() && files.len() < MAX_ROOT_FILES {
+            for recent in self.recent_files(query) {
+                if files.len() >= MAX_ROOT_FILES {
+                    break;
+                }
+                if !files.iter().any(|item| item.id == recent.id) {
+                    files.push(recent);
+                }
+            }
+        }
         if !files.is_empty() {
             sections.push(Section {
                 title: "Files".to_owned(),
@@ -448,6 +543,200 @@ impl Engine {
             items: use_items,
         });
         sections
+    }
+
+    /// Inline tools: transform prefixes, timer/reminder starts, volume and
+    /// brightness setters, password generation and Wi-Fi profiles.
+    fn tool_items(&self, query: &str) -> Vec<Arc<Item>> {
+        let mut items = Vec::new();
+        if let Some((transform, input)) = transforms::parse_prefix(query) {
+            let title = match transforms::apply(transform, input) {
+                Ok(result) => result,
+                Err(message) => message,
+            };
+            let text: Arc<str> = Arc::from(title.as_str());
+            let transform_name = transforms::name(transform);
+            items.push(Arc::new(Item {
+                id: format!("transform:{transform_name}"),
+                title,
+                subtitle: format!("Transform · {transform_name}"),
+                kind: "Transform",
+                icon: Icon::Glyph(Glyph::Calculator),
+                keywords: vec![transform_name.to_owned(), "transform".to_owned()],
+                actions: vec![
+                    Action {
+                        title: "Copy",
+                        effect: Effect::Copy(text.clone()),
+                    },
+                    Action {
+                        title: "Paste",
+                        effect: Effect::Paste(text),
+                    },
+                ],
+            }));
+            return items;
+        }
+
+        if let Some((reminder, rest)) = timer_query(query) {
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let duration_text = parts.next().unwrap_or_default();
+            if let Some(seconds) = timers::parse_duration(duration_text) {
+                let written_label = parts.next().unwrap_or_default().trim();
+                let label = if written_label.is_empty() {
+                    if reminder { "Reminder" } else { "Timer" }.to_owned()
+                } else {
+                    written_label.to_owned()
+                };
+                let action_title = if reminder {
+                    "Start Reminder"
+                } else {
+                    "Start Timer"
+                };
+                let duration = timers::format_remaining(seconds);
+                let subtitle = if written_label.is_empty() {
+                    duration
+                } else {
+                    format!("{duration} · {label}")
+                };
+                let mut keywords = vec![
+                    if reminder { "reminder" } else { "timer" }.to_owned(),
+                    "countdown".to_owned(),
+                    duration_text.to_owned(),
+                ];
+                if !written_label.is_empty() {
+                    keywords.push(label.clone());
+                }
+                items.push(Arc::new(Item {
+                    id: format!(
+                        "tool:{}:{seconds}:{label}",
+                        if reminder { "remind" } else { "timer" }
+                    ),
+                    title: action_title.to_owned(),
+                    subtitle,
+                    kind: "Command",
+                    icon: Icon::Glyph(Glyph::History),
+                    keywords,
+                    actions: vec![Action {
+                        title: action_title,
+                        effect: Effect::StartTimer {
+                            seconds,
+                            label,
+                            reminder,
+                        },
+                    }],
+                }));
+            }
+        }
+
+        if let Some(percent) = command_arg(query, "volume").and_then(parse_percent) {
+            items.push(Arc::new(Item {
+                id: format!("tool:volume:{percent}"),
+                title: format!("Set Volume to {percent}%"),
+                subtitle: "System volume".to_owned(),
+                kind: "Command",
+                icon: Icon::Glyph(Glyph::Volume),
+                keywords: vec![
+                    "volume".to_owned(),
+                    "sound".to_owned(),
+                    "loudness".to_owned(),
+                ],
+                actions: vec![Action {
+                    title: "Set Volume",
+                    effect: Effect::System(SystemCommand::SetVolume(percent)),
+                }],
+            }));
+        }
+        if let Some(percent) = command_arg(query, "brightness").and_then(parse_percent) {
+            items.push(Arc::new(Item {
+                id: format!("tool:brightness:{percent}"),
+                title: format!("Set Brightness to {percent}%"),
+                subtitle: "Display brightness".to_owned(),
+                kind: "Command",
+                icon: Icon::Glyph(Glyph::Power),
+                keywords: vec![
+                    "brightness".to_owned(),
+                    "display".to_owned(),
+                    "screen".to_owned(),
+                ],
+                actions: vec![Action {
+                    title: "Set Brightness",
+                    effect: Effect::System(SystemCommand::SetBrightness(percent)),
+                }],
+            }));
+        }
+        if let Some(length) = password_length(query) {
+            items.push(Arc::new(Item {
+                id: "tool:password".to_owned(),
+                title: "Generate Password".to_owned(),
+                subtitle: format!("{length} characters"),
+                kind: "Command",
+                icon: Icon::Glyph(Glyph::Lock),
+                keywords: vec![
+                    "password".to_owned(),
+                    "generate".to_owned(),
+                    "random".to_owned(),
+                    "secure".to_owned(),
+                ],
+                actions: vec![Action {
+                    title: "Generate Password",
+                    effect: Effect::GeneratePassword(length),
+                }],
+            }));
+        }
+        if let Some(profile) = strip_prefix_ci(query, "wifi:")
+            .map(str::trim)
+            .filter(|profile| !profile.is_empty())
+        {
+            items.push(Arc::new(Item {
+                id: format!("wifi:{profile}"),
+                title: format!("Connect to Wi-Fi \"{profile}\""),
+                subtitle: "Wi-Fi profile".to_owned(),
+                kind: "Command",
+                icon: Icon::Glyph(Glyph::Globe),
+                keywords: vec![
+                    "wifi".to_owned(),
+                    "wi-fi".to_owned(),
+                    "network".to_owned(),
+                    profile.to_owned(),
+                ],
+                actions: vec![Action {
+                    title: "Connect",
+                    effect: Effect::ConnectWifi(profile.to_owned()),
+                }],
+            }));
+        }
+        items
+    }
+
+    fn recent_files(&self, query: &str) -> Vec<Arc<Item>> {
+        if query.chars().count() < 2 || self.sources.recent_documents.is_empty() {
+            return Vec::new();
+        }
+        let prepared = fuzzy::Query::new(query);
+        let wanted = fuzzy::char_mask(query);
+        let mut matches: Vec<(f64, usize)> = Vec::new();
+        for (index, path) in self.sources.recent_documents.iter().enumerate() {
+            let full = path.to_string_lossy();
+            let name = path_name(&full);
+            let score = if wanted & !fuzzy::char_mask(name) == 0 {
+                prepared
+                    .score(name)
+                    .map(|score| ROOT_FILE_NAME_BASE + f64::from(score))
+            } else if wanted & !fuzzy::char_mask(&full) == 0 {
+                prepared.score(&full).map(f64::from)
+            } else {
+                None
+            };
+            if let Some(score) = score {
+                matches.push((score, index));
+            }
+        }
+        matches.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        matches.truncate(MAX_ROOT_FILES);
+        matches
+            .into_iter()
+            .map(|(_, index)| Arc::new(file_item(&self.sources.recent_documents[index])))
+            .collect()
     }
 
     fn root_files(&self, query: &str) -> Vec<Arc<Item>> {
@@ -553,6 +842,36 @@ impl Engine {
                 }
             }
         }
+        let mut browser_matches: Vec<(u32, usize)> = self
+            .sources
+            .browser_entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                browser_match_score(&prepared, entry).map(|score| (score, index))
+            })
+            .collect();
+        let compare_browser =
+            |a: &(u32, usize), b: &(u32, usize)| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1));
+        if browser_matches.len() > MAX_BROWSER_RESULTS {
+            browser_matches.select_nth_unstable_by(MAX_BROWSER_RESULTS, compare_browser);
+            browser_matches.truncate(MAX_BROWSER_RESULTS);
+        }
+        browser_matches.sort_unstable_by(compare_browser);
+        let browser_base = self.root.len() + self.sources.windows.len();
+        for (score, index) in browser_matches {
+            let entry = &self.sources.browser_entries[index];
+            let frecency = self
+                .sources
+                .frecency
+                .score(&format!("browser:{}", entry.url), now);
+            candidates.push(Candidate {
+                order: browser_base + index,
+                alias_rank: None,
+                rank: f64::from(score) * (1.0 + 0.1 * frecency.ln_1p()),
+                source: Match::Browser(entry),
+            });
+        }
 
         Candidate::trim(&mut candidates);
         candidates.sort_unstable_by(Candidate::compare);
@@ -646,6 +965,100 @@ impl Engine {
                 items,
             }]
         }
+    }
+
+    fn timers(&self, query: &str, now: u64) -> Vec<Section> {
+        let needle = query.trim().to_lowercase();
+        let mut timers: Vec<&Timer> = self
+            .sources
+            .timers
+            .iter()
+            .filter(|timer| {
+                needle.is_empty()
+                    || timer.label.to_lowercase().contains(&needle)
+                    || (if timer.reminder { "reminder" } else { "timer" }).contains(&needle)
+            })
+            .collect();
+        timers.sort_by_key(|timer| timer.due_at);
+        let items: Vec<Arc<Item>> = timers
+            .into_iter()
+            .take(MAX_VIEW_ROWS)
+            .map(|timer| Arc::new(timer_item(timer, Some(timer.due_at.saturating_sub(now)))))
+            .collect();
+        if items.is_empty() {
+            Vec::new()
+        } else {
+            vec![Section {
+                title: "Timers".to_owned(),
+                items,
+            }]
+        }
+    }
+
+    fn notes(&self, query: &str) -> Vec<Section> {
+        let needle = query.trim().to_lowercase();
+        let mut notes: Vec<&Note> = self
+            .sources
+            .notes
+            .iter()
+            .filter(|note| needle.is_empty() || note.text.to_lowercase().contains(&needle))
+            .collect();
+        notes.sort_unstable_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        let items: Vec<Arc<Item>> = notes
+            .into_iter()
+            .take(MAX_VIEW_ROWS)
+            .map(|note| Arc::new(note_item(note)))
+            .collect();
+        if items.is_empty() {
+            Vec::new()
+        } else {
+            vec![Section {
+                title: "Notes".to_owned(),
+                items,
+            }]
+        }
+    }
+
+    fn color_picker(&self) -> Vec<Section> {
+        let Some((r, g, b)) = self.sources.color else {
+            return Vec::new();
+        };
+        let hex = format!("#{r:02x}{g:02x}{b:02x}");
+        let rgb = format!("rgb({r}, {g}, {b})");
+        let hex_text: Arc<str> = Arc::from(hex.as_str());
+        let rgb_text: Arc<str> = Arc::from(rgb.as_str());
+        vec![Section {
+            title: "Color".to_owned(),
+            items: vec![Arc::new(Item {
+                id: format!("color:{hex}"),
+                title: hex.clone(),
+                subtitle: rgb.clone(),
+                kind: "Color",
+                icon: Icon::Glyph(Glyph::Image),
+                keywords: vec![
+                    "color".to_owned(),
+                    "colour".to_owned(),
+                    "hex".to_owned(),
+                    "rgb".to_owned(),
+                    hex,
+                    rgb,
+                ],
+                actions: vec![
+                    Action {
+                        title: "Copy Hex",
+                        effect: Effect::Copy(hex_text),
+                    },
+                    Action {
+                        title: "Copy RGB",
+                        effect: Effect::Copy(rgb_text),
+                    },
+                ],
+            })],
+        }]
     }
 
     fn windows(&self, query: &str) -> Vec<Section> {
@@ -833,6 +1246,7 @@ impl Candidate<'_> {
 enum Match<'a> {
     Root(&'a Arc<Item>),
     Window(&'a OpenWindow),
+    Browser(&'a BrowserEntry),
     Quicklink {
         root: &'a Item,
         rest: &'a str,
@@ -845,6 +1259,7 @@ impl Match<'_> {
         match self {
             Self::Root(item) => Arc::clone(item),
             Self::Window(window) => Arc::new(window_item(window)),
+            Self::Browser(entry) => Arc::new(browser_item(entry)),
             Self::Quicklink { root, rest, is_url } => {
                 let query = if is_url {
                     Cow::Owned(percent_encode(rest))
@@ -1199,6 +1614,210 @@ fn quicklink_item(link: &Quicklink) -> Item {
     }
 }
 
+fn layout_item(preset: &crate::config::WindowPreset) -> Option<Item> {
+    let name = preset.name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let count = preset.windows.len();
+    let subtitle = match count {
+        0 => "Window layout".to_owned(),
+        1 => "Window layout · 1 window".to_owned(),
+        count => format!("Window layout · {count} windows"),
+    };
+    let mut keywords = vec![
+        "layout".to_owned(),
+        "window layout".to_owned(),
+        "workspace".to_owned(),
+        "preset".to_owned(),
+        name.to_owned(),
+    ];
+    for window in &preset.windows {
+        if !window.exe.is_empty() {
+            keywords.push(window.exe.clone());
+        }
+        if !window.title.is_empty() {
+            keywords.push(window.title.clone());
+        }
+    }
+    Some(Item {
+        id: format!("layout:{name}"),
+        title: name.to_owned(),
+        subtitle,
+        kind: "Window Layout",
+        icon: Icon::Glyph(Glyph::Window),
+        keywords,
+        actions: vec![
+            Action {
+                title: "Restore",
+                effect: Effect::RestoreWindowLayout(name.to_owned()),
+            },
+            Action {
+                title: "Delete",
+                effect: Effect::DeleteWindowLayout(name.to_owned()),
+            },
+        ],
+    })
+}
+
+fn macro_item(macro_: &crate::config::Macro) -> Option<Item> {
+    let name = macro_.name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let steps = macro_.steps.len();
+    let mut keywords = vec![
+        "macro".to_owned(),
+        "command chain".to_owned(),
+        "automation".to_owned(),
+    ];
+    keywords.extend(macro_.keywords.iter().cloned());
+    Some(Item {
+        id: format!("macro:{name}"),
+        title: name.to_owned(),
+        subtitle: format!("Macro · {steps} step{}", if steps == 1 { "" } else { "s" }),
+        kind: "Macro",
+        icon: Icon::Glyph(Glyph::Terminal),
+        keywords,
+        actions: vec![Action {
+            title: "Run Macro",
+            effect: Effect::RunMacro(name.to_owned()),
+        }],
+    })
+}
+
+fn note_item(note: &Note) -> Item {
+    let text: Arc<str> = Arc::from(note.text.as_str());
+    let first_line = note.text.lines().next().unwrap_or_default().trim();
+    let title: String = first_line.chars().take(80).collect();
+    let title = if title.is_empty() {
+        "Quick Note".to_owned()
+    } else {
+        title
+    };
+    Item {
+        id: format!("note:{}", note.id),
+        title,
+        subtitle: "Quick Note".to_owned(),
+        kind: "Note",
+        icon: Icon::Glyph(Glyph::Snippet),
+        keywords: vec![note.text.clone()],
+        actions: vec![
+            Action {
+                title: "Copy",
+                effect: Effect::Copy(text.clone()),
+            },
+            Action {
+                title: "Paste",
+                effect: Effect::Paste(text),
+            },
+            Action {
+                title: "Delete",
+                effect: Effect::DeleteNote(note.id),
+            },
+        ],
+    }
+}
+
+fn timer_item(timer: &Timer, remaining: Option<u64>) -> Item {
+    let kind = if timer.reminder { "Reminder" } else { "Timer" };
+    let title = if timer.label.trim().is_empty() {
+        kind.to_owned()
+    } else {
+        timer.label.clone()
+    };
+    let subtitle = match remaining {
+        Some(seconds) => format!("{kind} · {} left", timers::format_remaining(seconds)),
+        None => kind.to_owned(),
+    };
+    Item {
+        id: format!("timer:{}", timer.id),
+        title,
+        subtitle,
+        kind: "Timer",
+        icon: Icon::Glyph(Glyph::History),
+        keywords: vec![kind.to_owned(), "timer".to_owned()],
+        actions: vec![Action {
+            title: "Cancel",
+            effect: Effect::CancelTimer(timer.id),
+        }],
+    }
+}
+
+fn browser_item(entry: &BrowserEntry) -> Item {
+    let title = if entry.title.trim().is_empty() {
+        entry.url.clone()
+    } else {
+        entry.title.clone()
+    };
+    Item {
+        id: format!("browser:{}", entry.url),
+        title,
+        subtitle: entry.url.clone(),
+        kind: "Browser",
+        icon: Icon::Glyph(Glyph::Globe),
+        keywords: vec![entry.title.clone(), entry.url.clone(), entry.source.clone()],
+        actions: vec![Action {
+            title: "Open",
+            effect: Effect::OpenUrl(entry.url.clone()),
+        }],
+    }
+}
+
+fn browser_match_score(query: &fuzzy::Query<'_>, entry: &BrowserEntry) -> Option<u32> {
+    let title = query.score(&entry.title);
+    let url = query.score(&entry.url).map(|score| score * 3 / 4);
+    let source = query.score(&entry.source).map(|score| score / 2);
+    [title, url, source].into_iter().flatten().max()
+}
+
+fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
+}
+
+/// Returns what follows `keyword` when it is the whole query or separated by
+/// whitespace, trimmed.
+fn command_arg<'a>(query: &'a str, keyword: &str) -> Option<&'a str> {
+    let rest = strip_prefix_ci(query, keyword)?;
+    if rest.is_empty() {
+        return Some("");
+    }
+    rest.chars()
+        .next()
+        .filter(|ch| ch.is_whitespace())
+        .map(|_| rest.trim())
+}
+
+fn timer_query(query: &str) -> Option<(bool, &str)> {
+    for (keyword, reminder) in [("timer", false), ("remind", true)] {
+        if let Some(rest) = command_arg(query, keyword)
+            && !rest.is_empty()
+        {
+            return Some((reminder, rest));
+        }
+    }
+    None
+}
+
+fn parse_percent(text: &str) -> Option<u8> {
+    let value: u16 = text.trim().trim_end_matches('%').trim().parse().ok()?;
+    u8::try_from(value).ok().filter(|percent| *percent <= 100)
+}
+
+fn password_length(query: &str) -> Option<usize> {
+    let rest = command_arg(query, "password").or_else(|| command_arg(query, "pw"))?;
+    if rest.is_empty() {
+        return Some(20);
+    }
+    if !rest.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    let length: usize = rest.parse().ok()?;
+    Some(length.clamp(8, 128))
+}
+
 fn builtin_items() -> Vec<Item> {
     let mut items = Vec::new();
     let mut push = |id: &str,
@@ -1313,6 +1932,218 @@ fn builtin_items() -> Vec<Item> {
         Effect::RestoreClips,
         &["clipboard restore", "restore", "undo", "deleted clips"],
     );
+    push(
+        "cmd:view.notes",
+        "Quick Notes",
+        "Saved quick notes",
+        "Command",
+        Glyph::Snippet,
+        "Open",
+        Effect::Push(View::Notes),
+        &[
+            "notes",
+            "note",
+            "quick notes",
+            "memo",
+            "scratchpad",
+            "writing",
+        ],
+    );
+    push(
+        "cmd:note.add",
+        "Add Quick Note",
+        "Save a short note",
+        "Command",
+        Glyph::Snippet,
+        "Add",
+        Effect::AddNote,
+        &["add note", "new note", "quick note", "note", "memo"],
+    );
+    push(
+        "cmd:view.timers",
+        "Timers",
+        "Countdown timers and reminders",
+        "Command",
+        Glyph::History,
+        "Open",
+        Effect::Push(View::Timers),
+        &[
+            "timers",
+            "timer",
+            "reminders",
+            "reminder",
+            "countdown",
+            "stopwatch",
+        ],
+    );
+    push(
+        "cmd:tools.color",
+        "Color Picker",
+        "Pick a colour from the screen",
+        "Command",
+        Glyph::Image,
+        "Pick",
+        Effect::PickColor,
+        &["color", "colour", "picker", "eyedropper", "hex", "rgb"],
+    );
+    push(
+        "cmd:screenshot.region",
+        "Screenshot Region",
+        "Capture part of the screen to the clipboard",
+        "Command",
+        Glyph::Image,
+        "Capture",
+        Effect::Screenshot(ScreenshotKind::Region),
+        &[
+            "screenshot",
+            "screen shot",
+            "snip",
+            "capture",
+            "region",
+            "area",
+        ],
+    );
+    push(
+        "cmd:screenshot.window",
+        "Screenshot Window",
+        "Capture the active window to the clipboard",
+        "Command",
+        Glyph::Image,
+        "Capture",
+        Effect::Screenshot(ScreenshotKind::Window),
+        &["screenshot", "screen shot", "snip", "capture", "window"],
+    );
+    push(
+        "cmd:screenshot.fullscreen",
+        "Screenshot Full Screen",
+        "Capture the primary screen to the clipboard",
+        "Command",
+        Glyph::Image,
+        "Capture",
+        Effect::Screenshot(ScreenshotKind::FullScreen),
+        &[
+            "screenshot",
+            "screen shot",
+            "snip",
+            "capture",
+            "full screen",
+            "screen",
+        ],
+    );
+    push(
+        "cmd:clipboard.ocr",
+        "OCR Clipboard Image",
+        "Extract text from the clipboard image",
+        "Command",
+        Glyph::Clipboard,
+        "Read Text",
+        Effect::OcrClipboard,
+        &[
+            "ocr",
+            "text from image",
+            "clipboard image",
+            "extract text",
+            "recognize",
+        ],
+    );
+    push(
+        "cmd:clipboard.annotate",
+        "Annotate Clipboard Image",
+        "Open the clipboard image in Paint",
+        "Command",
+        Glyph::Image,
+        "Annotate",
+        Effect::AnnotateClipboard,
+        &["annotate", "paint", "draw", "markup", "edit image"],
+    );
+    push(
+        "cmd:tools.password",
+        "Generate Password",
+        "Copy a random secure password",
+        "Command",
+        Glyph::Lock,
+        "Generate",
+        Effect::GeneratePassword(20),
+        &["password", "generate", "random", "secure", "passphrase"],
+    );
+    push(
+        "cmd:layout.save",
+        "Save Window Layout",
+        "Remember the positions of open windows",
+        "Command",
+        Glyph::Window,
+        "Save",
+        Effect::SaveWindowLayout,
+        &[
+            "layout",
+            "window layout",
+            "workspace",
+            "save windows",
+            "arrange",
+        ],
+    );
+    push(
+        "cmd:plugins.install",
+        "Install Plugin",
+        "Install a plugin from a URL",
+        "Command",
+        Glyph::Folder,
+        "Install",
+        Effect::InstallPlugin,
+        &["plugin", "install plugin", "extension", "addon"],
+    );
+    push(
+        "cmd:plugins.update",
+        "Update Plugins",
+        "Update installed plugins",
+        "Command",
+        Glyph::Folder,
+        "Update",
+        Effect::UpdatePlugins,
+        &["plugin", "update plugins", "extensions", "upgrade"],
+    );
+    push(
+        "cmd:update.rollback",
+        "Roll Back Previous Version",
+        "Restore the launcher version saved before the last update",
+        "Command",
+        Glyph::History,
+        "Roll Back",
+        Effect::Rollback,
+        &[
+            "rollback",
+            "roll back",
+            "previous version",
+            "downgrade",
+            "undo update",
+        ],
+    );
+    push(
+        "cmd:open.wifi-settings",
+        "Open Wi-Fi Settings",
+        "Windows Wi-Fi settings",
+        "Command",
+        Glyph::Globe,
+        "Open",
+        Effect::OpenUrl("ms-settings:network-wifi".to_owned()),
+        &["wifi settings", "wi-fi", "wireless", "network", "settings"],
+    );
+    push(
+        "cmd:open.bluetooth-settings",
+        "Bluetooth Settings",
+        "Windows Bluetooth settings",
+        "Command",
+        Glyph::Link,
+        "Open",
+        Effect::OpenUrl("ms-settings:bluetooth".to_owned()),
+        &[
+            "bluetooth settings",
+            "bluetooth",
+            "pair",
+            "device",
+            "settings",
+        ],
+    );
 
     for (command, title, icon, keywords) in [
         (
@@ -1421,6 +2252,68 @@ fn builtin_items() -> Vec<Item> {
             Glyph::Power,
             &["toggle night light", "night light", "nightlight"][..],
         ),
+        (
+            SystemCommand::NextAudioOutput,
+            "Next Audio Output",
+            Glyph::Volume,
+            &[
+                "next audio output",
+                "audio output",
+                "sound output",
+                "speaker",
+                "headphones",
+                "playback device",
+            ][..],
+        ),
+        (
+            SystemCommand::ToggleMicMute,
+            "Mute Microphone",
+            Glyph::Volume,
+            &["mute microphone", "mic mute", "microphone", "mic"][..],
+        ),
+        (
+            SystemCommand::MediaPlayPause,
+            "Play/Pause",
+            Glyph::Volume,
+            &["play pause", "play", "pause", "media", "music"][..],
+        ),
+        (
+            SystemCommand::MediaNext,
+            "Next Track",
+            Glyph::Volume,
+            &["next track", "skip track", "next song", "media", "music"][..],
+        ),
+        (
+            SystemCommand::MediaPrevious,
+            "Previous Track",
+            Glyph::Volume,
+            &[
+                "previous track",
+                "last track",
+                "previous song",
+                "media",
+                "music",
+            ][..],
+        ),
+        (
+            SystemCommand::MediaStop,
+            "Stop Media",
+            Glyph::Volume,
+            &["stop media", "stop music", "media", "music"][..],
+        ),
+        (
+            SystemCommand::NextWifiProfile,
+            "Next Wi-Fi Network",
+            Glyph::Globe,
+            &[
+                "next wifi",
+                "next wi-fi network",
+                "wifi",
+                "wireless",
+                "network",
+                "connect",
+            ][..],
+        ),
     ] {
         let id = format!("cmd:system.{command:?}").to_lowercase();
         let subtitle = match command {
@@ -1439,6 +2332,17 @@ fn builtin_items() -> Vec<Item> {
             SystemCommand::ToggleWifi => "Turn Wi-Fi on or off",
             SystemCommand::ToggleBluetooth => "Turn Bluetooth on or off",
             SystemCommand::ToggleNightLight => "Turn night light on or off",
+            SystemCommand::SetVolume(_) => "Set output volume",
+            SystemCommand::ToggleMicMute => "Mute or unmute the microphone",
+            SystemCommand::MediaPlayPause => "Play or pause media",
+            SystemCommand::MediaNext => "Skip to the next track",
+            SystemCommand::MediaPrevious => "Go to the previous track",
+            SystemCommand::MediaStop => "Stop media playback",
+            SystemCommand::NextAudioOutput => "Switch to the next audio output",
+            SystemCommand::SetBrightness(_) => "Set display brightness",
+            SystemCommand::PowerMode(_) => "Switch Windows power plan",
+            SystemCommand::Desktop(_) => "Switch virtual desktops",
+            SystemCommand::NextWifiProfile => "Connect to the next Wi-Fi profile",
         };
         push(
             &id,
@@ -1448,6 +2352,113 @@ fn builtin_items() -> Vec<Item> {
             icon,
             "Run",
             Effect::System(command),
+            keywords,
+        );
+    }
+
+    for (mode, title, subtitle, keywords) in [
+        (
+            PowerMode::PowerSaver,
+            "Power Saver",
+            "Switch to the power saver plan",
+            &[
+                "power saver",
+                "battery saver",
+                "battery",
+                "power mode",
+                "power plan",
+                "eco",
+            ][..],
+        ),
+        (
+            PowerMode::Balanced,
+            "Balanced",
+            "Switch to the balanced power plan",
+            &["balanced", "power mode", "power plan", "power"][..],
+        ),
+        (
+            PowerMode::HighPerformance,
+            "High Performance",
+            "Switch to the high performance power plan",
+            &[
+                "high performance",
+                "performance",
+                "power mode",
+                "power plan",
+                "power",
+            ][..],
+        ),
+    ] {
+        let id = format!("cmd:powermode.{title}")
+            .replace(' ', "-")
+            .to_lowercase();
+        push(
+            &id,
+            title,
+            subtitle,
+            "Command",
+            Glyph::Power,
+            "Run",
+            Effect::System(SystemCommand::PowerMode(mode)),
+            keywords,
+        );
+    }
+
+    for (action, title, subtitle, keywords) in [
+        (
+            DesktopAction::Left,
+            "Virtual Desktop Left",
+            "Switch to the desktop on the left",
+            &[
+                "virtual desktop left",
+                "previous desktop",
+                "desktop",
+                "workspace",
+            ][..],
+        ),
+        (
+            DesktopAction::Right,
+            "Virtual Desktop Right",
+            "Switch to the desktop on the right",
+            &[
+                "virtual desktop right",
+                "next desktop",
+                "desktop",
+                "workspace",
+            ][..],
+        ),
+        (
+            DesktopAction::New,
+            "New Virtual Desktop",
+            "Create a new virtual desktop",
+            &[
+                "new desktop",
+                "new virtual desktop",
+                "create desktop",
+                "workspace",
+            ][..],
+        ),
+        (
+            DesktopAction::Close,
+            "Close Virtual Desktop",
+            "Close the current virtual desktop",
+            &[
+                "close desktop",
+                "close virtual desktop",
+                "remove desktop",
+                "workspace",
+            ][..],
+        ),
+    ] {
+        let id = format!("cmd:desktop.{action:?}").to_lowercase();
+        push(
+            &id,
+            title,
+            subtitle,
+            "Command",
+            Glyph::Window,
+            "Run",
+            Effect::System(SystemCommand::Desktop(action)),
             keywords,
         );
     }
@@ -2024,6 +3035,33 @@ fn clip_item(clip: &Clip, now: u64) -> Item {
     let title = clip.title().to_owned();
     let chars = clip.char_count();
     let unit = if chars == 1 { "char" } else { "chars" };
+    let mut actions = vec![
+        Action {
+            title: "Paste",
+            effect: Effect::Paste(clip.text().clone()),
+        },
+        Action {
+            title: "Copy",
+            effect: Effect::Copy(clip.text().clone()),
+        },
+        Action {
+            title: "Edit",
+            effect: Effect::EditClip(clip.id),
+        },
+        Action {
+            title: if clip.pinned { "Unpin" } else { "Pin" },
+            effect: Effect::TogglePinClip(clip.id),
+        },
+        Action {
+            title: "Delete",
+            effect: Effect::DeleteClip(clip.id),
+        },
+        Action {
+            title: "Clear History",
+            effect: Effect::ClearClips,
+        },
+    ];
+    actions.extend(clip_transform_actions(clip.text()));
     Item {
         id: format!("clip:{}", clip.id),
         title,
@@ -2031,33 +3069,36 @@ fn clip_item(clip: &Clip, now: u64) -> Item {
         kind: "Clipboard",
         icon: Icon::Glyph(Glyph::Clipboard),
         keywords: Vec::new(),
-        actions: vec![
-            Action {
-                title: "Paste",
-                effect: Effect::Paste(clip.text().clone()),
-            },
-            Action {
-                title: "Copy",
-                effect: Effect::Copy(clip.text().clone()),
-            },
-            Action {
-                title: "Edit",
-                effect: Effect::EditClip(clip.id),
-            },
-            Action {
-                title: if clip.pinned { "Unpin" } else { "Pin" },
-                effect: Effect::TogglePinClip(clip.id),
-            },
-            Action {
-                title: "Delete",
-                effect: Effect::DeleteClip(clip.id),
-            },
-            Action {
-                title: "Clear History",
-                effect: Effect::ClearClips,
-            },
-        ],
+        actions,
     }
+}
+
+/// Ready-made transformations offered on a clipboard text entry.
+const CLIP_TRANSFORMS: [(&str, &str, Transform); 5] = [
+    ("Copy Uppercase", "Paste Uppercase", Transform::Upper),
+    ("Copy Lowercase", "Paste Lowercase", Transform::Lower),
+    ("Copy Trimmed", "Paste Trimmed", Transform::Trim),
+    ("Copy Base64", "Paste Base64", Transform::Base64Encode),
+    ("Copy SHA-256", "Paste SHA-256", Transform::Sha256),
+];
+
+fn clip_transform_actions(text: &str) -> Vec<Action> {
+    let mut actions = Vec::with_capacity(CLIP_TRANSFORMS.len() * 2);
+    for (copy_title, paste_title, transform) in CLIP_TRANSFORMS {
+        let Ok(transformed) = transforms::apply(transform, text) else {
+            continue;
+        };
+        let transformed: Arc<str> = Arc::from(transformed.as_str());
+        actions.push(Action {
+            title: copy_title,
+            effect: Effect::Copy(transformed.clone()),
+        });
+        actions.push(Action {
+            title: paste_title,
+            effect: Effect::Paste(transformed),
+        });
+    }
+    actions
 }
 
 /// Builds the result row for one indexed path, with its stable ID and actions.
@@ -2593,7 +3634,24 @@ mod tests {
                 .iter()
                 .map(|action| action.title)
                 .collect::<Vec<_>>(),
-            vec!["Paste", "Copy", "Edit", "Unpin", "Delete", "Clear History"]
+            vec![
+                "Paste",
+                "Copy",
+                "Edit",
+                "Unpin",
+                "Delete",
+                "Clear History",
+                "Copy Uppercase",
+                "Paste Uppercase",
+                "Copy Lowercase",
+                "Paste Lowercase",
+                "Copy Trimmed",
+                "Paste Trimmed",
+                "Copy Base64",
+                "Paste Base64",
+                "Copy SHA-256",
+                "Paste SHA-256",
+            ]
         );
         assert_eq!(
             clip.actions[0].effect,
@@ -2607,6 +3665,14 @@ mod tests {
         assert_eq!(clip.actions[3].effect, Effect::TogglePinClip(id));
         assert_eq!(clip.actions[4].effect, Effect::DeleteClip(id));
         assert_eq!(clip.actions[5].effect, Effect::ClearClips);
+        assert_eq!(
+            clip.actions[6].effect,
+            Effect::Copy("FIRST LINE\nSECOND LINE".into())
+        );
+        assert_eq!(
+            clip.actions[7].effect,
+            Effect::Paste("FIRST LINE\nSECOND LINE".into())
+        );
 
         let sections = engine.search(View::Snippets, "", 0);
         let snippet = &section(&sections, "Snippets").items[0];
@@ -2975,6 +4041,7 @@ mod tests {
     fn update_row_follows_the_known_release_and_the_toggle() {
         let release = Release {
             version: [0, 4, 1],
+            prerelease: None,
             url: "https://github.com/Cog-Works/snaplauncher/releases/tag/v0.4.1".to_owned(),
             download_url: None,
             digest: None,
@@ -3002,6 +4069,7 @@ mod tests {
         off.config.online.updates = false;
         off.update = Some(Release {
             version: [0, 4, 1],
+            prerelease: None,
             url: "https://github.com/Cog-Works/snaplauncher/releases/tag/v0.4.1".to_owned(),
             download_url: None,
             digest: None,
@@ -3370,6 +4438,7 @@ mod tests {
         let sources = Sources {
             update: Some(Release {
                 version: [0, 4, 1],
+                prerelease: None,
                 url: "https://github.com/Cog-Works/snaplauncher/releases/tag/v0.4.1".to_owned(),
                 download_url: Some(download.clone()),
                 digest: Some(digest.clone()),
@@ -3394,6 +4463,7 @@ mod tests {
         let no_digest = Sources {
             update: Some(Release {
                 version: [0, 4, 1],
+                prerelease: None,
                 url: "https://github.com/Cog-Works/snaplauncher/releases/tag/v0.4.1".to_owned(),
                 download_url: Some(
                     "https://github.com/Cog-Works/snaplauncher/releases/download/v0.4.1/Setup.exe"
@@ -3535,5 +4605,366 @@ mod tests {
         assert_eq!(beta.icon, Icon::Shell("C:\\Icons\\b.png".into()));
         assert!(commands.iter().all(|item| item.title != "Duplicate"));
         assert!(commands.iter().all(|item| item.title != "No Path"));
+    }
+
+    #[test]
+    fn new_tool_and_media_builtins_are_registered() {
+        let engine = Engine::new(Sources::default());
+        let sections = engine.search(View::Root, "", 0);
+        let commands = &section(&sections, "Commands").items;
+
+        for (title, effect) in [
+            ("Quick Notes", Effect::Push(View::Notes)),
+            ("Add Quick Note", Effect::AddNote),
+            ("Timers", Effect::Push(View::Timers)),
+            ("Color Picker", Effect::PickColor),
+            (
+                "Screenshot Region",
+                Effect::Screenshot(ScreenshotKind::Region),
+            ),
+            (
+                "Screenshot Window",
+                Effect::Screenshot(ScreenshotKind::Window),
+            ),
+            (
+                "Screenshot Full Screen",
+                Effect::Screenshot(ScreenshotKind::FullScreen),
+            ),
+            ("OCR Clipboard Image", Effect::OcrClipboard),
+            ("Annotate Clipboard Image", Effect::AnnotateClipboard),
+            ("Generate Password", Effect::GeneratePassword(20)),
+            ("Save Window Layout", Effect::SaveWindowLayout),
+            ("Install Plugin", Effect::InstallPlugin),
+            ("Update Plugins", Effect::UpdatePlugins),
+            ("Roll Back Previous Version", Effect::Rollback),
+            (
+                "Next Audio Output",
+                Effect::System(SystemCommand::NextAudioOutput),
+            ),
+            (
+                "Mute Microphone",
+                Effect::System(SystemCommand::ToggleMicMute),
+            ),
+            ("Play/Pause", Effect::System(SystemCommand::MediaPlayPause)),
+            ("Next Track", Effect::System(SystemCommand::MediaNext)),
+            (
+                "Previous Track",
+                Effect::System(SystemCommand::MediaPrevious),
+            ),
+            ("Stop Media", Effect::System(SystemCommand::MediaStop)),
+            (
+                "Power Saver",
+                Effect::System(SystemCommand::PowerMode(PowerMode::PowerSaver)),
+            ),
+            (
+                "Balanced",
+                Effect::System(SystemCommand::PowerMode(PowerMode::Balanced)),
+            ),
+            (
+                "High Performance",
+                Effect::System(SystemCommand::PowerMode(PowerMode::HighPerformance)),
+            ),
+            (
+                "Virtual Desktop Left",
+                Effect::System(SystemCommand::Desktop(DesktopAction::Left)),
+            ),
+            (
+                "Virtual Desktop Right",
+                Effect::System(SystemCommand::Desktop(DesktopAction::Right)),
+            ),
+            (
+                "New Virtual Desktop",
+                Effect::System(SystemCommand::Desktop(DesktopAction::New)),
+            ),
+            (
+                "Close Virtual Desktop",
+                Effect::System(SystemCommand::Desktop(DesktopAction::Close)),
+            ),
+            (
+                "Next Wi-Fi Network",
+                Effect::System(SystemCommand::NextWifiProfile),
+            ),
+            (
+                "Open Wi-Fi Settings",
+                Effect::OpenUrl("ms-settings:network-wifi".to_owned()),
+            ),
+            (
+                "Bluetooth Settings",
+                Effect::OpenUrl("ms-settings:bluetooth".to_owned()),
+            ),
+        ] {
+            assert_eq!(
+                item(commands, title).actions[0].effect,
+                effect,
+                "wrong effect for {title}"
+            );
+        }
+    }
+
+    #[test]
+    fn transform_prefixes_and_inline_tools_build_tool_rows() {
+        let engine = Engine::new(Sources::default());
+
+        let sections = engine.search(View::Root, "upper:hello", 0);
+        let tool = &section(&sections, "Tools").items[0];
+        assert_eq!(tool.title, "HELLO");
+        assert_eq!(tool.kind, "Transform");
+        assert_eq!(
+            tool.actions
+                .iter()
+                .map(|action| action.title)
+                .collect::<Vec<_>>(),
+            vec!["Copy", "Paste"]
+        );
+        assert_eq!(tool.actions[0].effect, Effect::Copy("HELLO".into()));
+        assert!(tool.keywords.iter().any(|keyword| keyword == "Uppercase"));
+
+        let sections = engine.search(View::Root, "b64enc:hi", 0);
+        assert_eq!(section(&sections, "Tools").items[0].title, "aGk=");
+
+        let sections = engine.search(View::Root, "json:{", 0);
+        assert!(
+            section(&sections, "Tools").items[0]
+                .title
+                .starts_with("Invalid JSON")
+        );
+
+        let sections = engine.search(View::Root, "timer 5m tea", 0);
+        let timer = &section(&sections, "Tools").items[0];
+        assert_eq!(timer.title, "Start Timer");
+        assert_eq!(timer.actions[0].title, "Start Timer");
+        assert_eq!(
+            timer.actions[0].effect,
+            Effect::StartTimer {
+                seconds: 300,
+                label: "tea".to_owned(),
+                reminder: false,
+            }
+        );
+
+        let sections = engine.search(View::Root, "remind 90s", 0);
+        let reminder = &section(&sections, "Tools").items[0];
+        assert_eq!(reminder.title, "Start Reminder");
+        assert_eq!(
+            reminder.actions[0].effect,
+            Effect::StartTimer {
+                seconds: 90,
+                label: "Reminder".to_owned(),
+                reminder: true,
+            }
+        );
+
+        let sections = engine.search(View::Root, "timer nope", 0);
+        assert!(sections.iter().all(|section| section.title != "Tools"));
+
+        for (query, effect) in [
+            ("volume 40", Effect::System(SystemCommand::SetVolume(40))),
+            (
+                "brightness 75%",
+                Effect::System(SystemCommand::SetBrightness(75)),
+            ),
+            ("pw", Effect::GeneratePassword(20)),
+            ("password 4", Effect::GeneratePassword(8)),
+            ("pw 999", Effect::GeneratePassword(128)),
+            ("wifi:Home", Effect::ConnectWifi("Home".to_owned())),
+        ] {
+            let sections = engine.search(View::Root, query, 0);
+            assert_eq!(
+                section(&sections, "Tools").items[0].actions[0].effect,
+                effect,
+                "wrong tool effect for {query:?}"
+            );
+        }
+        for query in ["volume 150", "brightness -1", "pw abc", "wifi:"] {
+            let sections = engine.search(View::Root, query, 0);
+            assert!(
+                sections.iter().all(|section| section.title != "Tools"),
+                "{query:?} should not produce a tool"
+            );
+        }
+        // Normal calculation is unaffected.
+        let sections = engine.search(View::Root, "2+2", 0);
+        assert_eq!(section(&sections, "Calculator").items[0].title, "4");
+    }
+
+    #[test]
+    fn layouts_macros_notes_and_timers_become_rows() {
+        let mut sources = Sources {
+            notes: vec![Note {
+                id: 3,
+                text: "remember the milk\nsecond line".to_owned(),
+                created_at: 50,
+            }],
+            timers: vec![Timer {
+                id: 7,
+                label: "tea".to_owned(),
+                due_at: 160,
+                reminder: false,
+            }],
+            ..Sources::default()
+        };
+        sources.config.window_presets = vec![crate::config::WindowPreset {
+            name: "Work".to_owned(),
+            windows: Vec::new(),
+        }];
+        sources.config.macros = vec![crate::config::Macro {
+            name: "Morning".to_owned(),
+            keywords: vec!["start".to_owned()],
+            steps: vec![crate::config::MacroStep {
+                action: crate::config::MacroAction::Open,
+                value: "C:\\Apps\\mail.exe".to_owned(),
+                wait_ms: 0,
+            }],
+        }];
+        let engine = Engine::new(sources);
+
+        let sections = engine.search(View::Root, "", 100);
+        let commands = &section(&sections, "Commands").items;
+        let layout = item(commands, "Work");
+        assert_eq!(layout.id, "layout:Work");
+        assert_eq!(layout.kind, "Window Layout");
+        assert_eq!(
+            layout.actions[0].effect,
+            Effect::RestoreWindowLayout("Work".to_owned())
+        );
+        assert_eq!(
+            layout.actions[1].effect,
+            Effect::DeleteWindowLayout("Work".to_owned())
+        );
+        let macro_row = item(commands, "Morning");
+        assert_eq!(macro_row.id, "macro:Morning");
+        assert_eq!(
+            macro_row.actions[0].effect,
+            Effect::RunMacro("Morning".to_owned())
+        );
+        assert!(commands.iter().all(|row| row.kind != "Note"));
+        assert!(commands.iter().all(|row| row.kind != "Timer"));
+
+        let note = &section(&sections, "Notes").items[0];
+        assert_eq!(note.id, "note:3");
+        assert_eq!(note.title, "remember the milk");
+        assert_eq!(
+            note.actions
+                .iter()
+                .map(|action| action.title)
+                .collect::<Vec<_>>(),
+            vec!["Copy", "Paste", "Delete"]
+        );
+        assert_eq!(note.actions[2].effect, Effect::DeleteNote(3));
+
+        let timer = &section(&sections, "Timers").items[0];
+        assert_eq!(timer.id, "timer:7");
+        assert_eq!(timer.title, "tea");
+        assert!(timer.subtitle.contains("1m 00s"), "{}", timer.subtitle);
+        assert_eq!(timer.actions[0].effect, Effect::CancelTimer(7));
+
+        let sections = engine.search(View::Timers, "tea", 130);
+        let timer = &section(&sections, "Timers").items[0];
+        assert!(timer.subtitle.contains("30s"), "{}", timer.subtitle);
+        assert!(engine.search(View::Timers, "coffee", 130).is_empty());
+
+        let sections = engine.search(View::Notes, "milk", 0);
+        assert_eq!(section(&sections, "Notes").items.len(), 1);
+        assert!(engine.search(View::Notes, "bread", 0).is_empty());
+
+        let sections = engine.search(View::Root, "Morning", 0);
+        let results = &section(&sections, "Results").items;
+        assert!(results.iter().any(|row| row.id == "macro:Morning"));
+        let sections = engine.search(View::Root, "Work", 0);
+        let results = &section(&sections, "Results").items;
+        assert!(results.iter().any(|row| row.id == "layout:Work"));
+        let sections = engine.search(View::Root, "milk", 0);
+        let results = &section(&sections, "Results").items;
+        assert!(results.iter().any(|row| row.id == "note:3"));
+    }
+
+    #[test]
+    fn browser_entries_recent_documents_and_color_picker_rows() {
+        let sources = Sources {
+            browser_entries: vec![
+                BrowserEntry {
+                    title: "Rust Book".to_owned(),
+                    url: "https://doc.rust-lang.org/book/".to_owned(),
+                    source: "Bookmark".to_owned(),
+                },
+                BrowserEntry {
+                    title: "Other".to_owned(),
+                    url: "https://example.com/".to_owned(),
+                    source: "History".to_owned(),
+                },
+            ],
+            recent_documents: vec![PathBuf::from("C:\\Docs\\budget.xlsx")],
+            color: Some((255, 128, 0)),
+            ..Sources::default()
+        };
+        let engine = Engine::new(sources);
+
+        let sections = engine.search(View::Root, "rust", 0);
+        let results = &section(&sections, "Results").items;
+        let browser = results
+            .iter()
+            .find(|row| row.id.starts_with("browser:"))
+            .unwrap();
+        assert_eq!(browser.id, "browser:https://doc.rust-lang.org/book/");
+        assert_eq!(browser.kind, "Browser");
+        assert_eq!(browser.title, "Rust Book");
+        assert_eq!(browser.subtitle, "https://doc.rust-lang.org/book/");
+        assert_eq!(
+            browser.actions[0].effect,
+            Effect::OpenUrl("https://doc.rust-lang.org/book/".to_owned())
+        );
+        for keyword in ["Rust Book", "https://doc.rust-lang.org/book/", "Bookmark"] {
+            assert!(browser.keywords.iter().any(|k| k == keyword));
+        }
+
+        let sections = engine.search(View::Root, "bookmark", 0);
+        let results = &section(&sections, "Results").items;
+        assert!(results.iter().any(|row| row.id.starts_with("browser:")));
+
+        let sections = engine.search(View::Root, "budget", 0);
+        let files = &section(&sections, "Files").items;
+        assert!(
+            files
+                .iter()
+                .any(|row| row.id == "file:C:\\Docs\\budget.xlsx")
+        );
+        assert_eq!(files[0].title, "budget.xlsx");
+        assert_eq!(
+            files[0].actions[0].effect,
+            Effect::Open("C:\\Docs\\budget.xlsx".into())
+        );
+
+        let sections = engine.search(View::ColorPicker, "", 0);
+        let color = &section(&sections, "Color").items[0];
+        assert_eq!(color.title, "#ff8000");
+        assert_eq!(color.subtitle, "rgb(255, 128, 0)");
+        assert_eq!(color.actions[0].effect, Effect::Copy("#ff8000".into()));
+        assert_eq!(
+            color.actions[1].effect,
+            Effect::Copy("rgb(255, 128, 0)".into())
+        );
+        let empty = Engine::new(Sources::default());
+        assert!(empty.search(View::ColorPicker, "", 0).is_empty());
+    }
+
+    #[test]
+    fn browser_results_are_capped_at_twenty() {
+        let sources = Sources {
+            browser_entries: (0..30)
+                .map(|index| BrowserEntry {
+                    title: format!("Rust page {index}"),
+                    url: format!("https://example.com/{index}"),
+                    source: "History".to_owned(),
+                })
+                .collect(),
+            ..Sources::default()
+        };
+        let engine = Engine::new(sources);
+        let sections = engine.search(View::Root, "rust", 0);
+        let results = &section(&sections, "Results").items;
+        assert_eq!(
+            results.iter().filter(|row| row.kind == "Browser").count(),
+            20
+        );
     }
 }

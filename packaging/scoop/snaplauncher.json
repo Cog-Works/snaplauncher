@@ -1,0 +1,22 @@
+{
+    "##": "Scoop manifest template for SnapLauncher (0.6.0 release line). packaging/release.ps1 substitutes the VERSION, URL and SHA256 placeholder tokens with the values of the release it is building, then writes the rendered manifest to target/<target>/dist/scoop/snaplauncher.json.",
+    "version": "{{VERSION}}",
+    "description": "A keyboard launcher for Windows. Press Alt+Space, type a few letters, press Enter.",
+    "homepage": "https://github.com/Cog-Works/snaplauncher",
+    "license": "Proprietary",
+    "url": "{{URL}}",
+    "hash": "{{SHA256}}",
+    "innosetup": true,
+    "shortcuts": [
+        [
+            "snaplauncher.exe",
+            "SnapLauncher"
+        ]
+    ],
+    "checkver": {
+        "github": "https://github.com/Cog-Works/snaplauncher"
+    },
+    "autoupdate": {
+        "url": "https://github.com/Cog-Works/snaplauncher/releases/download/v$version/SnapLauncher-Setup-$version.exe"
+    }
+}

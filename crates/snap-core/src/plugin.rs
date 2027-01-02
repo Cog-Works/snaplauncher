@@ -13,6 +13,12 @@ pub struct PluginManifest {
     pub name: String,
     /// One-line description shown in settings.
     pub description: String,
+    /// Manifest version string, empty when omitted.
+    pub version: String,
+    /// Optional URL that serves manifest updates.
+    pub update_url: Option<String>,
+    /// Permissions the plugin declares it needs.
+    pub permissions: Vec<String>,
     /// Commands the plugin offers.
     pub commands: Vec<PluginCommand>,
 }
@@ -33,6 +39,8 @@ pub struct PluginCommand {
     pub icon: Option<String>,
     /// Whether the script's output is shown.
     pub output: bool,
+    /// Whether finishing the command shows a notification.
+    pub notify: bool,
     /// Whether the script runs in the background.
     pub background: bool,
     /// Optional working directory, relative to the plugin folder unless absolute.
@@ -73,6 +81,7 @@ impl PluginManifest {
                 keywords: command.keywords.clone(),
                 icon: command.icon.clone(),
                 output: command.output,
+                notify: command.notify,
                 background: command.background,
                 working_dir: command
                     .working_dir
@@ -101,13 +110,17 @@ mod tests {
             br#"{
                 "name": "Tools",
                 "description": "Extra commands",
+                "version": "1.2.0",
+                "update_url": "https://example.com/tools.json",
+                "permissions": ["notifications", "clipboard"],
                 "commands": [{
                     "name": "Build",
                     "path": "scripts/build.ps1",
-                    "arguments": [{"placeholder": "Target", "optional": true}],
+                    "arguments": [{"placeholder": "Target", "optional": true, "type": "file"}],
                     "keywords": ["compile"],
                     "icon": "hammer",
                     "output": true,
+                    "notify": true,
                     "background": false,
                     "working_dir": "src",
                     "environment": {"MODE": "release"},
@@ -118,6 +131,12 @@ mod tests {
         .unwrap();
         assert_eq!(manifest.name, "Tools");
         assert_eq!(manifest.description, "Extra commands");
+        assert_eq!(manifest.version, "1.2.0");
+        assert_eq!(
+            manifest.update_url.as_deref(),
+            Some("https://example.com/tools.json")
+        );
+        assert_eq!(manifest.permissions, vec!["notifications", "clipboard"]);
         assert_eq!(manifest.commands.len(), 1);
         let command = &manifest.commands[0];
         assert_eq!(command.name, "Build");
@@ -127,11 +146,14 @@ mod tests {
             vec![Argument {
                 placeholder: "Target".to_owned(),
                 optional: true,
+                kind: crate::script::ArgumentKind::File,
+                ..Argument::default()
             }]
         );
         assert_eq!(command.keywords, vec!["compile"]);
         assert_eq!(command.icon.as_deref(), Some("hammer"));
         assert!(command.output);
+        assert!(command.notify);
         assert!(!command.background);
         assert_eq!(command.working_dir.as_deref(), Some("src"));
         assert_eq!(command.timeout_seconds, Some(60));
@@ -145,6 +167,12 @@ mod tests {
         );
         assert!(parse_manifest(br#"{"name":"Tools","commands":[]}"#).is_none());
         assert!(parse_manifest(b"not json").is_none());
+        let minimal =
+            parse_manifest(br#"{"name":"Old","commands":[{"name":"A","path":"a.ps1"}]}"#).unwrap();
+        assert_eq!(minimal.version, "");
+        assert_eq!(minimal.update_url, None);
+        assert!(minimal.permissions.is_empty());
+        assert!(!minimal.commands[0].notify);
     }
 
     #[test]
@@ -155,6 +183,9 @@ mod tests {
         let manifest = PluginManifest {
             name: "Tools".to_owned(),
             description: "Extra commands".to_owned(),
+            version: "1.0.0".to_owned(),
+            update_url: None,
+            permissions: Vec::new(),
             commands: vec![
                 PluginCommand {
                     name: "Build".to_owned(),
@@ -162,10 +193,12 @@ mod tests {
                     arguments: vec![Argument {
                         placeholder: "Target".to_owned(),
                         optional: true,
+                        ..Argument::default()
                     }],
                     keywords: vec!["compile".to_owned()],
                     icon: Some("hammer".to_owned()),
                     output: true,
+                    notify: true,
                     background: true,
                     working_dir: Some("src".to_owned()),
                     environment: BTreeMap::from([("MODE".to_owned(), "release".to_owned())]),
@@ -190,11 +223,13 @@ mod tests {
             vec![Argument {
                 placeholder: "Target".to_owned(),
                 optional: true,
+                ..Argument::default()
             }]
         );
         assert_eq!(build.keywords, vec!["compile"]);
         assert_eq!(build.icon.as_deref(), Some("hammer"));
         assert!(build.output);
+        assert!(build.notify);
         assert!(build.background);
         assert_eq!(build.working_dir, Some(base.join("src")));
         assert_eq!(

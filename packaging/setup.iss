@@ -1,6 +1,11 @@
 ; Per-user installer built with Inno Setup. Build with packaging/release.ps1.
 ; The wizard switches to Update when an older SnapLauncher is installed and
 ; shows the changelog for the version being installed.
+;
+; Portable mode needs no installer changes: SnapLauncher decides portability
+; from a `portable.txt` file or a `portable` directory next to snaplauncher.exe;
+; any `--portable` switch is handled by the app. The installer never creates
+; those markers, so an installed copy stays a normal per-user install.
 #ifndef AppVersion
   #error "Pass /DAppVersion=x.y.z"
 #endif
@@ -61,6 +66,14 @@ Source: "{#ChangelogFile}"; DestName: "CHANGELOG.txt"; Flags: dontcopy
 
 [Icons]
 Name: "{userprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"
+
+[Registry]
+; URL protocol handler: snaplauncher://... opens the installed app with the URI.
+; uninsdeletekey on the root removes the whole protocol tree on uninstall.
+Root: HKCU; Subkey: "Software\Classes\snaplauncher"; ValueType: string; ValueName: ""; ValueData: "URL:SnapLauncher Protocol"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\snaplauncher"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\snaplauncher\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExe},0"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\snaplauncher\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" ""%1"""; Flags: uninsdeletekey
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent

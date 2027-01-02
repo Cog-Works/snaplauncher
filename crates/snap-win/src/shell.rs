@@ -489,7 +489,7 @@ fn decode_output(bytes: &[u8]) -> String {
     }
 }
 
-fn decode_oem(bytes: &[u8]) -> String {
+pub(crate) fn decode_oem(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
     }
@@ -574,13 +574,66 @@ fn win32_error_to_io(status: WIN32_ERROR) -> io::Error {
     io::Error::from_raw_os_error(status.0 as i32)
 }
 
-/// %APPDATA%\SnapLauncher
+/// Whether the launcher was started with `--portable`.
+fn portable_flag() -> bool {
+    std::env::args_os().skip(1).any(|arg| arg == "--portable")
+}
+
+/// The app's data directory.
+///
+/// `SNAPLAUNCHER_DATA_DIR` wins when set and non-empty. Otherwise a portable
+/// install (a `portable.txt` file or `portable` directory next to the
+/// executable, or a `--portable` switch) keeps its data in `<exe folder>\data`,
+/// and everything else in `%APPDATA%\SnapLauncher`.
 pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
+    let override_dir = std::env::var_os("SNAPLAUNCHER_DATA_DIR");
+    let exe_dir = executable_dir();
+    let appdata = std::env::var_os("APPDATA")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .or_else(|| known_folder(&FOLDERID_RoamingAppData));
-    base.map_or_else(
+    resolve_data_dir(
+        override_dir.as_deref(),
+        exe_dir.as_deref(),
+        appdata.as_deref(),
+        portable_flag(),
+    )
+}
+
+/// Whether the launcher runs portably: started with `--portable`, or sitting
+/// beside a `portable.txt` file or `portable` directory.
+pub fn is_portable() -> bool {
+    portable_flag() || executable_dir().is_some_and(|dir| is_portable_dir(&dir))
+}
+
+/// The directory containing the running executable.
+pub fn installed_exe_dir() -> Option<PathBuf> {
+    executable_dir()
+}
+
+fn executable_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    exe.parent().map(Path::to_path_buf)
+}
+
+fn is_portable_dir(dir: &Path) -> bool {
+    dir.join("portable.txt").is_file() || dir.join("portable").is_dir()
+}
+
+/// Pure directory decision shared by [`data_dir`] and its tests.
+fn resolve_data_dir(
+    override_dir: Option<&OsStr>,
+    exe_dir: Option<&Path>,
+    appdata: Option<&Path>,
+    force_portable: bool,
+) -> PathBuf {
+    if let Some(dir) = override_dir.filter(|dir| !dir.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(dir) = exe_dir.filter(|dir| force_portable || is_portable_dir(dir)) {
+        return dir.join("data");
+    }
+    appdata.map_or_else(
         || PathBuf::from("SnapLauncher"),
         |base| base.join("SnapLauncher"),
     )
@@ -1061,11 +1114,88 @@ mod tests {
 
     #[test]
     fn data_dir_ends_in_snaplauncher() {
+        if std::env::var_os("SNAPLAUNCHER_DATA_DIR").is_some_and(|value| !value.is_empty()) {
+            return;
+        }
         let dir = data_dir();
+        if is_portable() {
+            assert_eq!(dir.file_name().and_then(|name| name.to_str()), Some("data"));
+        } else {
+            assert_eq!(
+                dir.file_name().and_then(|name| name.to_str()),
+                Some("SnapLauncher")
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_data_dir_honors_override_portable_then_appdata() {
+        let appdata = Path::new(r"C:\Users\me\AppData\Roaming");
+        let exe_dir = Path::new(r"C:\Apps\SnapLauncher");
         assert_eq!(
-            dir.file_name().and_then(|name| name.to_str()),
-            Some("SnapLauncher")
+            resolve_data_dir(
+                Some(OsStr::new(r"D:\LauncherData")),
+                Some(exe_dir),
+                Some(appdata),
+                true
+            ),
+            PathBuf::from(r"D:\LauncherData")
         );
+        assert_eq!(
+            resolve_data_dir(Some(OsStr::new("")), Some(exe_dir), Some(appdata), false),
+            appdata.join("SnapLauncher")
+        );
+        assert_eq!(
+            resolve_data_dir(None, Some(exe_dir), Some(appdata), false),
+            appdata.join("SnapLauncher")
+        );
+        assert_eq!(
+            resolve_data_dir(None, None, None, false),
+            PathBuf::from("SnapLauncher")
+        );
+        // `--portable` keeps data beside the executable even without a marker.
+        assert_eq!(
+            resolve_data_dir(None, Some(exe_dir), Some(appdata), true),
+            exe_dir.join("data")
+        );
+    }
+
+    #[test]
+    fn resolve_data_dir_uses_a_portable_exe_folder() {
+        let dir =
+            std::env::temp_dir().join(format!("snaplauncher-portable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp folder");
+        let appdata = Path::new(r"C:\Users\me\AppData\Roaming");
+        assert_eq!(
+            resolve_data_dir(None, Some(&dir), Some(appdata), false),
+            appdata.join("SnapLauncher")
+        );
+        std::fs::write(dir.join("portable.txt"), b"").expect("write marker");
+        assert_eq!(
+            resolve_data_dir(None, Some(&dir), Some(appdata), false),
+            dir.join("data")
+        );
+        std::fs::remove_file(dir.join("portable.txt")).expect("remove marker");
+        std::fs::create_dir_all(dir.join("portable")).expect("create portable folder");
+        assert_eq!(
+            resolve_data_dir(
+                Some(OsStr::new(r"D:\Override")),
+                Some(&dir),
+                Some(appdata),
+                false
+            ),
+            PathBuf::from(r"D:\Override")
+        );
+        assert_eq!(
+            resolve_data_dir(None, Some(&dir), Some(appdata), false),
+            dir.join("data")
+        );
+        assert_eq!(
+            resolve_data_dir(None, Some(&dir), Some(appdata), true),
+            dir.join("data")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn temp_script(name: &str, body: &str) -> PathBuf {

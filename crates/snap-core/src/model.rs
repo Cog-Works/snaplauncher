@@ -191,8 +191,60 @@ pub enum Effect {
     EditConfig,
     /// Reload configuration, scripts and search sources.
     Reload,
+    /// Start a countdown timer or reminder.
+    StartTimer {
+        /// Seconds until the timer fires.
+        seconds: u64,
+        /// Label shown in the notification.
+        label: String,
+        /// Whether to announce it as a reminder.
+        reminder: bool,
+    },
+    /// Cancel an active timer.
+    CancelTimer(u64),
+    /// Add a quick note by opening a text prompt.
+    AddNote,
+    /// Delete a quick note.
+    DeleteNote(u64),
+    /// Capture the screen or a window to the clipboard.
+    Screenshot(ScreenshotKind),
+    /// Run OCR on the clipboard image and copy the text.
+    OcrClipboard,
+    /// Open the clipboard image in Paint for annotation.
+    AnnotateClipboard,
+    /// Open the live color picker view.
+    PickColor,
+    /// Generate and copy a random password.
+    GeneratePassword(usize),
+    /// Save the current window layout under a chosen name.
+    SaveWindowLayout,
+    /// Restore a saved window layout.
+    RestoreWindowLayout(String),
+    /// Delete a saved window layout.
+    DeleteWindowLayout(String),
+    /// Run a configured command-chain macro.
+    RunMacro(String),
+    /// Install a plugin from a URL.
+    InstallPlugin,
+    /// Update installed plugins from their update URLs.
+    UpdatePlugins,
+    /// Restore the previous launcher executable saved before an update.
+    Rollback,
+    /// Connect to a stored Wi-Fi profile by name.
+    ConnectWifi(String),
     /// Stop the background host and exit.
     Quit,
+}
+
+/// Screenshot targets offered by the launcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenshotKind {
+    /// Let the user drag a screen region.
+    Region,
+    /// Capture the foreground window.
+    Window,
+    /// Capture the primary screen.
+    FullScreen,
 }
 
 /// Scope in which the engine interprets a query.
@@ -219,6 +271,12 @@ pub enum View {
     Processes,
     /// Recent calculator answers.
     CalcHistory,
+    /// Active countdown timers and reminders.
+    Timers,
+    /// Quick notes.
+    Notes,
+    /// Live color picker.
+    ColorPicker,
 }
 
 /// System operations supported by the launcher.
@@ -254,6 +312,52 @@ pub enum SystemCommand {
     ToggleBluetooth,
     /// Toggle the night light.
     ToggleNightLight,
+    /// Set output volume to a percentage.
+    SetVolume(u8),
+    /// Toggle the microphone mute state.
+    ToggleMicMute,
+    /// Play or pause the current media.
+    MediaPlayPause,
+    /// Skip to the next track.
+    MediaNext,
+    /// Go to the previous track.
+    MediaPrevious,
+    /// Stop media playback.
+    MediaStop,
+    /// Switch to the next audio output device.
+    NextAudioOutput,
+    /// Set the brightness of the display under the cursor.
+    SetBrightness(u8),
+    /// Switch Windows power plan.
+    PowerMode(PowerMode),
+    /// Control virtual desktops.
+    Desktop(DesktopAction),
+    /// Connect to the next stored Wi-Fi profile.
+    NextWifiProfile,
+}
+
+/// Windows power plans selectable through the launcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerMode {
+    /// Balanced plan.
+    Balanced,
+    /// High performance plan.
+    HighPerformance,
+    /// Battery saver plan.
+    PowerSaver,
+}
+
+/// Virtual desktop actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopAction {
+    /// Show the desktop to the left.
+    Left,
+    /// Show the desktop to the right.
+    Right,
+    /// Create a new desktop.
+    New,
+    /// Close the current desktop.
+    Close,
 }
 
 /// Window layout relative to the display's usable work area.
@@ -320,6 +424,17 @@ pub struct OpenWindow {
     pub title: String,
     /// Owning executable, also used to match queries.
     pub exe: PathBuf,
+}
+
+/// A browser bookmark, history entry or open tab found on this machine.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BrowserEntry {
+    /// Page title, when available.
+    pub title: String,
+    /// Page URL.
+    pub url: String,
+    /// Where the entry came from: "Bookmark", "History" or "Open Tab".
+    pub source: String,
 }
 
 /// A running process, as the processes view shows it.

@@ -3,7 +3,8 @@ use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc};
 
 use snap_core::{
     config::{
-        Accent, Appearance, Background, DisplayChoice, ItemHotkey, ThemeChoice, ThemeSchedule,
+        Accent, AccessibilityConfig, Appearance, Background, DisplayChoice, ItemHotkey,
+        ThemeChoice, ThemeSchedule, UpdateChannel, UpdatePolicy,
     },
     model::Glyph,
 };
@@ -59,6 +60,7 @@ pub(crate) struct Settings {
     pub(crate) app: Rc<App>,
     themes: Rc<Themes>,
     appearance: Signal<Appearance>,
+    accessibility: Signal<AccessibilityConfig>,
     transparency: Signal<f32>,
     frost: Signal<f32>,
     accent_hex: Signal<String>,
@@ -82,9 +84,17 @@ pub(crate) struct Settings {
     clear_after: Signal<u64>,
     clips: Signal<usize>,
     sync_folder: Signal<Option<PathBuf>>,
+    sync_settings: Signal<bool>,
     sync_clipboard: Signal<bool>,
+    sync_frecency: Signal<bool>,
+    sync_encrypted: Signal<bool>,
+    sync_passphrase: Signal<String>,
+    backup_rotation: Signal<u8>,
     updates: Signal<bool>,
     currency: Signal<bool>,
+    update_channel: Signal<UpdateChannel>,
+    update_policy: Signal<UpdatePolicy>,
+    rollback: Signal<Option<String>>,
     pub(crate) library: Signal<Library>,
     pub(crate) editing: Signal<Option<Editing>>,
     pub(crate) entry_name: Signal<String>,
@@ -105,9 +115,11 @@ pub(crate) struct Settings {
 fn build(cx: &mut WindowContext, app: Rc<App>) {
     let runtime = cx.ui.runtime.clone();
     let hotkey_ok = !app.hotkey_failed();
+    let rollback = app.rollback_available();
     let engine = app.engine.borrow();
     let config = &engine.sources.config;
     let appearance = runtime.signal(config.appearance.clone());
+    let accessibility = runtime.signal(config.accessibility);
     let accent_hex = runtime.signal(hex_text(Some(config.appearance.accent)));
     let dots_hex = runtime.signal(hex_text(config.appearance.dots_color));
     let background_hex = runtime.signal(hex_text(config.appearance.background_color));
@@ -121,6 +133,7 @@ fn build(cx: &mut WindowContext, app: Rc<App>) {
         cx.ui.theme(),
         see_through,
         appearance.clone(),
+        accessibility.clone(),
         cx.tasks.clone(),
     );
     let settings = Rc::new(Settings {
@@ -136,6 +149,7 @@ fn build(cx: &mut WindowContext, app: Rc<App>) {
         schedule_light: runtime.signal(schedule.light_at),
         schedule_dark: runtime.signal(schedule.dark_at),
         appearance,
+        accessibility,
         hotkey: runtime.signal(config.hotkey.clone()),
         hotkey_ok: runtime.signal(hotkey_ok),
         hotkeys: runtime.signal(config.hotkeys.clone()),
@@ -150,9 +164,17 @@ fn build(cx: &mut WindowContext, app: Rc<App>) {
         clear_after: runtime.signal(config.clipboard.clear_after_seconds),
         clips: runtime.signal(config.clipboard.max_items),
         sync_folder: runtime.signal(config.sync.folder.clone()),
+        sync_settings: runtime.signal(config.sync.settings),
         sync_clipboard: runtime.signal(config.sync.clipboard),
+        sync_frecency: runtime.signal(config.sync.frecency),
+        sync_encrypted: runtime.signal(config.sync.encrypted),
+        sync_passphrase: runtime.signal(config.sync.passphrase.clone().unwrap_or_default()),
+        backup_rotation: runtime.signal(config.backup_rotation),
         updates: runtime.signal(config.online.updates),
         currency: runtime.signal(config.online.currency),
+        update_channel: runtime.signal(config.online.channel),
+        update_policy: runtime.signal(config.online.update_policy),
+        rollback: runtime.signal(rollback),
         library: runtime.signal(Library::from_config(config)),
         editing: runtime.signal(None),
         entry_name: runtime.signal(String::new()),
@@ -240,6 +262,19 @@ fn build(cx: &mut WindowContext, app: Rc<App>) {
             });
         }
     });
+    let field = settings.clone();
+    let passphrase_field = runtime.effect(move || {
+        let text = field.sync_passphrase.get();
+        let stored = (!text.is_empty()).then(|| text.clone());
+        if field.app.config().sync.passphrase == stored {
+            return;
+        }
+        let changed = field.app.change_config(|config| {
+            config.sync.passphrase = stored;
+            Ok(())
+        });
+        field.accept(changed);
+    });
     // Left for another app's window, it no longer records: the hotkey works again.
     let left = settings.clone();
     settings
@@ -280,6 +315,7 @@ fn build(cx: &mut WindowContext, app: Rc<App>) {
             background_field,
             light_field,
             dark_field,
+            passphrase_field,
             front,
         ));
     });
@@ -327,6 +363,7 @@ impl Settings {
             .set(hex_text(appearance.background_color));
         self.font.set(appearance.font);
         self.font_scale.set(appearance.font_scale);
+        self.accessibility.set(config.accessibility);
         let schedule = appearance.schedule.unwrap_or_default();
         self.schedule_light.set(schedule.light_at);
         self.schedule_dark.set(schedule.dark_at);
@@ -345,9 +382,18 @@ impl Settings {
         self.clear_after.set(config.clipboard.clear_after_seconds);
         self.clips.set(config.clipboard.max_items);
         self.sync_folder.set(config.sync.folder.clone());
+        self.sync_settings.set(config.sync.settings);
         self.sync_clipboard.set(config.sync.clipboard);
+        self.sync_frecency.set(config.sync.frecency);
+        self.sync_encrypted.set(config.sync.encrypted);
+        self.sync_passphrase
+            .set(config.sync.passphrase.clone().unwrap_or_default());
+        self.backup_rotation.set(config.backup_rotation);
         self.updates.set(config.online.updates);
         self.currency.set(config.online.currency);
+        self.update_channel.set(config.online.channel);
+        self.update_policy.set(config.online.update_policy);
+        self.rollback.set(self.app.rollback_available());
         self.editing.set(None);
         self.entry_name.set(String::new());
         self.entry_detail.set(String::new());
@@ -696,8 +742,10 @@ fn root(settings: Rc<Settings>) -> View {
                                 .gap(EDGE)
                                 .child(shortcuts_section(settings.clone()))
                                 .child(appearance_section(settings.clone()))
+                                .child(accessibility_section(settings.clone()))
                                 .child(library::section(settings.clone()))
                                 .child(general_section(settings.clone()))
+                                .child(sync_section(settings.clone()))
                                 .child(online_section(settings)),
                         ),
                 )
@@ -1910,82 +1958,6 @@ fn general_section(settings: Rc<Settings>) -> View {
             },
         )
     };
-    let sync_folder = {
-        let read = settings.clone();
-        let choose_settings = settings.clone();
-        let clear_settings = settings.clone();
-        zgx::compose::switch(
-            move || read.sync_folder.get(),
-            move |folder, _| {
-                let label = match &folder {
-                    Some(path) => path.display().to_string(),
-                    None => t("Not set"),
-                };
-                let pick = choose_settings.clone();
-                let choose = plain_button("Choose Folder…", move || {
-                    let Some(path) = shell::pick_folder(&t("Choose sync folder")) else {
-                        return;
-                    };
-                    let changed = pick.app.change_config(|config| {
-                        config.sync.folder = Some(path.clone());
-                        Ok(())
-                    });
-                    if pick.accept(changed) {
-                        pick.sync_folder.set(Some(path));
-                    }
-                });
-                let controls = row()
-                    .gap(8.)
-                    .items_center()
-                    .child(
-                        text(label)
-                            .max_w(160.)
-                            .truncate()
-                            .text_size(theme::text_size(13.))
-                            .text_color(tok::TEXT_SECONDARY),
-                    )
-                    .child(choose);
-                if folder.is_some() {
-                    let reset = clear_settings.clone();
-                    let clear = plain_button("Clear", move || {
-                        let changed = reset.app.change_config(|config| {
-                            config.sync.folder = None;
-                            Ok(())
-                        });
-                        if reset.accept(changed) {
-                            reset.sync_folder.set(None);
-                        }
-                    });
-                    controls.child(clear)
-                } else {
-                    controls
-                }
-            },
-        )
-    };
-    let sync_clipboard = {
-        let (read, write) = (settings.clone(), settings.clone());
-        toggle(
-            "Sync clipboard history",
-            move || read.sync_clipboard.get(),
-            move |on| {
-                let changed = write.app.change_config(|config| {
-                    config.sync.clipboard = on;
-                    Ok(())
-                });
-                if write.accept(changed) {
-                    write.sync_clipboard.set(on);
-                }
-            },
-        )
-    };
-    let sync_now = {
-        let run = settings.clone();
-        plain_button("Sync Now", move || {
-            let result = run.app.sync_now();
-            run.accept_result(result);
-        })
-    };
     let config = {
         let run = settings.clone();
         plain_button("Edit config file", move || {
@@ -2068,17 +2040,6 @@ fn general_section(settings: Rc<Settings>) -> View {
                 clips,
             ),
             setting(
-                "Sync folder",
-                "Keep settings, usage and optionally clipboard history in sync through a cloud folder.",
-                sync_folder,
-            ),
-            setting(
-                "Sync clipboard history",
-                "Also sync copied text and images. On by default only if you turn it on.",
-                sync_clipboard,
-            ),
-            setting("Sync now", "", sync_now),
-            setting(
                 "Config file",
                 "Everything else lives in the config file. Run Reload in SnapLauncher after editing it.",
                 config,
@@ -2103,6 +2064,265 @@ fn general_section(settings: Rc<Settings>) -> View {
                 "Reset Settings",
                 "Restore all settings to their defaults.",
                 reset,
+            ),
+        ],
+    )
+}
+
+fn sync_section(settings: Rc<Settings>) -> View {
+    let sync_folder = {
+        let read = settings.clone();
+        let choose_settings = settings.clone();
+        let clear_settings = settings.clone();
+        zgx::compose::switch(
+            move || read.sync_folder.get(),
+            move |folder, _| {
+                let label = match &folder {
+                    Some(path) => path.display().to_string(),
+                    None => t("Not set"),
+                };
+                let pick = choose_settings.clone();
+                let choose = plain_button("Choose Folder…", move || {
+                    let Some(path) = shell::pick_folder(&t("Choose sync folder")) else {
+                        return;
+                    };
+                    let changed = pick.app.change_config(|config| {
+                        config.sync.folder = Some(path.clone());
+                        Ok(())
+                    });
+                    if pick.accept(changed) {
+                        pick.sync_folder.set(Some(path));
+                    }
+                });
+                let controls = row()
+                    .gap(8.)
+                    .items_center()
+                    .child(
+                        text(label)
+                            .max_w(160.)
+                            .truncate()
+                            .text_size(theme::text_size(13.))
+                            .text_color(tok::TEXT_SECONDARY),
+                    )
+                    .child(choose);
+                if folder.is_some() {
+                    let reset = clear_settings.clone();
+                    let clear = plain_button("Clear", move || {
+                        let changed = reset.app.change_config(|config| {
+                            config.sync.folder = None;
+                            Ok(())
+                        });
+                        if reset.accept(changed) {
+                            reset.sync_folder.set(None);
+                        }
+                    });
+                    controls.child(clear)
+                } else {
+                    controls
+                }
+            },
+        )
+    };
+    let sync_settings = {
+        let (read, write) = (settings.clone(), settings.clone());
+        toggle(
+            "Sync settings",
+            move || read.sync_settings.get(),
+            move |on| {
+                let changed = write.app.change_config(|config| {
+                    config.sync.settings = on;
+                    Ok(())
+                });
+                if write.accept(changed) {
+                    write.sync_settings.set(on);
+                }
+            },
+        )
+    };
+    let sync_frecency = {
+        let (read, write) = (settings.clone(), settings.clone());
+        toggle(
+            "Sync frecency",
+            move || read.sync_frecency.get(),
+            move |on| {
+                let changed = write.app.change_config(|config| {
+                    config.sync.frecency = on;
+                    Ok(())
+                });
+                if write.accept(changed) {
+                    write.sync_frecency.set(on);
+                }
+            },
+        )
+    };
+    let sync_clipboard = {
+        let (read, write) = (settings.clone(), settings.clone());
+        toggle(
+            "Sync clipboard history",
+            move || read.sync_clipboard.get(),
+            move |on| {
+                let changed = write.app.change_config(|config| {
+                    config.sync.clipboard = on;
+                    Ok(())
+                });
+                if write.accept(changed) {
+                    write.sync_clipboard.set(on);
+                }
+            },
+        )
+    };
+    let sync_encrypted = {
+        let (read, write) = (settings.clone(), settings.clone());
+        toggle(
+            "Encrypt sync files",
+            move || read.sync_encrypted.get(),
+            move |on| {
+                let changed = write.app.change_config(|config| {
+                    config.sync.encrypted = on;
+                    Ok(())
+                });
+                if write.accept(changed) {
+                    write.sync_encrypted.set(on);
+                }
+            },
+        )
+    };
+    let passphrase = text_input(t("Passphrase"), settings.sync_passphrase.clone())
+        .secure(true)
+        .placeholder(t("Passphrase"))
+        .w(220.)
+        .h(34.)
+        .px(8.)
+        .rounded(9.)
+        .text_size(theme::text_size(13.))
+        .bg(CLEAR)
+        .border(1.)
+        .border_color(tok::BORDER_STRONG);
+    let backup_rotation = {
+        let (read, write) = (settings.clone(), settings.clone());
+        let options = backup_rotation_options(settings.backup_rotation.with_untracked(|n| *n));
+        segmented(
+            "Backup copies to keep",
+            options,
+            move || read.backup_rotation.get(),
+            move |copies| {
+                let changed = write.app.change_config(|config| {
+                    config.backup_rotation = copies;
+                    Ok(())
+                });
+                if write.accept(changed) {
+                    write.backup_rotation.set(copies);
+                }
+            },
+        )
+    };
+    let sync_now = {
+        let run = settings;
+        plain_button("Sync Now", move || {
+            let result = run.app.sync_now();
+            run.accept_result(result);
+        })
+    };
+    section(
+        "Sync",
+        vec![
+            setting(
+                "Sync folder",
+                "Keep settings, usage and optionally clipboard history in sync through a cloud folder.",
+                sync_folder,
+            ),
+            setting(
+                "Sync settings",
+                "Keep your settings in sync through the sync folder.",
+                sync_settings,
+            ),
+            setting(
+                "Sync frecency",
+                "Share which apps and commands you use most between devices.",
+                sync_frecency,
+            ),
+            setting(
+                "Sync clipboard history",
+                "Also sync copied text and images. On by default only if you turn it on.",
+                sync_clipboard,
+            ),
+            setting(
+                "Encrypt sync files",
+                "Protect synchronized files with a passphrase.",
+                sync_encrypted,
+            ),
+            setting(
+                "Passphrase",
+                "Use the same passphrase on every device. Stored locally, never synced.",
+                passphrase,
+            ),
+            setting(
+                "Backup copies to keep",
+                "Automatic local backups kept in the data folder.",
+                backup_rotation,
+            ),
+            setting("Sync now", "", sync_now),
+        ],
+    )
+}
+
+/// Options for the backup rotation control, keeping a hand-edited value.
+fn backup_rotation_options(current: u8) -> Vec<(u8, String)> {
+    let mut copies = vec![0, 3, 5, 10, 20, current];
+    copies.sort_unstable();
+    copies.dedup();
+    copies.into_iter().map(|n| (n, n.to_string())).collect()
+}
+
+fn accessibility_section(settings: Rc<Settings>) -> View {
+    let reduced_motion = {
+        let (read, write) = (settings.clone(), settings.clone());
+        toggle(
+            "Reduced motion",
+            move || read.accessibility.get().reduced_motion,
+            move |on| {
+                let changed = write.app.change_config(|config| {
+                    config.accessibility.reduced_motion = on;
+                    Ok(())
+                });
+                if write.accept(changed) {
+                    let mut next = write.accessibility.with_untracked(|a| *a);
+                    next.reduced_motion = on;
+                    write.accessibility.set(next);
+                }
+            },
+        )
+    };
+    let high_contrast = {
+        let (read, write) = (settings.clone(), settings);
+        toggle(
+            "High contrast",
+            move || read.accessibility.get().high_contrast,
+            move |on| {
+                let changed = write.app.change_config(|config| {
+                    config.accessibility.high_contrast = on;
+                    Ok(())
+                });
+                if write.accept(changed) {
+                    let mut next = write.accessibility.with_untracked(|a| *a);
+                    next.high_contrast = on;
+                    write.accessibility.set(next);
+                }
+            },
+        )
+    };
+    section(
+        "Accessibility",
+        vec![
+            setting(
+                "Reduced motion",
+                "Turns off non-essential animations.",
+                reduced_motion,
+            ),
+            setting(
+                "High contrast",
+                "Uses a high-contrast palette in the launcher and Settings.",
+                high_contrast,
             ),
         ],
     )
@@ -2184,8 +2404,49 @@ fn online_section(settings: Rc<Settings>) -> View {
             settings.app.update_hint()
         }
     };
+    let update_channel = {
+        let (read, write) = (settings.clone(), settings.clone());
+        segmented(
+            "Update channel",
+            vec![
+                (UpdateChannel::Stable, "Stable".to_owned()),
+                (UpdateChannel::Beta, "Beta".to_owned()),
+            ],
+            move || read.update_channel.get(),
+            move |channel| {
+                let changed = write.app.change_config(|config| {
+                    config.online.channel = channel;
+                    Ok(())
+                });
+                if write.accept(changed) {
+                    write.update_channel.set(channel);
+                }
+            },
+        )
+    };
+    let update_policy = {
+        let (read, write) = (settings.clone(), settings.clone());
+        segmented(
+            "Update policy",
+            vec![
+                (UpdatePolicy::Notify, "Notify".to_owned()),
+                (UpdatePolicy::Automatic, "Automatic".to_owned()),
+                (UpdatePolicy::Manual, "Manual".to_owned()),
+            ],
+            move || read.update_policy.get(),
+            move |policy| {
+                let changed = write.app.change_config(|config| {
+                    config.online.update_policy = policy;
+                    Ok(())
+                });
+                if write.accept(changed) {
+                    write.update_policy.set(policy);
+                }
+            },
+        )
+    };
     let currency = {
-        let (read, write) = (settings.clone(), settings);
+        let (read, write) = (settings.clone(), settings.clone());
         toggle(
             "Currency rates",
             move || read.currency.get(),
@@ -2200,15 +2461,61 @@ fn online_section(settings: Rc<Settings>) -> View {
             },
         )
     };
+    let check_now = {
+        let click = settings.clone();
+        plain_button("Check Now", move || {
+            let result = click.app.check_updates_now();
+            click.accept_result(result);
+        })
+    };
+    let rollback = {
+        let show = settings.clone();
+        let run = settings;
+        column().w_full().child_when(
+            move || show.rollback.get(),
+            move |prev, _| {
+                let click = run.clone();
+                let label = t_args("Roll back to {version}", &[("version", &prev)]);
+                let button = plain_button(&label, move || {
+                    let result = click.app.rollback();
+                    click.accept_result(result);
+                    click.rollback.set(click.app.rollback_available());
+                });
+                setting_row(
+                    &label,
+                    Some(hint_text(text(t(
+                        "Restore the previous version kept in your data folder.",
+                    )))),
+                    button,
+                )
+            },
+        )
+    };
     section(
         "Online",
         vec![
             setting_live("Check for updates", hint, updates),
             setting(
+                "Update channel",
+                "Beta also includes prerelease versions.",
+                update_channel,
+            ),
+            setting(
+                "Update policy",
+                "Automatic installs new versions for you. Manual only checks when you ask.",
+                update_policy,
+            ),
+            setting(
+                "Check now",
+                "Ask GitHub right away, whatever the update policy.",
+                check_now,
+            ),
+            setting(
                 "Currency rates",
                 "Daily rates from the European Central Bank, through frankfurter.dev. What you type isn't sent.",
                 currency,
             ),
+            rollback,
         ],
     )
 }

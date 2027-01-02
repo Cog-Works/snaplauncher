@@ -1,6 +1,11 @@
 //! System commands.
-use snap_core::model::SystemCommand;
+use crate::shell::decode_oem;
+use snap_core::model::{DesktopAction, PowerMode, SystemCommand};
 use std::io;
+use std::mem::size_of;
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::ptr;
 use std::thread;
 use windows::Devices::Radios::{Radio, RadioAccessStatus, RadioKind, RadioState};
 use windows::Win32::Devices::Display::{
@@ -14,11 +19,19 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint,
 };
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{
+    DEVICE_STATE_ACTIVE, EDataFlow, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture,
+    eCommunications, eConsole, eMultimedia, eRender,
+};
 use windows::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
     SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize,
+};
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_BINARY, REG_VALUE_TYPE, RegCloseKey,
@@ -28,16 +41,18 @@ use windows::Win32::System::Shutdown::{
     EWX_FORCEIFHUNG, EWX_LOGOFF, EWX_REBOOT, EWX_SHUTDOWN, EXIT_WINDOWS_FLAGS, ExitWindowsEx,
     LockWorkStation, SHUTDOWN_REASON,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+    VIRTUAL_KEY, VK_CONTROL, VK_D, VK_F4, VK_LEFT, VK_LWIN, VK_MEDIA_NEXT_TRACK,
+    VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_RIGHT, VK_VOLUME_DOWN,
+    VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows::Win32::UI::Shell::SHEmptyRecycleBinW;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, HWND_BROADCAST, PostMessageW, SC_MONITORPOWER, WM_SYSCOMMAND,
 };
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{GUID, HRESULT, HSTRING, IUnknown, IUnknown_Vtbl, PCWSTR, PWSTR};
 
 /// Request a system action, returning any immediate Windows error.
 pub fn run(command: SystemCommand) -> io::Result<()> {
@@ -84,7 +99,172 @@ pub fn run(command: SystemCommand) -> io::Result<()> {
             "Turn Bluetooth on in Windows Settings first.",
         ),
         SystemCommand::ToggleNightLight => toggle_night_light(),
+        SystemCommand::SetVolume(percent) => set_volume(percent),
+        SystemCommand::ToggleMicMute => toggle_mic_mute(),
+        SystemCommand::MediaPlayPause => send_volume_key(VK_MEDIA_PLAY_PAUSE),
+        SystemCommand::MediaNext => send_volume_key(VK_MEDIA_NEXT_TRACK),
+        SystemCommand::MediaPrevious => send_volume_key(VK_MEDIA_PREV_TRACK),
+        SystemCommand::MediaStop => send_volume_key(VK_MEDIA_STOP),
+        SystemCommand::NextAudioOutput => next_audio_output(),
+        SystemCommand::SetBrightness(percent) => set_brightness(percent),
+        SystemCommand::PowerMode(mode) => set_power_mode(mode),
+        SystemCommand::Desktop(action) => desktop_action(action),
+        SystemCommand::NextWifiProfile => next_wifi_profile(),
     }
+}
+
+fn com_guard() -> io::Result<crate::shell::ComGuard> {
+    crate::shell::ComGuard::init().map_err(|hr| error_to_io(hr.into()))
+}
+
+fn default_endpoint_volume(data_flow: EDataFlow) -> io::Result<IAudioEndpointVolume> {
+    // SAFETY: COM is initialized by the caller on this thread and the enumerator coclass is registered.
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(error_to_io)?;
+    // SAFETY: enumerator is valid; eConsole is a valid role for the requested data flow.
+    let device =
+        unsafe { enumerator.GetDefaultAudioEndpoint(data_flow, eConsole) }.map_err(error_to_io)?;
+    // SAFETY: device is a valid endpoint and no activation parameters are needed for volume control.
+    unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }.map_err(error_to_io)
+}
+
+fn set_volume(percent: u8) -> io::Result<()> {
+    let _com = com_guard()?;
+    let volume = default_endpoint_volume(eRender)?;
+    let level = f32::from(percent.min(100)) / 100.0;
+    // SAFETY: volume is a live endpoint; a null event context is allowed.
+    unsafe { volume.SetMasterVolumeLevelScalar(level, ptr::null()) }.map_err(error_to_io)?;
+    // SAFETY: volume is a live endpoint; setting the level explicitly unmutes output.
+    unsafe { volume.SetMute(false, ptr::null()) }.map_err(error_to_io)
+}
+
+fn toggle_mic_mute() -> io::Result<()> {
+    let _com = com_guard()?;
+    let volume = default_endpoint_volume(eCapture)?;
+    // SAFETY: volume is a live capture endpoint.
+    let muted = unsafe { volume.GetMute() }.map_err(error_to_io)?.as_bool();
+    // SAFETY: volume is a live capture endpoint; a null event context is allowed.
+    unsafe { volume.SetMute(!muted, ptr::null()) }.map_err(error_to_io)
+}
+
+fn device_id(device: &IMMDevice) -> Option<String> {
+    // SAFETY: device is a live endpoint; the returned string is freed by the guard.
+    let id = unsafe { device.GetId() }.ok()?;
+    let id = CoTaskPwstr(id);
+    if id.0.is_null() {
+        return None;
+    }
+    // SAFETY: the guard owns a null-terminated string valid until drop.
+    unsafe { id.0.to_string() }.ok()
+}
+
+struct CoTaskPwstr(PWSTR);
+
+impl Drop for CoTaskPwstr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: the pointer is a COM allocation owned by this guard and freed once.
+            unsafe { CoTaskMemFree(Some(self.0.as_ptr() as *const core::ffi::c_void)) };
+        }
+    }
+}
+
+/// Undocumented `IPolicyConfig` from mmdevapi, used to change the default audio endpoint.
+#[windows::core::interface("f8679f50-850a-41cf-9c72-430f290290c8")]
+unsafe trait IPolicyConfig: IUnknown {
+    fn get_mix_format(&self, device_name: PCWSTR, format: *mut *mut core::ffi::c_void) -> HRESULT;
+    fn get_device_format(
+        &self,
+        device_name: PCWSTR,
+        default: i32,
+        format: *mut *mut core::ffi::c_void,
+    ) -> HRESULT;
+    fn reset_device_format(&self, device_name: PCWSTR) -> HRESULT;
+    fn set_device_format(
+        &self,
+        device_name: PCWSTR,
+        endpoint: *mut core::ffi::c_void,
+        mix: *mut core::ffi::c_void,
+    ) -> HRESULT;
+    fn get_processing_period(
+        &self,
+        device_name: PCWSTR,
+        default: i32,
+        period: *mut i64,
+        min_period: *mut i64,
+    ) -> HRESULT;
+    fn set_processing_period(&self, device_name: PCWSTR, period: *mut i64) -> HRESULT;
+    fn get_share_mode(&self, device_name: PCWSTR, mode: *mut core::ffi::c_void) -> HRESULT;
+    fn set_share_mode(&self, device_name: PCWSTR, mode: *mut core::ffi::c_void) -> HRESULT;
+    fn get_property_value(
+        &self,
+        device_name: PCWSTR,
+        key: *const core::ffi::c_void,
+        value: *mut core::ffi::c_void,
+    ) -> HRESULT;
+    fn set_property_value(
+        &self,
+        device_name: PCWSTR,
+        key: *const core::ffi::c_void,
+        value: *mut core::ffi::c_void,
+    ) -> HRESULT;
+    fn set_default_endpoint(&self, device_name: PCWSTR, role: u32) -> HRESULT;
+    fn set_endpoint_visibility(&self, device_name: PCWSTR, visible: i32) -> HRESULT;
+}
+
+const POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+
+fn next_audio_output() -> io::Result<()> {
+    let _com = com_guard()?;
+    // SAFETY: COM is initialized and the enumerator coclass is registered.
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(error_to_io)?;
+    // SAFETY: enumerator is valid; eRender lists playback endpoints.
+    let collection = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
+        .map_err(error_to_io)?;
+    // SAFETY: collection is valid.
+    let count = unsafe { collection.GetCount() }.map_err(error_to_io)?;
+    let mut ids = Vec::new();
+    for index in 0..count {
+        // SAFETY: index is within the collection's count.
+        if let Ok(device) = unsafe { collection.Item(index) }
+            && let Some(id) = device_id(&device)
+        {
+            ids.push(id);
+        }
+    }
+    if ids.len() < 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Only one audio output device is available. Choose another in Windows sound settings.",
+        ));
+    }
+    // SAFETY: enumerator is valid; a missing default endpoint is handled as None.
+    let current = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+        .ok()
+        .and_then(|device| device_id(&device));
+    let next = match current.and_then(|id| ids.iter().position(|candidate| *candidate == id)) {
+        Some(index) => (index + 1) % ids.len(),
+        None => 0,
+    };
+    // SAFETY: COM is initialized; the policy config coclass is registered on supported Windows versions.
+    let policy: IPolicyConfig = unsafe { CoCreateInstance(&POLICY_CONFIG_CLIENT, None, CLSCTX_ALL) }
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Switching audio output is not supported on this Windows version. Choose a device in Windows sound settings.",
+            )
+        })?;
+    let device_name = HSTRING::from(ids[next].as_str());
+    // SAFETY: device_name outlives every call below; its pointer is NUL-terminated.
+    let device_name = PCWSTR(device_name.as_ptr());
+    for role in [eConsole, eMultimedia, eCommunications] {
+        // SAFETY: policy is valid, device_name is a live endpoint id, and role is a valid ERole.
+        unsafe { policy.set_default_endpoint(device_name, role.0 as u32) }
+            .ok()
+            .map_err(error_to_io)?;
+    }
+    Ok(())
 }
 
 fn display_off() -> io::Result<()> {
@@ -132,6 +312,27 @@ impl Drop for PhysicalMonitors {
 }
 
 fn adjust_brightness(up: bool) -> io::Result<()> {
+    with_brightness(|minimum, current, maximum| {
+        let step = (maximum.saturating_sub(minimum) / 10).max(1);
+        if up {
+            current.saturating_add(step).min(maximum)
+        } else {
+            current.saturating_sub(step).max(minimum)
+        }
+    })
+}
+
+fn set_brightness(percent: u8) -> io::Result<()> {
+    let percent = u64::from(percent.min(100));
+    with_brightness(|minimum, _current, maximum| {
+        let span = u64::from(maximum.saturating_sub(minimum));
+        minimum + (span * percent / 100) as u32
+    })
+}
+
+/// Applies `target` to the first physical monitor under the cursor that supports
+/// brightness control, given its (minimum, current, maximum) levels.
+fn with_brightness(target: impl FnOnce(u32, u32, u32) -> u32) -> io::Result<()> {
     let monitor = monitor_under_cursor();
     let mut count = 0u32;
     // SAFETY: monitor is valid and count is a valid out-pointer.
@@ -157,12 +358,7 @@ fn adjust_brightness(up: bool) -> io::Result<()> {
         if supported == 0 || minimum >= maximum {
             continue;
         }
-        let step = (maximum.saturating_sub(minimum) / 10).max(1);
-        let next = if up {
-            current.saturating_add(step).min(maximum)
-        } else {
-            current.saturating_sub(step).max(minimum)
-        };
+        let next = target(minimum, current, maximum).clamp(minimum, maximum);
         // SAFETY: handle is live and next is clamped to the supported range.
         if unsafe { SetMonitorBrightness(handle, next) } == 0 {
             return Err(brightness_unsupported());
@@ -170,6 +366,173 @@ fn adjust_brightness(up: bool) -> io::Result<()> {
         return Ok(());
     }
     Err(brightness_unsupported())
+}
+
+fn set_power_mode(mode: PowerMode) -> io::Result<()> {
+    let (guid, name) = match mode {
+        PowerMode::Balanced => ("381b4222-f694-41f0-9685-ff5bb260df2e", "Balanced"),
+        PowerMode::HighPerformance => ("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c", "High performance"),
+        PowerMode::PowerSaver => ("a1841308-3541-4fab-bc81-f71556f20b4a", "Power saver"),
+    };
+    let status = Command::new("powercfg.exe")
+        .args(["/setactive", guid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "Windows could not switch to the {name} power plan. It may be hidden in Windows power settings."
+        )))
+    }
+}
+
+fn desktop_action(action: DesktopAction) -> io::Result<()> {
+    match action {
+        DesktopAction::Left => send_shortcut(&[VK_LWIN, VK_CONTROL], VK_LEFT),
+        DesktopAction::Right => send_shortcut(&[VK_LWIN, VK_CONTROL], VK_RIGHT),
+        DesktopAction::New => send_shortcut(&[VK_LWIN, VK_CONTROL], VK_D),
+        DesktopAction::Close => send_shortcut(&[VK_LWIN, VK_CONTROL], VK_F4),
+    }
+}
+
+fn send_shortcut(modifiers: &[VIRTUAL_KEY], key: VIRTUAL_KEY) -> io::Result<()> {
+    let key_input = |vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let mut inputs = Vec::with_capacity((modifiers.len() + 1) * 2);
+    for modifier in modifiers {
+        inputs.push(key_input(*modifier, KEYBD_EVENT_FLAGS(0)));
+    }
+    inputs.push(key_input(key, KEYBD_EVENT_FLAGS(0)));
+    inputs.push(key_input(key, KEYEVENTF_KEYUP));
+    for modifier in modifiers.iter().rev() {
+        inputs.push(key_input(*modifier, KEYEVENTF_KEYUP));
+    }
+    // SAFETY: inputs is a valid INPUT slice and size_of::<INPUT>() is its element size.
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    if sent == inputs.len() as u32 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn netsh_wlan(args: &[&str]) -> io::Result<String> {
+    let output = Command::new("netsh.exe")
+        .arg("wlan")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .output()?;
+    if !output.status.success() {
+        let stderr = decode_oem(&output.stderr);
+        let stdout = decode_oem(&output.stdout);
+        let message = if stderr.trim().is_empty() {
+            stdout
+        } else {
+            stderr
+        };
+        return Err(io::Error::other(format!(
+            "netsh wlan failed: {}",
+            message.trim()
+        )));
+    }
+    Ok(decode_oem(&output.stdout))
+}
+
+fn parse_wifi_ssid(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("SSID") else {
+            continue;
+        };
+        if rest.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_') {
+            continue;
+        }
+        let Some((_, value)) = rest.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            return None;
+        }
+        return Some(value.to_owned());
+    }
+    None
+}
+
+fn parse_wifi_profiles(output: &str) -> Vec<String> {
+    let mut profiles = Vec::new();
+    for line in output.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !key.to_ascii_lowercase().contains("profile") {
+            continue;
+        }
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        if !profiles.iter().any(|profile| profile == value) {
+            profiles.push(value.to_owned());
+        }
+    }
+    profiles
+}
+
+fn choose_next_wifi_profile<'a>(
+    profiles: &'a [String],
+    current: Option<&str>,
+) -> Option<&'a String> {
+    if profiles.is_empty() {
+        return None;
+    }
+    let index = current
+        .and_then(|current| profiles.iter().position(|profile| profile == current))
+        .map_or(0, |index| (index + 1) % profiles.len());
+    profiles.get(index)
+}
+
+/// Connects to the stored Wi-Fi profile named `profile` with `netsh wlan connect`.
+pub fn connect_wifi(profile: &str) -> io::Result<()> {
+    let profile = profile.trim();
+    if profile.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "A Wi-Fi profile name is required.",
+        ));
+    }
+    netsh_wlan(&["connect", &format!("name={profile}")]).map(|_| ())
+}
+
+fn next_wifi_profile() -> io::Result<()> {
+    let interfaces = netsh_wlan(&["show", "interfaces"])?;
+    let current = parse_wifi_ssid(&interfaces);
+    let profiles_output = netsh_wlan(&["show", "profiles"])?;
+    let profiles = parse_wifi_profiles(&profiles_output);
+    let next = choose_next_wifi_profile(&profiles, current.as_deref()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "No saved Wi-Fi networks were found.",
+        )
+    })?;
+    connect_wifi(next)
 }
 
 fn toggle_radio(kind: RadioKind, off_hint: &'static str) -> io::Result<()> {
@@ -463,5 +826,43 @@ mod tests {
         let mut short_on = vec![0u8; 21];
         short_on[20] = 16;
         assert_eq!(toggled_night_light_data(&short_on), None);
+    }
+
+    #[test]
+    fn wifi_interface_ssid_is_read_without_confusing_bssid() {
+        let output = "There is 1 interface on the system:\r\n\r\n    Name                   : Wi-Fi\r\n    State                  : connected\r\n    SSID                   : HomeNet\r\n    BSSID                  : aa:bb:cc:dd:ee:ff\r\n";
+        assert_eq!(parse_wifi_ssid(output).as_deref(), Some("HomeNet"));
+        let disconnected = "    Name                   : Wi-Fi\r\n    SSID                   : \r\n    BSSID                  : aa:bb:cc:dd:ee:ff\r\n";
+        assert_eq!(parse_wifi_ssid(disconnected), None);
+        let with_bssid_only = "    BSSID                  : aa:bb:cc:dd:ee:ff\r\n";
+        assert_eq!(parse_wifi_ssid(with_bssid_only), None);
+    }
+
+    #[test]
+    fn wifi_profiles_are_listed_in_order_without_headers() {
+        let output = "Profiles on interface Wi-Fi:\r\n\r\nGroup policy profiles (read only)\r\n---------------------------------\r\n\r\nUser profiles\r\n-------------\r\n    All User Profile     : HomeNet\r\n    All User Profile     : Café 5G\r\n    All User Profile     : HomeNet\r\n";
+        assert_eq!(parse_wifi_profiles(output), vec!["HomeNet", "Café 5G"]);
+    }
+
+    #[test]
+    fn next_wifi_profile_cycles_from_the_current_network() {
+        let profiles = vec!["HomeNet".to_owned(), "Cafe".to_owned(), "Office".to_owned()];
+        assert_eq!(
+            choose_next_wifi_profile(&profiles, Some("HomeNet")).map(String::as_str),
+            Some("Cafe")
+        );
+        assert_eq!(
+            choose_next_wifi_profile(&profiles, Some("Office")).map(String::as_str),
+            Some("HomeNet")
+        );
+        assert_eq!(
+            choose_next_wifi_profile(&profiles, Some("Unknown")).map(String::as_str),
+            Some("HomeNet")
+        );
+        assert_eq!(
+            choose_next_wifi_profile(&profiles, None).map(String::as_str),
+            Some("HomeNet")
+        );
+        assert_eq!(choose_next_wifi_profile(&[], None), None);
     }
 }

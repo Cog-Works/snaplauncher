@@ -7,6 +7,8 @@ use crate::fuzzy;
 
 /// Maximum UTF-8 byte length admitted to clipboard history.
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
+// Unpinned entries kept by [`History::merge`].
+const MAX_MERGED_UNPINNED: usize = 500;
 /// Total size of unpinned images kept in clipboard history.
 pub const MAX_IMAGE_BYTES: u64 = 200 * 1024 * 1024;
 // Larger clips use the streaming matcher rather than retaining a second large string.
@@ -193,6 +195,18 @@ pub struct History {
     next_id: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     trash: Vec<TrashBatch>,
+}
+
+fn same_content(a: &Clip, b: &Clip) -> bool {
+    match (&a.image, &b.image) {
+        (Some(x), Some(y)) => x.file == y.file,
+        (Some(_), None) | (None, Some(_)) => false,
+        (None, None) => match (&a.files, &b.files) {
+            (Some(x), Some(y)) => x.paths == y.paths,
+            (Some(_), None) | (None, Some(_)) => false,
+            (None, None) => a.text == b.text,
+        },
+    }
 }
 impl History {
     /// Copying what is already there moves it to the front with its id and
@@ -421,6 +435,60 @@ impl History {
             .iter()
             .filter(|clip| clip.pinned)
             .chain(self.clips.iter().filter(|clip| !clip.pinned))
+    }
+
+    /// All clips in storage order, without pin reordering.
+    pub fn clips(&self) -> &[Clip] {
+        &self.clips
+    }
+
+    /// Merges `other` into this history. Entries with the same content, or the
+    /// same id, are combined: the newer `at` wins and either pin keeps the
+    /// entry pinned. Entries are ordered newest first and unpinned entries
+    /// past 500 are dropped; pinned entries stay.
+    pub fn merge(&mut self, other: &History) {
+        if other.clips.is_empty() {
+            self.next_id = self.next_id.max(other.next_id);
+            return;
+        }
+        let mut clips: Vec<Clip> = self.clips.iter().cloned().collect();
+        let mut used: std::collections::HashSet<u64> = clips.iter().map(|clip| clip.id).collect();
+        let mut next_id = self
+            .next_id
+            .max(other.next_id)
+            .max(used.iter().copied().max().unwrap_or(0));
+        for incoming in other.clips.iter() {
+            if let Some(position) = clips.iter().position(|clip| same_content(clip, incoming)) {
+                let existing = &mut clips[position];
+                existing.pinned |= incoming.pinned;
+                if incoming.at > existing.at {
+                    existing.at = incoming.at;
+                }
+                continue;
+            }
+            let mut incoming = incoming.clone();
+            if !used.insert(incoming.id) {
+                next_id += 1;
+                incoming.id = next_id;
+                used.insert(next_id);
+            }
+            clips.push(incoming);
+        }
+        clips.sort_by_key(|clip| std::cmp::Reverse(clip.at));
+        let mut unpinned = 0usize;
+        clips.retain(|clip| {
+            if clip.pinned {
+                return true;
+            }
+            if unpinned >= MAX_MERGED_UNPINNED {
+                return false;
+            }
+            unpinned += 1;
+            true
+        });
+        let max_id = clips.iter().map(|clip| clip.id).max().unwrap_or(0);
+        self.next_id = next_id.max(max_id);
+        self.clips = Arc::new(clips);
     }
 
     fn trim_images(&mut self) -> bool {
@@ -800,5 +868,80 @@ mod tests {
         assert!(trimmed.push("a", 1, 1));
         assert!(trimmed.push("b", 2, 1));
         assert!(!trimmed.has_trash());
+    }
+
+    #[test]
+    fn merge_combines_entries_and_keeps_the_newest_unpinned() {
+        let mut left = History::default();
+        left.push("shared", 10, 10);
+        left.push("left only", 30, 10);
+        left.toggle_pin(left.clips[0].id); // "left only" pinned
+
+        let mut right = History::default();
+        right.push("shared", 20, 10);
+        right.push("right only", 40, 10);
+        right.push("older", 5, 10);
+        // Give "shared" a pin on the right side too.
+        let shared_right = right
+            .iter()
+            .find(|clip| clip.text().as_ref() == "shared")
+            .unwrap()
+            .id;
+        right.toggle_pin(shared_right);
+
+        left.merge(&right);
+        let text_of = |history: &History| {
+            history
+                .iter()
+                .map(|clip| (clip.text().to_string(), clip.at, clip.pinned))
+                .collect::<Vec<_>>()
+        };
+        let merged = text_of(&left);
+        assert_eq!(merged.len(), 4, "shared content was not duplicated");
+        assert_eq!(
+            merged
+                .iter()
+                .filter(|(text, _, _)| text == "shared")
+                .count(),
+            1
+        );
+        let shared = merged.iter().find(|(text, _, _)| text == "shared").unwrap();
+        assert_eq!(shared.1, 20, "newer timestamp wins");
+        assert!(shared.2, "pin is kept from either side");
+        let right_only = left
+            .clips
+            .iter()
+            .find(|clip| clip.text().as_ref() == "right only")
+            .unwrap();
+        assert_eq!(right_only.at, 40);
+        let mut ids: Vec<u64> = left.iter().map(|clip| clip.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 4, "merged ids are unique");
+        assert!(left.next_id >= ids.iter().copied().max().unwrap_or(0));
+    }
+
+    #[test]
+    fn merge_drops_unpinned_entries_past_five_hundred_but_keeps_pins() {
+        let mut left = History::default();
+        for index in 0..300u64 {
+            left.push(&format!("left {index}"), index, 1000);
+        }
+        let mut right = History::default();
+        for index in 0..300u64 {
+            right.push(&format!("right {index}"), 1000 + index, 1000);
+        }
+        right.toggle_pin(right.clips[0].id);
+        left.merge(&right);
+        assert_eq!(left.iter().filter(|clip| !clip.pinned).count(), 500);
+        assert_eq!(left.iter().filter(|clip| clip.pinned).count(), 1);
+        assert_eq!(
+            left.iter()
+                .find(|clip| !clip.pinned)
+                .unwrap()
+                .text()
+                .as_ref(),
+            "right 298"
+        );
     }
 }

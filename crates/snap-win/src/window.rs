@@ -1,5 +1,6 @@
 //! Other apps' windows, and the launcher's own.
 use core::ffi::c_void;
+use snap_core::config::PresetWindow;
 use snap_core::model::{OpenWindow, Placement};
 use std::collections::{HashMap, hash_map::Entry};
 use std::io;
@@ -20,8 +21,8 @@ use windows::Win32::System::Threading::{
     TerminateProcess,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    BringWindowToTop, EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsHungAppWindow, IsIconic, IsWindow,
     IsWindowVisible, IsZoomed, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
@@ -844,6 +845,167 @@ pub fn own(title: &str) -> Option<isize> {
     context.found
 }
 
+/// Visible normal top-level windows, front to back, for saving a layout.
+///
+/// Shell surfaces (the desktop, taskbar and Start/Search hosts) are left out.
+pub fn capture_layout() -> Vec<PresetWindow> {
+    let mut entries = Vec::new();
+    for window in list() {
+        let Some(exe) = exe_file_name(&window.exe) else {
+            continue;
+        };
+        let target = HWND(window.hwnd as *mut c_void);
+        // SAFETY: hwnd came from EnumWindows in list() and names a live window.
+        if unsafe { IsIconic(target) }.as_bool() {
+            continue;
+        }
+        let class = window_class(target);
+        if is_shell_surface(&exe, &window.title, &class) {
+            continue;
+        }
+        let Ok(rect) = window_rect(target) else {
+            continue;
+        };
+        let width = rect.width();
+        let height = rect.height();
+        if width <= 0 || height <= 0 {
+            continue;
+        }
+        entries.push(PresetWindow {
+            exe,
+            title: window.title,
+            x: rect.left,
+            y: rect.top,
+            width,
+            height,
+        });
+    }
+    entries
+}
+
+/// Moves matching visible windows back to stored bounds, restoring minimized
+/// ones first. Returns how many windows were moved.
+pub fn restore_layout(presets: &[PresetWindow]) -> io::Result<usize> {
+    let current = list();
+    let candidates: Vec<(String, String)> = current
+        .iter()
+        .map(|window| {
+            (
+                exe_file_name(&window.exe).unwrap_or_default(),
+                window.title.clone(),
+            )
+        })
+        .collect();
+    let mut used = vec![false; current.len()];
+    let mut moved = 0usize;
+    let mut last_error: Option<io::Error> = None;
+    for preset in presets {
+        let Some(index) = choose_window(&candidates, &mut used, &preset.exe, &preset.title) else {
+            continue;
+        };
+        if preset.width <= 0 || preset.height <= 0 {
+            continue;
+        }
+        let target = HWND(current[index].hwnd as *mut c_void);
+        // SAFETY: hwnd came from list() and names a live window; restoring does not close it.
+        unsafe {
+            let _ = ShowWindow(target, SW_RESTORE);
+        }
+        // SAFETY: hwnd is a live window; the stored bounds passed validation above.
+        match unsafe {
+            SetWindowPos(
+                target,
+                None,
+                preset.x,
+                preset.y,
+                preset.width,
+                preset.height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        } {
+            Ok(()) => moved += 1,
+            Err(error) => {
+                last_error.get_or_insert_with(|| error.into());
+            }
+        }
+    }
+    if moved == 0
+        && let Some(error) = last_error
+    {
+        return Err(error);
+    }
+    Ok(moved)
+}
+
+fn exe_file_name(path: &std::path::Path) -> Option<String> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+}
+
+fn window_class(hwnd: HWND) -> String {
+    let mut buffer = [0u16; 256];
+    // SAFETY: buffer is a valid writable slice for GetClassNameW.
+    let length = unsafe { GetClassNameW(hwnd, &mut buffer) };
+    if length <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buffer[..length as usize])
+}
+
+fn is_shell_surface(exe: &str, title: &str, class: &str) -> bool {
+    let lower_exe = exe.to_ascii_lowercase();
+    if matches!(
+        lower_exe.as_str(),
+        "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "searchhost.exe"
+            | "lockapp.exe"
+            | "textinputhost.exe"
+    ) {
+        return true;
+    }
+    if lower_exe == "explorer.exe" {
+        if title == "Program Manager" {
+            return true;
+        }
+        if matches!(
+            class,
+            "Progman" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "WorkerW"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn choose_window(
+    candidates: &[(String, String)],
+    used: &mut [bool],
+    exe: &str,
+    title: &str,
+) -> Option<usize> {
+    let exe = exe.trim();
+    if exe.is_empty() || candidates.len() != used.len() {
+        return None;
+    }
+    if !title.trim().is_empty() {
+        let titled = (0..candidates.len()).find(|&index| {
+            !used[index]
+                && candidates[index].0.eq_ignore_ascii_case(exe)
+                && candidates[index].1.eq_ignore_ascii_case(title)
+        });
+        if let Some(index) = titled {
+            used[index] = true;
+            return Some(index);
+        }
+    }
+    let fallback = (0..candidates.len())
+        .find(|&index| !used[index] && candidates[index].0.eq_ignore_ascii_case(exe))?;
+    used[fallback] = true;
+    Some(fallback)
+}
+
 /// Physical (x, y) that centres a window of physical `size` horizontally,
 /// a fifth of the way down the monitor under the pointer.
 pub fn launcher_position(size: (u32, u32)) -> (i32, i32) {
@@ -1124,5 +1286,76 @@ mod tests {
             }
         );
         assert_eq!(expand_for_frame(raw, frame_insets(raw, raw)), raw);
+    }
+
+    #[test]
+    fn choose_window_prefers_title_match_then_unused_exe() {
+        let candidates = vec![
+            (
+                "Code.exe".to_string(),
+                "main.rs - Visual Studio Code".to_string(),
+            ),
+            (
+                "Code.exe".to_string(),
+                "lib.rs - Visual Studio Code".to_string(),
+            ),
+            ("notepad.exe".to_string(), "notes.txt - Notepad".to_string()),
+        ];
+        let mut used = vec![false; candidates.len()];
+        assert_eq!(
+            choose_window(
+                &candidates,
+                &mut used,
+                "code.exe",
+                "lib.rs - Visual Studio Code"
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            choose_window(&candidates, &mut used, "code.exe", "missing title"),
+            Some(0)
+        );
+        assert_eq!(
+            choose_window(
+                &candidates,
+                &mut used,
+                "code.exe",
+                "lib.rs - Visual Studio Code"
+            ),
+            None
+        );
+        assert_eq!(
+            choose_window(&candidates, &mut used, "NOTEPAD.EXE", "anything"),
+            Some(2)
+        );
+        assert_eq!(
+            choose_window(&candidates, &mut used, "", "notes.txt - Notepad"),
+            None
+        );
+    }
+
+    #[test]
+    fn shell_surfaces_are_excluded_but_folders_are_kept() {
+        assert!(is_shell_surface(
+            "explorer.exe",
+            "Program Manager",
+            "Progman"
+        ));
+        assert!(is_shell_surface("explorer.exe", "", "Shell_TrayWnd"));
+        assert!(is_shell_surface(
+            "SearchHost.exe",
+            "Search",
+            "Windows.UI.Core.CoreWindow"
+        ));
+        assert!(!is_shell_surface(
+            "explorer.exe",
+            "Downloads",
+            "CabinetWClass"
+        ));
+        assert!(!is_shell_surface(
+            "chrome.exe",
+            "New Tab",
+            "Chrome_WidgetWin_1"
+        ));
     }
 }

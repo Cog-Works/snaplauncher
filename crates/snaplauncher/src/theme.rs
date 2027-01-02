@@ -8,7 +8,9 @@ use std::{
     time::Duration,
 };
 
-use snap_core::config::{Accent, Appearance, Background, ThemeChoice, ThemeSchedule};
+use snap_core::config::{
+    Accent, AccessibilityConfig, Appearance, Background, ThemeChoice, ThemeSchedule,
+};
 use snap_win::shell;
 use zgx::{
     reactive::{Effect, Runtime, Signal},
@@ -20,6 +22,8 @@ use zgx_desktop::TaskSpawner;
 
 const DARK: &str = "snap-dark";
 const LIGHT: &str = "snap-light";
+const HIGH_DARK: &str = "snap-high-dark";
+const HIGH_LIGHT: &str = "snap-high-light";
 const WHITE: Color = Color(255, 255, 255, 255);
 const BLACK: Color = Color(0, 0, 0, 255);
 
@@ -139,13 +143,15 @@ fn named(name: &str) -> ColorToken {
 /// effect lives. A contrast theme's own colours reach only what an app leaves
 /// to zgx, so under one the look is zgx's, on the defaults declared here.
 /// The glass is solid unless something `blurred` is behind it, and with
-/// Windows' Transparency effects off.
+/// Windows' Transparency effects off or the app's high-contrast option on.
+/// Reduced motion zeroes zgx's motion durations and reaches its animations.
 #[must_use]
 pub fn install(
     runtime: &Runtime,
     themes: &Rc<Themes>,
     blurred: Signal<bool>,
     appearance: Signal<Appearance>,
+    accessibility: Signal<AccessibilityConfig>,
     tasks: TaskSpawner,
 ) -> Effect {
     // A quarter minute keeps a scheduled switch within a few seconds of its
@@ -183,21 +189,36 @@ pub fn install(
     runtime.effect(move || {
         let preferences = themes.system_preferences();
         let appearance = appearance.get();
+        let accessibility = accessibility.get();
         let _ = tick.get();
+        let high_contrast = accessibility.high_contrast;
+        let reduced_motion = accessibility.reduced_motion;
         let solid = preferences.reduced_transparency
             || !blurred.get()
-            || appearance.background == Background::Solid;
+            || appearance.background == Background::Solid
+            || high_contrast;
         // zgx gives Windows' accent to the selection, which no theme here
         // sets, and follows its changes.
         let Color(r, g, b, _) = themes.color(tok::SELECTION);
         let windows = Color(r, g, b, 255);
-        let key = (appearance.clone(), solid, windows);
+        let key = (
+            appearance.clone(),
+            solid,
+            windows,
+            high_contrast,
+            reduced_motion,
+        );
         if registered.as_ref() != Some(&key) {
             registered = Some(key);
-            for theme in palettes(&appearance, solid, windows) {
+            for theme in palettes(&appearance, solid, windows, reduced_motion)
+                .into_iter()
+                .chain(high_contrast_palettes(reduced_motion))
+            {
                 themes.register(theme);
             }
         }
+        // The system's reduced motion stays when the app option is off.
+        themes.override_reduced_motion(reduced_motion.then_some(true));
         let time = shell::local_time();
         let minute = u16::from(time.hour) * 60 + u16::from(time.minute);
         let choice = appearance
@@ -205,16 +226,32 @@ pub fn install(
             .as_ref()
             .and_then(|schedule| scheduled_theme(schedule, minute))
             .unwrap_or(appearance.theme);
-        themes.follow_system(Some(if preferences.increased_contrast {
-            (zgx::theme::DARK, zgx::theme::LIGHT)
-        } else {
-            match choice {
-                ThemeChoice::System => (DARK, LIGHT),
-                ThemeChoice::Dark => (DARK, DARK),
-                ThemeChoice::Light => (LIGHT, LIGHT),
-            }
-        }));
+        let (dark, light) = palette_pair(preferences.increased_contrast, high_contrast, choice);
+        themes.follow_system(Some((dark, light)));
     })
+}
+
+/// Which pair of registered palettes the launcher follows: a Windows contrast
+/// theme keeps zgx's own themes, which the system colours reach; otherwise
+/// the app's high-contrast pair or the regular pair follows the theme choice.
+fn palette_pair(
+    system_contrast: bool,
+    high_contrast: bool,
+    choice: ThemeChoice,
+) -> (&'static str, &'static str) {
+    if system_contrast {
+        return (zgx::theme::DARK, zgx::theme::LIGHT);
+    }
+    let (dark, light) = if high_contrast {
+        (HIGH_DARK, HIGH_LIGHT)
+    } else {
+        (DARK, LIGHT)
+    };
+    match choice {
+        ThemeChoice::System => (dark, light),
+        ThemeChoice::Dark => (dark, dark),
+        ThemeChoice::Light => (light, light),
+    }
 }
 
 /// Parses `HH:MM` into minutes after midnight, refusing impossible times.
@@ -332,7 +369,12 @@ fn background_colors(accent: Accent, windows: Color) -> (Color, Color) {
     (mix(base, BLACK, 0.78), mix(base, WHITE, 0.84))
 }
 
-fn palettes(appearance: &Appearance, solid: bool, windows: Color) -> [Theme; 2] {
+fn palettes(
+    appearance: &Appearance,
+    solid: bool,
+    windows: Color,
+    reduced_motion: bool,
+) -> [Theme; 2] {
     let (dark_accent, light_accent) = accent_colors(appearance.accent, windows);
     let (dark_dots, light_dots) =
         dot_colors(appearance.dots_color.unwrap_or(appearance.accent), windows);
@@ -428,13 +470,130 @@ fn palettes(appearance: &Appearance, solid: bool, windows: Color) -> [Theme; 2] 
         .with(Tone::Peach.fill(), hex(0xffe0d2))
         .with(Tone::Peach.ink(), hex(0x984516));
     [dark, light].map(|theme| {
-        theme
-            .with(grain(), f32::from(frost) / 100.)
-            // About half the launcher's size, over a wallpaper to match.
-            .with(blur(), frost_sigma(frost) * 0.3)
-            .with(tok::FONT_SANS, family.clone())
-            .with(tok::FONT_MONO, family.clone())
+        with_motion(
+            theme
+                .with(grain(), f32::from(frost) / 100.)
+                // About half the launcher's size, over a wallpaper to match.
+                .with(blur(), frost_sigma(frost) * 0.3)
+                .with(tok::FONT_SANS, family.clone())
+                .with(tok::FONT_MONO, family.clone()),
+            reduced_motion,
+        )
     })
+}
+
+/// Pure black and white with yellow and cyan accents, solid and opaque, for
+/// the app's own high-contrast setting.
+fn high_contrast_palettes(reduced_motion: bool) -> [Theme; 2] {
+    let family = font_family();
+    let dark = Theme::new(HIGH_DARK, ThemeKind::HighContrast)
+        .with(tok::BACKGROUND, BLACK)
+        .with(tok::SURFACE_SUNKEN, BLACK)
+        .with(tok::SURFACE_BASE, BLACK)
+        .with(tok::SURFACE_RAISED, BLACK)
+        .with(tok::SURFACE_OVERLAY, BLACK)
+        .with(tok::TEXT_PRIMARY, WHITE)
+        .with(tok::TEXT_SECONDARY, WHITE)
+        .with(tok::TEXT_TERTIARY, WHITE)
+        .with(tok::TEXT_DISABLED, hex(0xa6a6a6))
+        .with(tok::BORDER, WHITE)
+        .with(tok::BORDER_SUBTLE, WHITE)
+        .with(tok::BORDER_STRONG, WHITE)
+        .with(tok::ACCENT, hex(0xffff00))
+        .with(tok::ACCENT_HOVER, hex(0xffff66))
+        .with(tok::ACCENT_TEXT, BLACK)
+        .with(tok::FOCUS_RING, hex(0x00ffff))
+        .with(tok::SELECTION, hex(0x006666))
+        .with(tok::SELECTION_TEXT, WHITE)
+        .with(tok::SELECTION_ITEM, Color(0, 255, 255, 80))
+        .with(tok::DANGER, hex(0xff8080))
+        .with(tok::WARNING, hex(0xffff00))
+        .with(tok::SUCCESS, hex(0x00ff00))
+        .with(tok::INFO, hex(0x00ffff))
+        .with(tok::HOVER, Color(255, 255, 255, 40))
+        .with(tok::PRESSED, Color(255, 255, 255, 64))
+        .with(tok::SCROLLBAR_THUMB, WHITE)
+        .with(tok::SCROLLBAR_THUMB_ACTIVE, hex(0xffff00))
+        .with(tok::SCROLLBAR_TRACK, BLACK)
+        .with(glass(), BLACK)
+        .with(glow(), alpha(WHITE, 0.))
+        .with(dots(), alpha(WHITE, 0.))
+        .with(wash(), Color(255, 255, 255, 48))
+        .with(edge(), WHITE)
+        .with(Tone::Blue.fill(), hex(0x003cff))
+        .with(Tone::Blue.ink(), WHITE)
+        .with(Tone::Lavender.fill(), hex(0x7a5cff))
+        .with(Tone::Lavender.ink(), WHITE)
+        .with(Tone::Green.fill(), hex(0x006b3c))
+        .with(Tone::Green.ink(), WHITE)
+        .with(Tone::Peach.fill(), hex(0xa33c00))
+        .with(Tone::Peach.ink(), WHITE);
+    let light = Theme::new(HIGH_LIGHT, ThemeKind::HighContrastLight)
+        .with(tok::BACKGROUND, WHITE)
+        .with(tok::SURFACE_SUNKEN, WHITE)
+        .with(tok::SURFACE_BASE, WHITE)
+        .with(tok::SURFACE_RAISED, WHITE)
+        .with(tok::SURFACE_OVERLAY, WHITE)
+        .with(tok::TEXT_PRIMARY, BLACK)
+        .with(tok::TEXT_SECONDARY, BLACK)
+        .with(tok::TEXT_TERTIARY, BLACK)
+        .with(tok::TEXT_DISABLED, hex(0x595959))
+        .with(tok::BORDER, BLACK)
+        .with(tok::BORDER_SUBTLE, BLACK)
+        .with(tok::BORDER_STRONG, BLACK)
+        .with(tok::ACCENT, hex(0x006666))
+        .with(tok::ACCENT_HOVER, hex(0x004d4d))
+        .with(tok::ACCENT_TEXT, WHITE)
+        .with(tok::FOCUS_RING, hex(0x0000cc))
+        .with(tok::SELECTION, hex(0xffff00))
+        .with(tok::SELECTION_TEXT, BLACK)
+        .with(tok::SELECTION_ITEM, hex(0xffff00))
+        .with(tok::DANGER, hex(0xb00000))
+        .with(tok::WARNING, hex(0x7a4a00))
+        .with(tok::SUCCESS, hex(0x006b00))
+        .with(tok::INFO, hex(0x003d99))
+        .with(tok::HOVER, Color(0, 0, 0, 30))
+        .with(tok::PRESSED, Color(0, 0, 0, 48))
+        .with(tok::SCROLLBAR_THUMB, BLACK)
+        .with(tok::SCROLLBAR_THUMB_ACTIVE, hex(0x006666))
+        .with(tok::SCROLLBAR_TRACK, WHITE)
+        .with(glass(), WHITE)
+        .with(glow(), alpha(BLACK, 0.))
+        .with(dots(), alpha(BLACK, 0.))
+        .with(wash(), Color(0, 0, 0, 30))
+        .with(edge(), BLACK)
+        .with(Tone::Blue.fill(), hex(0xcce0ff))
+        .with(Tone::Blue.ink(), BLACK)
+        .with(Tone::Lavender.fill(), hex(0xe6d9ff))
+        .with(Tone::Lavender.ink(), BLACK)
+        .with(Tone::Green.fill(), hex(0xccf2e0))
+        .with(Tone::Green.ink(), BLACK)
+        .with(Tone::Peach.fill(), hex(0xffe0cc))
+        .with(Tone::Peach.ink(), BLACK);
+    [dark, light].map(|theme| {
+        with_motion(
+            theme
+                .with(grain(), 0f32)
+                .with(blur(), 0f32)
+                .with(tok::FONT_SANS, family.clone())
+                .with(tok::FONT_MONO, family.clone()),
+            reduced_motion,
+        )
+    })
+}
+
+/// Zeroes zgx's motion durations when the user asks for reduced motion.
+fn with_motion(mut theme: Theme, reduced_motion: bool) -> Theme {
+    if reduced_motion {
+        for token in [
+            tok::MOTION_DURATION_FAST,
+            tok::MOTION_DURATION_NORMAL,
+            tok::MOTION_DURATION_SLOW,
+        ] {
+            theme = theme.with(token, 0f32);
+        }
+    }
+    theme
 }
 
 fn hex(value: u32) -> Color {
@@ -490,6 +649,60 @@ mod tests {
             dot_colors(Accent::Orange, blue).0,
             accent_colors(Accent::Orange, blue).0
         );
+    }
+
+    #[test]
+    fn palette_pair_follows_contrast_and_theme_choice() {
+        assert_eq!(
+            palette_pair(false, false, ThemeChoice::System),
+            (DARK, LIGHT)
+        );
+        assert_eq!(palette_pair(false, false, ThemeChoice::Dark), (DARK, DARK));
+        assert_eq!(
+            palette_pair(false, false, ThemeChoice::Light),
+            (LIGHT, LIGHT)
+        );
+        assert_eq!(
+            palette_pair(false, true, ThemeChoice::System),
+            (HIGH_DARK, HIGH_LIGHT)
+        );
+        assert_eq!(
+            palette_pair(false, true, ThemeChoice::Dark),
+            (HIGH_DARK, HIGH_DARK)
+        );
+        assert_eq!(
+            palette_pair(false, true, ThemeChoice::Light),
+            (HIGH_LIGHT, HIGH_LIGHT)
+        );
+        // A Windows contrast theme uses zgx's own themes, which the system
+        // colours reach.
+        assert_eq!(
+            palette_pair(true, true, ThemeChoice::Dark),
+            (zgx::theme::DARK, zgx::theme::LIGHT)
+        );
+    }
+
+    #[test]
+    fn high_contrast_palettes_are_distinct_and_honor_reduced_motion() {
+        let [dark, light] = high_contrast_palettes(false);
+        assert_eq!(dark.name, HIGH_DARK);
+        assert_eq!(light.name, HIGH_LIGHT);
+        assert_eq!(dark.kind, ThemeKind::HighContrast);
+        assert_eq!(light.kind, ThemeKind::HighContrastLight);
+        assert_ne!(dark.name, DARK);
+        assert_ne!(light.name, LIGHT);
+        for theme in [&dark, &light] {
+            assert!(theme.get(tok::BACKGROUND).is_some());
+            assert!(theme.get(tok::TEXT_PRIMARY).is_some());
+            assert!(theme.get(tok::ACCENT).is_some());
+            assert!(theme.get(tok::MOTION_DURATION_FAST).is_none());
+        }
+        let [motion_dark, motion_light] = high_contrast_palettes(true);
+        for theme in [motion_dark, motion_light] {
+            assert!(theme.get(tok::MOTION_DURATION_FAST).is_some());
+            assert!(theme.get(tok::MOTION_DURATION_NORMAL).is_some());
+            assert!(theme.get(tok::MOTION_DURATION_SLOW).is_some());
+        }
     }
 
     #[test]

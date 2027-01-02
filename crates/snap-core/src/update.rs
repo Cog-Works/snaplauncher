@@ -1,5 +1,7 @@
 //! Update check: the latest GitHub release compared with this version.
+use crate::config::UpdateChannel;
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 
 const RELEASE_URL_PREFIX: &str = "https://github.com/Cog-Works/snaplauncher/releases/";
 const ASSET_URL_PREFIX: &str = "https://github.com/Cog-Works/snaplauncher/releases/download/";
@@ -10,6 +12,9 @@ const SETUP_PREFIX: &str = "SnapLauncher-Setup-";
 pub struct Release {
     /// The release's version numbers, from its `v0.4.1` tag.
     pub version: [u32; 3],
+    /// The prerelease suffix, such as `beta.1`, when the tag is a prerelease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prerelease: Option<String>,
     /// The release's web page.
     pub url: String,
     /// Download URL of the verified Windows installer, when the release has one.
@@ -51,11 +56,34 @@ struct RawAsset {
 /// Reads GitHub's latest-release JSON, refusing drafts, prereleases and
 /// releases outside the launcher's own release pages.
 pub fn parse(bytes: &[u8]) -> Option<Release> {
+    parse_with_channel(bytes, UpdateChannel::Stable)
+}
+
+/// Reads GitHub's latest-release JSON for `channel`: drafts and foreign
+/// release pages are always refused, prereleases only for [`UpdateChannel::Beta`].
+pub fn parse_with_channel(bytes: &[u8], channel: UpdateChannel) -> Option<Release> {
     let raw: RawRelease = serde_json::from_slice(bytes).ok()?;
-    if raw.draft || raw.prerelease {
+    parse_raw(raw, channel)
+}
+
+/// Reads GitHub's releases JSON array and picks the newest release allowed by
+/// `channel`.
+pub fn parse_list(bytes: &[u8], channel: UpdateChannel) -> Option<Release> {
+    let raw: Vec<RawRelease> = serde_json::from_slice(bytes).ok()?;
+    raw.into_iter()
+        .filter_map(|raw| parse_raw(raw, channel))
+        .max_by(|a, b| a.compare_version(b))
+}
+
+fn parse_raw(raw: RawRelease, channel: UpdateChannel) -> Option<Release> {
+    if raw.draft {
         return None;
     }
-    let version = version(raw.tag_name.as_deref()?)?;
+    let (version, prerelease) = parse_version(raw.tag_name.as_deref()?)?;
+    let is_prerelease = raw.prerelease || prerelease.is_some();
+    if is_prerelease && channel != UpdateChannel::Beta {
+        return None;
+    }
     let url = raw.html_url?;
     if !url.starts_with(RELEASE_URL_PREFIX) {
         return None;
@@ -66,6 +94,7 @@ pub fn parse(bytes: &[u8]) -> Option<Release> {
     };
     Some(Release {
         version,
+        prerelease,
         url,
         download_url,
         digest,
@@ -107,16 +136,64 @@ fn sha256(digest: &str) -> Option<String> {
 }
 
 impl Release {
-    /// Whether this release is newer than `current`, such as `0.4.0`.
+    /// Whether this release is newer than `current`, such as `0.4.0` or
+    /// `0.6.0-beta.1`. Prereleases sort before their final release.
     pub fn is_newer(&self, current: &str) -> bool {
-        version(current).is_some_and(|current| self.version > current)
+        let Some((version, prerelease)) = parse_version(current) else {
+            return false;
+        };
+        self.compare_to(version, prerelease.as_deref()) == Ordering::Greater
+    }
+
+    fn compare_version(&self, other: &Self) -> Ordering {
+        self.compare_to(other.version, other.prerelease.as_deref())
+    }
+
+    fn compare_to(&self, version: [u32; 3], prerelease: Option<&str>) -> Ordering {
+        self.version
+            .cmp(&version)
+            .then_with(|| match (self.prerelease.as_deref(), prerelease) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => compare_prerelease(a, b),
+            })
     }
 }
 
-fn version(text: &str) -> Option<[u32; 3]> {
+fn compare_prerelease(a: &str, b: &str) -> Ordering {
+    let mut left = a.split('.');
+    let mut right = b.split('.');
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let ordering = match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(x), Ok(y)) => x.cmp(&y),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => x.cmp(y),
+                };
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
+        }
+    }
+}
+
+/// Splits `v0.6.0-beta.1` into `([0, 6, 0], Some("beta.1"))`.
+fn parse_version(text: &str) -> Option<([u32; 3], Option<String>)> {
     let text = text.trim();
     let text = text.strip_prefix('v').unwrap_or(text);
-    let mut parts = text.split('.');
+    let text = text.split('+').next()?;
+    let (core, prerelease) = match text.split_once('-') {
+        Some((core, prerelease)) => (core, Some(prerelease)),
+        None => (text, None),
+    };
+    let mut parts = core.split('.');
     let version = [
         parts.next()?.parse().ok()?,
         parts.next()?.parse().ok()?,
@@ -125,7 +202,12 @@ fn version(text: &str) -> Option<[u32; 3]> {
     if parts.next().is_some() {
         return None;
     }
-    Some(version)
+    let prerelease = match prerelease {
+        Some("") => return None,
+        Some(prerelease) => Some(prerelease.to_owned()),
+        None => None,
+    };
+    Some((version, prerelease))
 }
 
 #[cfg(test)]
@@ -162,6 +244,71 @@ mod tests {
         let prerelease = r#"{"tag_name":"v0.4.1","html_url":"https://github.com/Cog-Works/snaplauncher/releases/tag/v0.4.1","prerelease":true}"#;
         assert!(parse(prerelease.as_bytes()).is_none());
         assert!(release("v0.4", URL).is_none());
+    }
+
+    #[test]
+    fn beta_channel_accepts_prereleases_and_stable_refuses_them() {
+        let json = r#"{"tag_name":"v0.6.0-beta.1","html_url":"https://github.com/Cog-Works/snaplauncher/releases/tag/v0.6.0-beta.1","prerelease":true}"#;
+        assert!(parse(json.as_bytes()).is_none());
+        let beta = parse_with_channel(json.as_bytes(), UpdateChannel::Beta).unwrap();
+        assert_eq!(beta.version, [0, 6, 0]);
+        assert_eq!(beta.prerelease.as_deref(), Some("beta.1"));
+        // A beta tag without the GitHub flag is still only for the beta channel.
+        let unflagged = r#"{"tag_name":"v0.6.0-beta.2","html_url":"https://github.com/Cog-Works/snaplauncher/releases/tag/v0.6.0-beta.2"}"#;
+        assert!(parse(unflagged.as_bytes()).is_none());
+        assert!(parse_with_channel(unflagged.as_bytes(), UpdateChannel::Beta).is_some());
+        let draft = r#"{"tag_name":"v0.6.0-beta.3","html_url":"https://github.com/Cog-Works/snaplauncher/releases/tag/v0.6.0-beta.3","draft":true}"#;
+        assert!(parse_with_channel(draft.as_bytes(), UpdateChannel::Beta).is_none());
+    }
+
+    #[test]
+    fn prerelease_ordering_is_numeric_and_before_the_final_release() {
+        let beta1 = release_beta("v0.6.0-beta.2");
+        let beta2 = release_beta("v0.6.0-beta.10");
+        let final_release = release(
+            "v0.6.0",
+            "https://github.com/Cog-Works/snaplauncher/releases/tag/v0.6.0",
+        )
+        .unwrap();
+        assert!(beta2.is_newer("0.6.0-beta.2"));
+        assert!(!beta1.is_newer("0.6.0-beta.10"));
+        assert!(final_release.is_newer("0.6.0-beta.10"));
+        assert!(!beta1.is_newer("0.6.0"));
+        assert!(!final_release.is_newer("0.6.0"));
+        // 0.5.9 is older than the 0.6.0 prerelease.
+        assert!(beta1.is_newer("0.5.9"));
+    }
+
+    fn release_beta(tag: &str) -> Release {
+        let json = format!(
+            r#"{{"tag_name":"{tag}","html_url":"https://github.com/Cog-Works/snaplauncher/releases/tag/{tag}","prerelease":true}}"#
+        );
+        parse_with_channel(json.as_bytes(), UpdateChannel::Beta).unwrap()
+    }
+
+    #[test]
+    fn release_list_picks_the_newest_allowed_release() {
+        let url =
+            |tag: &str| format!("https://github.com/Cog-Works/snaplauncher/releases/tag/{tag}");
+        let list = format!(
+            r#"[
+                {{"tag_name":"v0.5.0","html_url":"{}"}},
+                {{"tag_name":"v0.6.0-beta.2","html_url":"{}","prerelease":true}},
+                {{"tag_name":"v0.6.0-beta.10","html_url":"{}","prerelease":true}},
+                {{"tag_name":"v0.4.0","html_url":"{}"}},
+                {{"tag_name":"v9.9.9","html_url":"https://example.com/v9.9.9"}}
+            ]"#,
+            url("v0.5.0"),
+            url("v0.6.0-beta.2"),
+            url("v0.6.0-beta.10"),
+            url("v0.4.0"),
+        );
+        let stable = parse_list(list.as_bytes(), UpdateChannel::Stable).unwrap();
+        assert_eq!(stable.version, [0, 5, 0]);
+        let beta = parse_list(list.as_bytes(), UpdateChannel::Beta).unwrap();
+        assert_eq!(beta.version, [0, 6, 0]);
+        assert_eq!(beta.prerelease.as_deref(), Some("beta.10"));
+        assert!(parse_list(b"{}", UpdateChannel::Stable).is_none());
     }
 
     const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

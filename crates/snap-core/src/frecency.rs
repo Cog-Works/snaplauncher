@@ -48,6 +48,29 @@ impl Frecency {
             .get(id)
             .map_or(0.0, |entry| entry.score_at(now))
     }
+    /// Merges another frecency table. Each entry keeps the higher score and
+    /// the newer timestamp.
+    pub fn merge(&mut self, other: &Frecency) {
+        if other.entries.is_empty() {
+            return;
+        }
+        let entries = Arc::make_mut(&mut self.entries);
+        for (id, incoming) in other.entries.iter() {
+            match entries.get_mut(id) {
+                Some(entry) => {
+                    if incoming.score > entry.score {
+                        entry.score = incoming.score;
+                    }
+                    if incoming.at > entry.at {
+                        entry.at = incoming.at;
+                    }
+                }
+                None => {
+                    entries.insert(id.clone(), incoming.clone());
+                }
+            }
+        }
+    }
     /// Drops entries decayed below 0.01, so the file stays bounded.
     pub fn prune(&mut self, now: u64) {
         Arc::make_mut(&mut self.entries).retain(|_, entry| {
@@ -128,6 +151,24 @@ mod tests {
         assert_eq!(score(&path), 0.5);
         assert_eq!(score("x"), 1.0);
         assert_eq!(score("unseen"), 0.0);
+    }
+
+    #[test]
+    fn merge_keeps_higher_scores_and_newer_timestamps() {
+        let mut left = Frecency::default();
+        left.record("shared", 100);
+        left.record("shared", 100);
+        left.record("left", 10);
+        let mut right = Frecency::default();
+        right.record("shared", 200);
+        right.record("right", 50);
+        right.record("right", 50);
+        left.merge(&right);
+        assert_eq!(left.score("shared", 200), 2.0, "max score kept as is");
+        assert_eq!(left.entries.get("shared").map(|entry| entry.at), Some(200));
+        assert!((left.score("left", 10) - 1.0).abs() < 1e-9);
+        assert!((left.score("right", 50) - 2.0).abs() < 1e-9);
+        assert_eq!(left.score("unseen", 50), 0.0);
     }
 
     #[test]

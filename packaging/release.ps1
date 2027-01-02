@@ -2,6 +2,25 @@
 [CmdletBinding()]
 param([switch] $Publish, [switch] $SkipSetupTest)
 
+# Builds the dist exe, code-signs it when credentials exist, compiles the Inno
+# Setup installer, generates the winget and Scoop manifests for this release,
+# optionally runs test-setup.ps1, and optionally publishes the GitHub release.
+#
+# Code signing (environment variables, normally repository secrets):
+#   SIGN_PFX_BASE64   Base64-encoded PKCS#12 (.pfx) code-signing certificate.
+#   SIGN_PFX_PASSWORD Password for that .pfx.
+# When both are set, snaplauncher.exe is signed with signtool before Inno
+# packages it, the installer is signed after Inno builds it, both get an
+# RFC 3161 SHA-256 timestamp, and both are verified with `signtool verify /pa`.
+# Any signing or verification failure fails the build. When either variable is
+# missing, the build prints a warning and continues with an unsigned output.
+#
+# Release manifests are rendered from the templates in packaging/winget/ and
+# packaging/scoop/ into target/<target>/dist/winget/ and dist/scoop/. The
+# placeholders {{VERSION}}, {{URL}} and {{SHA256}} are replaced with the
+# workspace version, the GitHub release download URL and the installer's
+# SHA-256.
+
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Set-Location "$PSScriptRoot/.."
@@ -30,6 +49,94 @@ function Get-InnoCompiler {
     return $iscc
 }
 
+function Get-SignTool {
+    $existing = Get-Command signtool.exe -ErrorAction Ignore
+    if ($existing) { return $existing.Source }
+    $roots = [Collections.Generic.List[string]]::new()
+    foreach ($base in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+        if ($base) { $roots.Add((Join-Path $base 'Windows Kits\10\bin')) }
+    }
+    if ($env:WindowsSdkDir) { $roots.Add((Join-Path $env:WindowsSdkDir 'bin')) }
+    foreach ($root in $roots) {
+        if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
+        $versions = Get-ChildItem -LiteralPath $root -Directory -ErrorAction Ignore | Sort-Object {
+            $parsed = $null
+            if ([version]::TryParse($_.Name, [ref]$parsed)) { $parsed } else { [version]'0.0.0.0' }
+        } -Descending
+        foreach ($versionDir in $versions) {
+            $candidate = Join-Path $versionDir.FullName 'x64\signtool.exe'
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+        }
+    }
+    throw 'signtool.exe was not found. Install the Windows SDK signing tools or add signtool.exe to PATH.'
+}
+
+function Invoke-CodeSign {
+    param(
+        [Parameter(Mandatory)] [string] $SignTool,
+        [Parameter(Mandatory)] [string] $PfxPath,
+        [Parameter(Mandatory)] [string] $Password,
+        [Parameter(Mandatory)] [string] $File
+    )
+    try {
+        & $SignTool sign /fd SHA256 /f $PfxPath /p $Password /tr 'http://timestamp.digicert.com' /td SHA256 $File
+        if ($LASTEXITCODE -ne 0) { throw "signtool sign exited with $LASTEXITCODE" }
+        & $SignTool verify /pa $File
+        if ($LASTEXITCODE -ne 0) { throw "signtool verify exited with $LASTEXITCODE" }
+    } catch {
+        throw "Code signing failed for ${File}: $($_.Exception.Message)"
+    }
+}
+
+function New-PackageManifests {
+    param(
+        [Parameter(Mandatory)] [string] $Dist,
+        [Parameter(Mandatory)] [string] $Version,
+        [Parameter(Mandatory)] [string] $SetupPath
+    )
+    $sha256 = (Get-FileHash -LiteralPath $SetupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $url = "https://github.com/Cog-Works/snaplauncher/releases/download/v$Version/SnapLauncher-Setup-$Version.exe"
+    $tokens = [ordered]@{ '{{VERSION}}' = $Version; '{{URL}}' = $url; '{{SHA256}}' = $sha256 }
+    $render = {
+        param([string] $Path)
+        $content = [IO.File]::ReadAllText($Path)
+        foreach ($token in $tokens.Keys) { $content = $content.Replace($token, $tokens[$token]) }
+        if ($content -match '\{\{[A-Z0-9_]+\}\}') {
+            throw "Unreplaced placeholder $($Matches[0]) in template $Path"
+        }
+        return $content
+    }
+
+    $wingetTemplateDir = Join-Path $PSScriptRoot 'winget'
+    $wingetTemplates = @(Get-ChildItem -LiteralPath $wingetTemplateDir -Filter '*.yaml' -File | Sort-Object Name)
+    if ($wingetTemplates.Count -lt 3) {
+        throw "Expected winget manifest templates in $wingetTemplateDir"
+    }
+    $wingetDir = Join-Path $Dist 'winget'
+    New-Item -ItemType Directory -Path $wingetDir -Force | Out-Null
+    $outputs = [Collections.Generic.List[string]]::new()
+    foreach ($template in $wingetTemplates) {
+        $output = Join-Path $wingetDir $template.Name
+        [IO.File]::WriteAllText($output, (& $render $template.FullName), [Text.UTF8Encoding]::new($false))
+        $outputs.Add($output)
+    }
+
+    $scoopTemplate = Join-Path $PSScriptRoot 'scoop\snaplauncher.json'
+    if (-not (Test-Path -LiteralPath $scoopTemplate -PathType Leaf)) {
+        throw "Missing Scoop manifest template $scoopTemplate"
+    }
+    $scoopContent = & $render $scoopTemplate
+    # Fail at packaging time rather than shipping a malformed manifest.
+    $null = $scoopContent | ConvertFrom-Json
+    $scoopDir = Join-Path $Dist 'scoop'
+    New-Item -ItemType Directory -Path $scoopDir -Force | Out-Null
+    $scoopOutput = Join-Path $scoopDir 'snaplauncher.json'
+    [IO.File]::WriteAllText($scoopOutput, $scoopContent, [Text.UTF8Encoding]::new($false))
+    $outputs.Add($scoopOutput)
+
+    return $outputs.ToArray()
+}
+
 function Get-VersionChangelog([string] $Version) {
     $inSection = $false
     $lines = [Collections.Generic.List[string]]::new()
@@ -46,10 +153,29 @@ function Get-VersionChangelog([string] $Version) {
     return $text
 }
 
+$signPfxBase64 = $env:SIGN_PFX_BASE64
+$signPfxPassword = $env:SIGN_PFX_PASSWORD
+$signing = $false
+$signTool = $null
+$pfxBytes = $null
+if ([string]::IsNullOrWhiteSpace($signPfxBase64) -and [string]::IsNullOrWhiteSpace($signPfxPassword)) {
+    Write-Warning 'Code signing skipped: SIGN_PFX_BASE64 and SIGN_PFX_PASSWORD are not set. Building an unsigned release.'
+} elseif ([string]::IsNullOrWhiteSpace($signPfxBase64) -or [string]::IsNullOrWhiteSpace($signPfxPassword)) {
+    Write-Warning 'Code signing skipped: set both SIGN_PFX_BASE64 and SIGN_PFX_PASSWORD to sign releases. Building an unsigned release.'
+} else {
+    $signing = $true
+    $signTool = Get-SignTool
+    try {
+        $pfxBytes = [Convert]::FromBase64String($signPfxBase64.Trim())
+    } catch {
+        throw 'SIGN_PFX_BASE64 is not valid base64.'
+    }
+    Write-Host "Code signing enabled: $signTool"
+}
+
 $target = 'x86_64-pc-windows-msvc'
 $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
 $version = ($metadata.packages | Where-Object name -eq snaplauncher).version
-$setup = "target/$target/dist/SnapLauncher-Setup-$version.exe"
 
 if ($Publish) {
     $commit = git rev-parse HEAD
@@ -69,31 +195,45 @@ $env:CARGO_ENCODED_RUSTFLAGS = @(
 cargo build --locked --profile dist --target $target --target-dir target -p snaplauncher
 
 $dist = (Resolve-Path "target/$target/dist").Path
+$setup = Join-Path $dist "SnapLauncher-Setup-$version.exe"
+$exe = Join-Path $dist 'snaplauncher.exe'
+if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Build did not produce snaplauncher.exe' }
 $changelog = Get-VersionChangelog $version
 $changelogPath = Join-Path $dist 'CHANGELOG.txt'
 $notesPath = Join-Path $dist "RELEASE_NOTES-$version.md"
 [IO.File]::WriteAllText($changelogPath, $changelog + "`n", [Text.UTF8Encoding]::new($true))
 [IO.File]::WriteAllText($notesPath, $changelog + "`n", [Text.UTF8Encoding]::new($false))
+$pfxDir = $null
 try {
+    if ($signing) {
+        $pfxDir = Join-Path ([IO.Path]::GetTempPath()) ("snaplauncher-sign-" + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $pfxDir -Force | Out-Null
+        $pfxPath = Join-Path $pfxDir 'release.pfx'
+        [IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
+        # Sign the exe before Inno packages it, so the installed copy is signed too.
+        Invoke-CodeSign -SignTool $signTool -PfxPath $pfxPath -Password $signPfxPassword -File $exe
+    }
     $iscc = Get-InnoCompiler
     & $iscc "/DAppVersion=$version" "/DDist=$dist" "/DChangelogFile=$changelogPath" (Join-Path $PSScriptRoot 'setup.iss')
     if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw 'Inno Setup did not produce the installer' }
-} finally {
     Remove-Item -LiteralPath $changelogPath -ErrorAction Ignore
-}
-if (-not $SkipSetupTest) {
-    & "$PSScriptRoot/test-setup.ps1" -Setup $setup
-    Write-Host "Verified $setup"
-} else {
-    Write-Host "Built $setup"
-}
-
-if ($Publish) {
-    try {
-        gh release create "v$version" $setup --target $commit --title "SnapLauncher $version" --notes-file $notesPath
-    } finally {
-        Remove-Item -LiteralPath $notesPath -ErrorAction Ignore
+    if ($signing) {
+        Invoke-CodeSign -SignTool $signTool -PfxPath $pfxPath -Password $signPfxPassword -File $setup
     }
-} else {
+    $manifestFiles = @(New-PackageManifests -Dist $dist -Version $version -SetupPath $setup)
+
+    if (-not $SkipSetupTest) {
+        & "$PSScriptRoot/test-setup.ps1" -Setup $setup
+        Write-Host "Verified $setup"
+    } else {
+        Write-Host "Built $setup"
+    }
+
+    if ($Publish) {
+        gh release create "v$version" $setup $manifestFiles --target $commit --title "SnapLauncher $version" --notes-file $notesPath
+    }
+} finally {
+    if ($pfxDir) { Remove-Item -LiteralPath $pfxDir -Recurse -Force -ErrorAction Ignore }
+    Remove-Item -LiteralPath $changelogPath -ErrorAction Ignore
     Remove-Item -LiteralPath $notesPath -ErrorAction Ignore
 }
