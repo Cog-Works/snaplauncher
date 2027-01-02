@@ -220,6 +220,18 @@ try {
     if ($signing) {
         Invoke-CodeSign -SignTool $signTool -PfxPath $pfxPath -Password $signPfxPassword -File $setup
     }
+    # The window people see. It embeds the Inno Setup installer above and
+    # starts it without its own pages when updating or installing.
+    $env:SNAPLAUNCHER_INNER_SETUP = $setup
+    cargo build --locked --profile dist --target $target --target-dir target -p snaplauncher-setup
+    Remove-Item Env:SNAPLAUNCHER_INNER_SETUP -ErrorAction Ignore
+    $window = Join-Path $dist 'snaplauncher-setup.exe'
+    if (-not (Test-Path -LiteralPath $window -PathType Leaf)) { throw 'Cargo did not produce the SnapLauncher setup window' }
+    Copy-Item -LiteralPath $window -Destination $setup -Force
+    Remove-Item -LiteralPath $window -ErrorAction Ignore
+    if ($signing) {
+        Invoke-CodeSign -SignTool $signTool -PfxPath $pfxPath -Password $signPfxPassword -File $setup
+    }
     $manifestFiles = @(New-PackageManifests -Dist $dist -Version $version -SetupPath $setup)
 
     if (-not $SkipSetupTest) {
@@ -233,6 +245,7 @@ try {
         gh release create "v$version" $setup $manifestFiles --target $commit --title "SnapLauncher $version" --notes-file $notesPath
     }
 } finally {
+    Remove-Item Env:SNAPLAUNCHER_INNER_SETUP -ErrorAction Ignore
     if ($pfxDir) { Remove-Item -LiteralPath $pfxDir -Recurse -Force -ErrorAction Ignore }
     Remove-Item -LiteralPath $changelogPath -ErrorAction Ignore
     Remove-Item -LiteralPath $notesPath -ErrorAction Ignore

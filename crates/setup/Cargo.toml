@@ -1,0 +1,13 @@
+[package]
+name = "snaplauncher-setup"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[dependencies]
+zgx.workspace = true
+zgx-desktop.workspace = true
+windows = { workspace = true, features = ["Win32_System_Registry"] }
+
+[build-dependencies]
+find-msvc-tools = "0.1.18"

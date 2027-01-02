@@ -30,9 +30,9 @@ A keyboard launcher for Windows. Press `Alt+Space`, type a few letters, press `E
 
 ## Install
 
-Download the custom setup from [Releases](https://github.com/Cog-Works/snaplauncher/releases). It needs 64-bit Windows 10 or later and installs for your user only. The blur behind the window needs Windows 11; without it the background is solid.
+Download the setup from [Releases](https://github.com/Cog-Works/snaplauncher/releases). It needs 64-bit Windows 10 or later and installs for your user only. The blur behind the window needs Windows 11; without it the background is solid.
 
-If SnapLauncher is already installed, the setup switches to **Update**, keeps your settings, scripts and clipboard history, and shows the changelog for the new version before updating.
+The setup opens a small SnapLauncher-styled window that checks what is already installed. On a fresh PC it offers **Install**. If an older version is installed it says **Update SnapLauncher**, shows the version it is updating from and the **What's new** notes for the new version, then updates with one click. Reinstalling the current version offers **Reinstall**; if a newer version is already installed, setup leaves it alone. Your settings, scripts and clipboard history are kept either way. The same silent switches as before (`/VERYSILENT`, `/SILENT`, `/DIR=`, and so on) still work for winget, Scoop and scripted installs.
 
 The setup is code-signed when the build has signing credentials (see **Build** below); otherwise Windows may warn you before running it.
 
@@ -212,7 +212,7 @@ cargo test -- --test-threads=1
 
 Quit any running SnapLauncher first: only one can run, and some tests need its place. The tests also use the clipboard.
 
-To build the installer, run `pwsh -File packaging/release.ps1` on 64-bit Windows with Rust MSVC and PowerShell 7.4+. The script downloads and verifies a pinned Inno Setup compiler when one isn't on `PATH`, reads the current version's section from `CHANGELOG.md`, and embeds it in the setup wizard. It then installs the setup silently into a temporary folder, checks that the packaged launcher opens with a fresh profile, and uninstalls it. Run the check from an account without SnapLauncher installed, running or set to launch at login (or pass `-SkipSetupTest` while developing).
+To build the installer, run `pwsh -File packaging/release.ps1` on 64-bit Windows with Rust MSVC and PowerShell 7.4+. The script downloads and verifies a pinned Inno Setup compiler when one isn't on `PATH`, reads the current version's section from `CHANGELOG.md`, compiles the Inno Setup installer, and builds the SnapLauncher setup window (`crates/setup`) with that installer embedded inside it. It then installs the setup silently into a temporary folder, checks that the packaged launcher opens with a fresh profile, and uninstalls it. Run the check from an account without SnapLauncher installed, running or set to launch at login (or pass `-SkipSetupTest` while developing).
 
 Set `SIGN_PFX_BASE64` (a base64-encoded PKCS#12 code-signing certificate) and `SIGN_PFX_PASSWORD` to sign both `snaplauncher.exe` and the setup with `signtool` and an RFC 3161 timestamp; both signatures are verified, and a signing failure stops the build. Without those variables the script warns and builds an unsigned copy. The script also renders three winget manifest files and a Scoop manifest into `target/x86_64-pc-windows-msvc/dist/winget` and `dist/scoop`, and the release workflow uploads them as artifacts.
 
@@ -221,5 +221,6 @@ Set `SIGN_PFX_BASE64` (a base64-encoded PKCS#12 code-signing certificate) and `S
 | `snap-core` | Search, ranking, calculator and config, without any Windows code |
 | `snap-win` | Everything that talks to Windows |
 | `snaplauncher` | The app and its interface, on [zgx](https://crates.io/crates/zgx) |
+| `snaplauncher-setup` | The branded setup window that embeds and runs the Inno Setup installer |
 
 The interface uses the Geist font, under the [SIL Open Font License](crates/snaplauncher/fonts/OFL.txt).

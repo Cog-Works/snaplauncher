@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0
+
+- New SnapLauncher setup window that looks like the app: dark and branded, with the SnapLauncher mark.
+- When SnapLauncher is already installed, setup says **Update SnapLauncher**, shows the version it is updating from and **What's new** for the new version, then updates with one click.
+- Reinstalling the current version offers **Reinstall**; a newer installed version is left alone. Your settings, scripts and clipboard history stay.
+
 ## 0.6.0
 
 - Tools in the search box: text transforms (`upper:`, `lower:`, `title:`, `trim:`, `json:`, `urlenc:`, `urldec:`, `b64enc:`, `b64dec:`, `sha256:`, `sha1:`, `md5:`), a password generator (`password`, `password 24`), **Color Picker**, **Screenshot Region**, **Screenshot Window**, **Screenshot Full Screen**, **OCR Clipboard Image** and **Annotate Clipboard Image**.

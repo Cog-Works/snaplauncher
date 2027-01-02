@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/snap-core", "crates/snap-win", "crates/snaplauncher"]
+members = ["crates/snap-core", "crates/snap-win", "crates/snaplauncher", "crates/setup"]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 
 [workspace.dependencies]
